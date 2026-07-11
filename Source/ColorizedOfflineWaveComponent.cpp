@@ -50,8 +50,8 @@ void ColorizedOfflineWaveComponent::rebuildEnvelope()
 
     for (int i = 0; i < envResolution; ++i)
     {
-        int start = i * numSamples / envResolution;
-        int end = (i + 1) * numSamples / envResolution;
+        int start = (int)((int64_t)i * numSamples / envResolution);
+        int end = (int)((int64_t)(i + 1) * numSamples / envResolution);
         if (end > numSamples)
             end = numSamples;
 
@@ -72,7 +72,13 @@ void ColorizedOfflineWaveComponent::rebuildEnvelope()
 
 void ColorizedOfflineWaveComponent::paint(juce::Graphics& g)
 {
-    g.fillAll(juce::Colours::darkgrey.darker(0.6f));
+    auto bounds = getLocalBounds().toFloat();
+
+    juce::ColourGradient bg(juce::Colour(0xFF171C23), bounds.getCentreX(), bounds.getY(),
+                            juce::Colour(0xFF0F1318), bounds.getCentreX(), bounds.getBottom(),
+                            false);
+    g.setGradientFill(bg);
+    g.fillRoundedRectangle(bounds, 8.0f);
 
     // Copy data locally for thread safety
     std::vector<float> localEnv;
@@ -92,7 +98,7 @@ void ColorizedOfflineWaveComponent::paint(juce::Graphics& g)
 
     if (localEnv.empty())
     {
-        g.setColour(juce::Colours::white);
+        g.setColour(juce::Colour(0xFF8892A0));
         g.drawFittedText("No file loaded or empty buffer!",
             getLocalBounds(),
             juce::Justification::centred,
@@ -100,61 +106,146 @@ void ColorizedOfflineWaveComponent::paint(juce::Graphics& g)
         return;
     }
 
-    auto bounds = getLocalBounds().toFloat();
     float w = bounds.getWidth();
     float h = bounds.getHeight();
     int envSz = (int)localEnv.size();
 
-    // Draw region highlight
+    g.setColour(juce::Colour(0x14FFFFFF));
+    for (int i = 1; i < 8; ++i)
+    {
+        float x = bounds.getX() + bounds.getWidth() * ((float)i / 8.0f);
+        g.drawVerticalLine((int)x, bounds.getY() + 10.0f, bounds.getBottom() - 10.0f);
+    }
+
+    // Draw region highlight with gradient-faded edges
     if (selEnd > selStart + 0.000001)
     {
         float rx1 = bounds.getX() + (float)selStart * w;
         float rx2 = bounds.getX() + (float)selEnd * w;
+        float regionW = rx2 - rx1;
+        float feather = juce::jmin(10.0f, regionW * 0.3f);
+
+        // Main fill
         g.setColour(localRegionColour);
-        g.fillRect(rx1, bounds.getY(), rx2 - rx1, bounds.getHeight());
+        g.fillRect(rx1 + feather, bounds.getY(), regionW - feather * 2.0f, bounds.getHeight());
+
+        // Left feather
+        {
+            juce::ColourGradient leftFade(localRegionColour.withAlpha(0.0f), rx1, bounds.getCentreY(),
+                                          localRegionColour, rx1 + feather, bounds.getCentreY(), false);
+            g.setGradientFill(leftFade);
+            g.fillRect(rx1, bounds.getY(), feather, bounds.getHeight());
+        }
+
+        // Right feather
+        {
+            juce::ColourGradient rightFade(localRegionColour, rx2 - feather, bounds.getCentreY(),
+                                           localRegionColour.withAlpha(0.0f), rx2, bounds.getCentreY(), false);
+            g.setGradientFill(rightFade);
+            g.fillRect(rx2 - feather, bounds.getY(), feather, bounds.getHeight());
+        }
+
+        // Bright boundary lines
+        g.setColour(localRegionColour.withAlpha(0.6f));
+        g.drawVerticalLine((int)rx1, bounds.getY(), bounds.getBottom());
+        g.drawVerticalLine((int)rx2, bounds.getY(), bounds.getBottom());
     }
 
-    // Draw waveform
-    for (int i = 0; i < envSz; ++i)
+    // Draw waveform as filled path with gradient
     {
-        float x = (float)i / (float)envSz * w;
-        float amp = localEnv[(size_t)i];
-
-        // Simple amplitude-based color transitions
-        juce::Colour c;
-        if (amp < 0.25f)
-        {
-            // Light green to green
-            juce::Colour lightGreen = juce::Colour(144, 238, 144);
-            c = lightGreen.interpolatedWith(juce::Colours::green, amp / 0.25f);
-        }
-        else if (amp < 0.5f)
-        {
-            c = juce::Colours::green.interpolatedWith(juce::Colours::white, (amp - 0.25f) / 0.25f);
-        }
-        else if (amp < 0.75f)
-        {
-            c = juce::Colours::white.interpolatedWith(juce::Colours::yellow, (amp - 0.5f) / 0.25f);
-        }
-        else
-        {
-            c = juce::Colours::yellow.interpolatedWith(juce::Colours::red, (amp - 0.75f) / 0.25f);
-        }
-        g.setColour(c);
-
         float halfH = h * 0.5f;
         float midY = bounds.getY() + halfH;
-        float mag = amp * halfH;
 
-        g.drawLine(x, midY - mag, x, midY + mag, 1.0f);
+        juce::Path upperPath, lowerPath;
+        upperPath.startNewSubPath(bounds.getX(), midY);
+        lowerPath.startNewSubPath(bounds.getX(), midY);
+
+        for (int i = 0; i < envSz; ++i)
+        {
+            float x = bounds.getX() + (float)i / (float)envSz * w;
+            float amp = localEnv[(size_t)i];
+            float mag = amp * halfH;
+
+            upperPath.lineTo(x, midY - mag);
+            lowerPath.lineTo(x, midY + mag);
+        }
+
+        upperPath.lineTo(bounds.getRight(), midY);
+        upperPath.closeSubPath();
+        lowerPath.lineTo(bounds.getRight(), midY);
+        lowerPath.closeSubPath();
+
+        // Gradient fill: amber at peaks, dark brown at center
+        {
+            juce::ColourGradient upperGrad(juce::Colour(0xFFFFB347), bounds.getCentreX(), bounds.getY(),
+                                           juce::Colour(0xFF3A2A18), bounds.getCentreX(), midY,
+                                           false);
+            g.setGradientFill(upperGrad);
+            g.fillPath(upperPath);
+        }
+        {
+            juce::ColourGradient lowerGrad(juce::Colour(0xFF3A2A18), bounds.getCentreX(), midY,
+                                           juce::Colour(0xFFFFB347), bounds.getCentreX(), bounds.getBottom(),
+                                           false);
+            g.setGradientFill(lowerGrad);
+            g.fillPath(lowerPath);
+        }
+
+        // Edge stroke lines for crispness
+        g.setColour(juce::Colour(0xAAFFB347));
+        g.strokePath(upperPath, juce::PathStrokeType(0.8f));
+        g.strokePath(lowerPath, juce::PathStrokeType(0.8f));
     }
 
-    // Draw the playhead line
+    // Subtle amber glow band at center line (reflection glow)
+    {
+        float midY = bounds.getY() + h * 0.5f;
+        juce::ColourGradient centerGlow(juce::Colour(0x18FFB347), bounds.getCentreX(), midY - 4.0f,
+                                        juce::Colours::transparentBlack, bounds.getCentreX(), midY + 8.0f,
+                                        false);
+        g.setGradientFill(centerGlow);
+        g.fillRect(bounds.getX(), midY - 4.0f, w, 12.0f);
+    }
+
+    // Center line
+    g.setColour(juce::Colour(0xFF39424C));
+    g.drawHorizontalLine((int)(bounds.getY() + h * 0.5f), bounds.getX(), bounds.getRight());
+
+    // Border
+    g.setColour(juce::Colour(0xFF313A44));
+    g.drawRoundedRectangle(bounds.reduced(0.5f), 8.0f, 1.0f);
+
+    // Draw the playhead with shadow, glow, solid line, and triangle indicator
     if (localPlayhead >= 0.0 && localPlayhead <= 1.0)
     {
         float px = bounds.getX() + (float)localPlayhead * w;
+
+        // Shadow line (offset)
+        g.setColour(juce::Colours::black.withAlpha(0.4f));
+        g.drawLine(px + 1.5f, bounds.getY() + 1.0f, px + 1.5f, bounds.getBottom() - 1.0f, 2.0f);
+
+        // Wider glow line
+        g.setColour(localPlayheadColour.withAlpha(0.18f));
+        g.drawLine(px, bounds.getY() + 1.0f, px, bounds.getBottom() - 1.0f, 6.0f);
+
+        // Solid line
         g.setColour(localPlayheadColour);
-        g.drawLine(px, bounds.getY(), px, bounds.getBottom(), 2.0f);
+        g.drawLine(px, bounds.getY() + 1.0f, px, bounds.getBottom() - 1.0f, 1.5f);
+
+        // Triangle indicator at top (replacing circle)
+        {
+            juce::Path tri;
+            tri.addTriangle(px - 5.0f, bounds.getY() + 2.0f,
+                            px + 5.0f, bounds.getY() + 2.0f,
+                            px, bounds.getY() + 10.0f);
+
+            // Glow halo behind triangle
+            g.setColour(localPlayheadColour.withAlpha(0.25f));
+            g.fillEllipse(px - 7.0f, bounds.getY(), 14.0f, 14.0f);
+
+            g.setColour(localPlayheadColour);
+            g.fillPath(tri);
+        }
     }
 }
 
@@ -206,7 +297,7 @@ void ColorizedOfflineWaveComponent::mouseUp(const juce::MouseEvent& event)
     float w = (float)getWidth();
     float norm = juce::jlimit(0.0f, 1.0f, x / w);
 
-    double startVal, endVal;
+    double startVal = 0.0, endVal = 0.0;
     bool wasSelecting = false;
 
     {
@@ -255,13 +346,16 @@ void ColorizedOfflineWaveComponent::setPlayheadColor(juce::Colour c)
 
 void ColorizedOfflineWaveComponent::setRegionSelectionNormalized(double startNorm, double endNorm)
 {
-    // Call asynchronously so we don't block the audio or cause thread conflicts
-    juce::MessageManager::callAsync([this, startNorm, endNorm]()
+    // Use SafePointer to avoid use-after-free if the component is destroyed before callback
+    auto safeThis = juce::Component::SafePointer<ColorizedOfflineWaveComponent>(this);
+    juce::MessageManager::callAsync([safeThis, startNorm, endNorm]()
         {
-            juce::ScopedLock sl(bufferLock);
-            regionStartNorm = juce::jlimit(0.0, 1.0, startNorm);
-            regionEndNorm = juce::jlimit(0.0, 1.0, endNorm);
-            isSelectingRegion = true;
-            repaint();
+            if (safeThis == nullptr)
+                return;
+            juce::ScopedLock sl(safeThis->bufferLock);
+            safeThis->regionStartNorm = juce::jlimit(0.0, 1.0, startNorm);
+            safeThis->regionEndNorm = juce::jlimit(0.0, 1.0, endNorm);
+            safeThis->isSelectingRegion = true;
+            safeThis->repaint();
         });
 }

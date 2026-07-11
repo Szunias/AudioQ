@@ -3,6 +3,7 @@
 #include <JuceHeader.h>
 #include <functional>
 #include <vector>
+#include <atomic>
 
 /**
  * AudioFilePlayer
@@ -74,10 +75,10 @@ public:
     // Random / Granular
     //==============================================================================
     void setRandomMode(bool shouldEnable);
-    bool isRandomMode() const { return randomMode; }
+    bool isRandomMode() const { return randomMode.load(); }
 
     void setGranularMode(bool enable);
-    bool isGranularMode() const { return granularMode; }
+    bool isGranularMode() const { return granularMode.load(); }
 
     // Parameters used if needed
     void setGrainSize(float sizeSec) { grainSizeSec = sizeSec; }
@@ -124,11 +125,11 @@ private:
 
     double currentSampleRate = 0.0;
 
-    // Region-based loop
-    bool   looping = false;
-    bool   useRegionLoop = false;
-    double regionStartSec = 0.0;
-    double regionEndSec = 0.0;
+    // Region-based loop (atomic for thread-safe audio/UI access)
+    std::atomic<bool>   looping { false };
+    std::atomic<bool>   useRegionLoop { false };
+    std::atomic<double> regionStartSec { 0.0 };
+    std::atomic<double> regionEndSec { 0.0 };
 
     // File info
     double    loadedSampleRate = 0.0;
@@ -138,14 +139,14 @@ private:
     // Offline buffer for waveform
     juce::AudioBuffer<float> offlineBuffer;
 
-    // Random / Granular
-    bool randomMode = false;
-    bool granularMode = false;
+    // Random / Granular (atomic for thread-safe audio/UI access)
+    std::atomic<bool> randomMode { false };
+    std::atomic<bool> granularMode { false };
 
     float grainSizeSec = 0.05f;
     float grainDensity = 3.0f;
 
-    int crossfadeSamples = 0;
+    std::atomic<int> crossfadeSamples { 0 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(AudioFilePlayer)
 };

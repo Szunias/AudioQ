@@ -1,5 +1,4 @@
 #include "AudioFilePlayer.h"
-#include <random>
 
 /**
  * AudioFilePlayer.cpp
@@ -141,37 +140,36 @@ void AudioFilePlayer::releaseResources()
 //==============================================================================
 void AudioFilePlayer::setLooping(bool shouldLoop)
 {
-    looping = shouldLoop;
+    looping.store(shouldLoop);
 }
 
 void AudioFilePlayer::setRegionLoop(double startSec, double endSec, bool enable)
 {
-    regionStartSec = juce::jmax(0.0, startSec);
-    regionEndSec = juce::jmax(regionStartSec, endSec);
-    useRegionLoop = enable;
+    double clampedStart = juce::jmax(0.0, startSec);
+    regionStartSec.store(clampedStart);
+    regionEndSec.store(juce::jmax(clampedStart, endSec));
+    useRegionLoop.store(enable);
 }
 
 //==============================================================================
 void AudioFilePlayer::setRandomMode(bool shouldEnable)
 {
-    randomMode = shouldEnable;
-    if (randomMode)
+    randomMode.store(shouldEnable);
+    if (shouldEnable)
     {
-        // If randomMode is on, also ensure region-based loop
-        looping = true;
-        useRegionLoop = true;
+        looping.store(true);
+        useRegionLoop.store(true);
         generateRandomRegion();
     }
 }
 
 void AudioFilePlayer::setGranularMode(bool enable)
 {
-    granularMode = enable;
-    if (granularMode)
+    granularMode.store(enable);
+    if (enable)
     {
-        // Similarly ensure region-based loop
-        looping = true;
-        useRegionLoop = true;
+        looping.store(true);
+        useRegionLoop.store(true);
         generateRandomRegion();
     }
 }
@@ -200,19 +198,33 @@ void AudioFilePlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& info
         return;
     }
 
+    if (currentSampleRate <= 0.0)
+    {
+        info.clearActiveBufferRegion();
+        return;
+    }
+
     double startPos = transport.getCurrentPosition();
     double blockEnd = startPos + (info.numSamples / currentSampleRate);
     double audioLen = getLength();
 
+    // Snapshot atomic state for consistent reads within this block
+    bool localLooping = looping.load();
+    bool localUseRegion = useRegionLoop.load();
+    double localRegionStart = regionStartSec.load();
+    double localRegionEnd = regionEndSec.load();
+    bool localRandomMode = randomMode.load();
+    bool localGranularMode = granularMode.load();
+
     //--------------------------------------------------------------------------------
     // Region-based loop (works for random or granular or normal region)
     //--------------------------------------------------------------------------------
-    if (useRegionLoop && looping && (regionEndSec > regionStartSec))
+    if (localUseRegion && localLooping && (localRegionEnd > localRegionStart))
     {
-        if (blockEnd > regionEndSec)
+        if (blockEnd > localRegionEnd)
         {
-            // We'll split the block into 2 parts: up to regionEndSec, then from regionStart
-            int samplesUntilEnd = juce::roundToInt((regionEndSec - startPos) * currentSampleRate);
+            // We'll split the block into 2 parts: up to regionEnd, then from regionStart
+            int samplesUntilEnd = juce::roundToInt((localRegionEnd - startPos) * currentSampleRate);
             samplesUntilEnd = juce::jlimit(0, info.numSamples, samplesUntilEnd);
 
             // First portion until region end
@@ -224,7 +236,7 @@ void AudioFilePlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& info
                 resamplingSource.getNextAudioBlock(firstChunk);
 
                 // Fade out at region boundary if crossfade is enabled
-                int fadeSamps = juce::jmin(crossfadeSamples, samplesUntilEnd);
+                int fadeSamps = juce::jmin(crossfadeSamples.load(), samplesUntilEnd);
                 if (fadeSamps > 0)
                     fadeOut(firstChunk, fadeSamps);
             }
@@ -234,10 +246,10 @@ void AudioFilePlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& info
             if (secondChunkSize > 0)
             {
                 // If random/granular => choose new random region
-                if (randomMode || granularMode)
+                if (localRandomMode || localGranularMode)
                     generateRandomRegion();
                 else
-                    transport.setPosition(regionStartSec);
+                    transport.setPosition(localRegionStart);
 
                 juce::AudioSourceChannelInfo secondChunk(info.buffer,
                     info.startSample + samplesUntilEnd,
@@ -245,7 +257,7 @@ void AudioFilePlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& info
                 resamplingSource.getNextAudioBlock(secondChunk);
 
                 // Fade in from region start
-                int fadeSamps = juce::jmin(crossfadeSamples, secondChunkSize);
+                int fadeSamps = juce::jmin(crossfadeSamples.load(), secondChunkSize);
                 if (fadeSamps > 0)
                     fadeIn(secondChunk, fadeSamps);
             }
@@ -258,15 +270,15 @@ void AudioFilePlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& info
 
         // If position somehow advanced beyond endSec, pick new region or jump
         double newPos = transport.getCurrentPosition();
-        if (newPos >= regionEndSec)
+        if (newPos >= localRegionEnd)
         {
-            if (randomMode || granularMode)
+            if (localRandomMode || localGranularMode)
                 generateRandomRegion();
             else
-                transport.setPosition(regionStartSec);
+                transport.setPosition(localRegionStart);
         }
     }
-    else if (looping && audioLen > 0.0)
+    else if (localLooping && audioLen > 0.0)
     {
         // Normal full-file loop
         if (blockEnd > audioLen)
@@ -282,7 +294,7 @@ void AudioFilePlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& info
                     samplesUntilEnd);
                 resamplingSource.getNextAudioBlock(firstChunk);
 
-                int fadeSamps = juce::jmin(crossfadeSamples, samplesUntilEnd);
+                int fadeSamps = juce::jmin(crossfadeSamples.load(), samplesUntilEnd);
                 if (fadeSamps > 0)
                     fadeOut(firstChunk, fadeSamps);
             }
@@ -298,7 +310,7 @@ void AudioFilePlayer::getNextAudioBlock(const juce::AudioSourceChannelInfo& info
                     secondChunkSize);
                 resamplingSource.getNextAudioBlock(secondChunk);
 
-                int fadeSamps = juce::jmin(crossfadeSamples, secondChunkSize);
+                int fadeSamps = juce::jmin(crossfadeSamples.load(), secondChunkSize);
                 if (fadeSamps > 0)
                     fadeIn(secondChunk, fadeSamps);
             }
@@ -330,8 +342,9 @@ void AudioFilePlayer::generateRandomRegion()
         return;
 
     // Different region lengths for random vs granular
-    double minLen = randomMode ? 0.1 : 0.05;
-    double maxLen = randomMode ? 3.0 : 0.20;
+    bool isRandom = randomMode.load();
+    double minLen = isRandom ? 0.1 : 0.05;
+    double maxLen = isRandom ? 3.0 : 0.20;
 
     if (minLen > fileLen)
         minLen = fileLen * 0.5;
@@ -340,33 +353,34 @@ void AudioFilePlayer::generateRandomRegion()
     if (range < 0.0)
         range = 0.0;
 
-    // Generate a random start
-    double newStart = ((double)std::rand() / RAND_MAX) * range;
-    double length = minLen + ((double)std::rand() / RAND_MAX) * (maxLen - minLen);
+    // Generate a random start (thread-safe RNG)
+    auto& rng = juce::Random::getSystemRandom();
+    double newStart = rng.nextDouble() * range;
+    double length = minLen + rng.nextDouble() * (maxLen - minLen);
     double newEnd = newStart + length;
     if (newEnd > fileLen)
         newEnd = fileLen;
 
-    regionStartSec = newStart;
-    regionEndSec = newEnd;
+    regionStartSec.store(newStart);
+    regionEndSec.store(newEnd);
 
     // Move transport to new region start
-    transport.setPosition(regionStartSec);
+    transport.setPosition(newStart);
 
     // Notify UI (ColorizedOfflineWave) if needed
     if (onRandomRegionChanged)
     {
-        double normStart = regionStartSec / fileLen;
-        double normEnd = regionEndSec / fileLen;
+        double normStart = newStart / fileLen;
+        double normEnd = newEnd / fileLen;
 
         // Create some random colors for region + playhead
         juce::Colour c1 = juce::Colour::fromHSV(
-            (float)(std::rand() % 360) / 360.0f,
-            0.4f + 0.4f * ((float)std::rand() / RAND_MAX),
+            rng.nextFloat(),
+            0.4f + 0.4f * rng.nextFloat(),
             1.0f, 0.3f
         );
         juce::Colour c2 = juce::Colour::fromHSV(
-            (float)(std::rand() % 360) / 360.0f,
+            rng.nextFloat(),
             0.9f,
             0.95f,
             1.0f
@@ -379,7 +393,7 @@ void AudioFilePlayer::generateRandomRegion()
 //------------------------------------------------------------------------------
 void AudioFilePlayer::fadeOut(const juce::AudioSourceChannelInfo& sourceInfo, int fadeSamps)
 {
-    if (fadeSamps < 1)
+    if (fadeSamps <= 1)
         return;
 
     int startOffset = sourceInfo.numSamples - fadeSamps;
@@ -402,7 +416,7 @@ void AudioFilePlayer::fadeOut(const juce::AudioSourceChannelInfo& sourceInfo, in
 
 void AudioFilePlayer::fadeIn(const juce::AudioSourceChannelInfo& sourceInfo, int fadeSamps)
 {
-    if (fadeSamps < 1)
+    if (fadeSamps <= 1)
         return;
 
     auto* buffer = const_cast<juce::AudioBuffer<float>*>(sourceInfo.buffer);

@@ -80,8 +80,8 @@ private:
     juce::CriticalSection bufferLock;
 
     // Appearance
-    juce::Colour regionSelectionColour = juce::Colours::yellow.withAlpha(0.25f);
-    juce::Colour playheadColour = juce::Colours::limegreen;
+    juce::Colour regionSelectionColour = juce::Colour(0xFFFFB347).withAlpha(0.14f);
+    juce::Colour playheadColour = juce::Colour(0xFFFFB347);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ColorizedOfflineWaveComponent)
 };

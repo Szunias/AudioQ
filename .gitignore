@@ -70,3 +70,6 @@ $RECYCLE.BIN/
 .vscode/
 *.sublime-project
 *.sublime-workspace
+
+# CMake
+build/

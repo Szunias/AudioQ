@@ -1,6 +1,7 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include <atomic>
 #include "AudioFilePlayer.h"
 #include "MyLookAndFeel.h"
 
@@ -14,6 +15,10 @@
  *  - Gain & tempo (via resampling),
  *  - Granular (grainSize/grainDensity),
  *  - Manual tremolo effect (enabled via a toggle, with rate/depth),
+ *  - Bitcrusher (bit depth + downsample reduction),
+ *  - Stutter (repeating captured audio chunk),
+ *  - Reverse (chunk-based audio reversal),
+ *  - Dry/Wet mix for the effects chain,
  *  - A buffer for real-time waveform visualization,
  *  - Detecting dangerously loud volume and stopping audio if it exceeds a threshold.
  */
@@ -78,13 +83,17 @@ public:
     //==============================================================================
     // Volume Safety
     //==============================================================================
-    bool isDangerousVolumeDetected() const { return dangerousVolumeDetected; }
-    void setDangerousVolumeDetected(bool shouldStop) { dangerousVolumeDetected = shouldStop; }
+    bool isDangerousVolumeDetected() const { return dangerousVolumeDetected.load(); }
+    void setDangerousVolumeDetected(bool shouldStop) { dangerousVolumeDetected.store(shouldStop); }
 
     //==============================================================================
-    // Tremolo on/off
+    // Effect toggles (thread-safe)
     //==============================================================================
-    void setTremoloEnabled(bool enable) { tremoloOn = enable; }
+    void setFiltersEnabled(bool enable) { filtersOn.store(enable); }
+    void setTremoloEnabled(bool enable) { tremoloOn.store(enable); }
+    void setCompressorEnabled(bool enable) { compressorOn.store(enable); }
+    void setStutterEnabled(bool enable) { stutterOn.store(enable); if (!enable) stutterCaptured.store(false); }
+    void setReverseEnabled(bool enable) { reverseOn.store(enable); if (!enable) reverseChunkReady.store(false); }
 
 private:
     /** Creates the set of parameters used by AudioProcessorValueTreeState. */
@@ -108,13 +117,41 @@ private:
     juce::AudioBuffer<float> visualizerBuffer;
     juce::CriticalSection    bufferLock;
 
-    // Volume safety
-    bool dangerousVolumeDetected = false;
+    // Volume safety (atomic for thread-safe UI/audio thread access)
+    std::atomic<bool> dangerousVolumeDetected { false };
 
-    // Manual Tremolo
-    bool  tremoloOn = false;
+    // Effect toggles
+    std::atomic<bool> filtersOn { false };
+    std::atomic<bool> compressorOn { false };
+    std::atomic<bool> tremoloOn { false };
     float tremoloPhase = 0.0f;
     double currentSR = 44100.0;
+
+    // Bitcrusher state (maintained across blocks for continuity)
+    float crushHeldSample[2] = { 0.0f, 0.0f };
+    int   crushHoldCounter = 0;
+
+    // Stutter state (atomics for thread-safe toggle from UI)
+    std::atomic<bool> stutterOn { false };
+    juce::AudioBuffer<float> stutterBuffer;
+    int  stutterReadPos = 0;
+    int  stutterLength = 0;
+    std::atomic<bool> stutterCaptured { false };
+
+    // Stutter history buffer (continuously records audio for meaningful captures)
+    juce::AudioBuffer<float> stutterHistory;
+    int  stutterHistoryWritePos = 0;
+    int  stutterHistorySize = 0;
+
+    // Pre-allocated dry buffer for dry/wet mixing (avoids audio-thread allocation)
+    juce::AudioBuffer<float> dryBuffer;
+
+    // Reverse (chunk-based glitch for an audible reversed phrase)
+    std::atomic<bool> reverseOn { false };
+    juce::AudioBuffer<float> reverseBuffer;
+    int  reverseReadPos = 0;
+    int  reverseLength = 0;
+    std::atomic<bool> reverseChunkReady { false };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NewProjectAudioProcessor)
 };

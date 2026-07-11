@@ -14,7 +14,8 @@
  *  - Offline waveform display (ColorizedOfflineWaveComponent),
  *  - A drag-and-drop area (DragDropOfflineWave),
  *  - A bottom real-time waveform (CustomDynamicWaveComponent),
- *  - Various Sliders & Buttons for Gain, Tempo, HPF, LPF, Compressor, Granular, Tremolo, etc.
+ *  - Various Sliders & Buttons for Gain, Tempo, HPF, LPF, Compressor, Granular, Tremolo,
+ *    Bitcrusher, Stutter, Reverse, Dry/Wet, etc.
  *  - A volume-exceeded warning mechanism (if the audio is dangerously loud).
  */
 class NewProjectAudioProcessorEditor : public juce::AudioProcessorEditor,
@@ -60,10 +61,12 @@ private:
     juce::Slider gainSlider, tempoSlider;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> gainAttachment, tempoAttachment;
 
+    juce::TextButton filterEnableButton{ "Filters OFF" };
     juce::Slider lpfSlider, hpfSlider;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> lpfAttachment, hpfAttachment;
 
     // Compressor
+    juce::TextButton compEnableButton{ "Comp OFF" };
     juce::Slider compThreshSlider, compRatioSlider, compAttackSlider, compReleaseSlider;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>
         compThreshAttachment, compRatioAttachment, compAttackAttachment, compReleaseAttachment;
@@ -78,6 +81,13 @@ private:
     juce::Slider tremoloDepthSlider;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> tremoloRateAttachment, tremoloDepthAttachment;
 
+    // Glitch section
+    juce::Slider crushBitsSlider, crushDownsampleSlider, stutterRateSlider, dryWetSlider;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>
+        crushBitsAttachment, crushDownsampleAttachment, stutterRateAttachment, dryWetAttachment;
+    juce::TextButton stutterEnableButton{ "Stutter" };
+    juce::TextButton reverseButton{ "Reverse" };
+
     //==============================================================================
     // Buttons
     juce::TextButton playButton{ "Play" };
@@ -90,11 +100,18 @@ private:
     juce::Label compThreshLabel, compRatioLabel, compAttackLabel, compReleaseLabel;
     juce::Label grainSizeLabel, grainDensityLabel;
     juce::Label tremoloRateLabel, tremoloDepthLabel;
+    juce::Label crushBitsLabel, crushDownsampleLabel, stutterRateLabel, dryWetLabel;
 
     //==============================================================================
     // Volume-exceeded warning
     juce::Label     volumeExceededLabel;
     juce::TextButton continueButton{ "Continue" };
+
+    //==============================================================================
+    // Section panel bounds (computed in resized, drawn in paint)
+    juce::Rectangle<float> sourceSection, modeSection, liveSection,
+                            mainSection, filterSection, compSection,
+                            granularSection, tremoloSection, glitchSection;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NewProjectAudioProcessorEditor)
 };
