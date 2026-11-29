@@ -1,0 +1,1470 @@
+#pragma once
+
+#include <juce_dsp/juce_dsp.h>
+#include "BleedCanceller.h"
+#include "BandLayout.h"
+#include "RealFFT.h"
+#include "GoboTelemetry.h"
+#include "OffsetFinder.h"
+#include "TripleBuffer.h"
+#include <atomic>
+
+/** Plain parameter snapshot handed to the engine once per block. */
+struct GoboParams
+{
+    enum Mode    { track = 0, learn, hold };
+    enum RefMode { autoRef = 0, monoSum, dual };
+    enum Source  { playback = 0, closeMic };
+    enum Listen  { output = 0, removed, model, input };
+
+    static constexpr float kFullReductionDb = -60.0f;   // bottom of the range means "Full"
+
+    float reductionDb  = kFullReductionDb;
+    float residual     = 0.6f;     // 0..2 (beta)
+    float floorDb      = -20.0f;
+    int   mode         = track;
+    float learnTimeSec = 8.0f;     // cap
+    float speed        = 0.5f;     // 0..1
+    float pathMs       = 80.0f;
+    int   lookaheadIdx = 2;        // {0, 1, 3, 10} ms
+    float refOffsetMs  = 0.0f;     // 0..500 ms
+    int   refMode      = autoRef;
+    int   source       = playback;
+    float proximityDb  = 0.0f;
+    float focusLowHz   = 20.0f;
+    float focusHighHz  = 20000.0f;
+    float refGateDb    = -70.0f;
+    int   listen       = output;
+    float mix          = 1.0f;
+    float outputDb     = 0.0f;
+    bool  bypass       = false;
+
+    static float lookaheadMs (int idx) noexcept
+    {
+        static constexpr float v[] = { 0.0f, 1.0f, 3.0f, 10.0f };
+        return v[juce::jlimit (0, 3, idx)];
+    }
+
+    /** Kalman tracking time constant for the Speed control: 20 s .. 0.2 s. */
+    static float trackingSeconds (float speed) noexcept
+    {
+        return 20.0f * std::pow (0.01f, juce::jlimit (0.0f, 1.0f, speed));
+    }
+};
+
+/**
+    GoboEngine — the complete GOBO signal path.
+
+        mic --[delay Dmax]--------------------------+--> canceller --e, yhat--> WOLA post --> out
+        ref --[delay Dmax - lookahead + refOffset]--+
+
+    1. Linear canceller (BleedCanceller): learns the bleed path from the
+       reference into the mic and predicts the bleed (yhat), hop by hop.
+    2. Never-worse protection: snapshot rollback when the canceller makes the
+       signal louder (Track/Learn), subtraction gate (Hold), and a per-band
+       output <= input clamp in the post stage.
+    3. WOLA post stage (sqrt-Hann, N = 4 hops, perfect reconstruction):
+         L = M - alpha * Yhat               exact, phase-coherent subtraction
+         O = clamp * G * L                  optional residual suppressor
+       G comes from a regression of the residual power on the model power per
+       ERB band (only on bleed-dominant frames) plus a late-tail term that
+       extends the learned path's decay beyond the model length.
+    4. Listen (output / removed / model / input-matched), mix, output gain and
+       bypass are applied in the spectral domain on the same aligned grid.
+
+    Latency = N + Dmax samples and never changes at a given sample rate.
+
+    Threading: everything except prepare() and the model/telemetry exchange
+    runs on the audio thread. The learned model leaves through a wait-free
+    triple buffer and enters through a try-locked hand-off, so saving or
+    loading a session never makes the audio thread wait or skip cancellation.
+*/
+class GoboEngine
+{
+public:
+    static constexpr float kMaxLookaheadMs = 10.0f;
+    static constexpr float kMaxPathMs      = 250.0f;
+    static constexpr float kMaxRefOffsetMs = 500.0f;
+    static constexpr int   kOverlap        = 4;
+
+    GoboEngine() = default;
+
+    static int hopForRate (double sr) noexcept
+    {
+        const int target = juce::roundToInt (256.0 * sr / 48000.0);
+        return juce::jlimit (128, 1024, juce::nextPowerOfTwo (juce::jmax (1, target - target / 3)));
+    }
+
+    static int latencyFor (double sr) noexcept
+    {
+        return kOverlap * hopForRate (sr) + (int) std::ceil (kMaxLookaheadMs * 0.001 * sr);
+    }
+
+    int getLatencySamples() const noexcept { return N + maxLookahead; }
+    int getHop() const noexcept            { return B; }
+    double getSampleRate() const noexcept  { return sampleRate; }
+    bool isPrepared() const noexcept       { return preparedFlag; }
+
+    void setOffsetFinder (OffsetFinder* f) noexcept { finder = f; }
+
+    /** Test hook: logs main channel 0's applied post-stage band gains (dB, numBands per frame). */
+    void setDebugGainLog (float* dst, int capacityFloats) noexcept { gainLog = dst; gainLogCap = capacityFloats; gainLogCount = 0; }
+    int getDebugGainLogCount() const noexcept { return gainLogCount; }
+    const BandLayout& getBandLayout() const noexcept { return layout; }
+    float getBandLocalRatio (int b) const noexcept { return bandLocalRatio[(size_t) b]; }
+    const BleedCanceller& getCanceller() const noexcept { return canceller; }
+
+    //==============================================================================
+    void prepare (double sr, int maxBlockSize, int numMainChannels)
+    {
+        sampleRate = sr;
+        numMain    = juce::jlimit (1, 2, numMainChannels);
+        B          = hopForRate (sr);
+        N          = kOverlap * B;
+        K          = N / 2 + 1;
+        maxBlock   = juce::jmax (1, maxBlockSize);
+
+        maxLookahead  = (int) std::ceil (kMaxLookaheadMs * 0.001 * sr);
+        maxPartitions = (int) std::ceil ((kMaxPathMs + kMaxLookaheadMs) * 0.001 * sr / B);
+        const int maxRefDelay = maxLookahead + (int) std::ceil (kMaxRefOffsetMs * 0.001 * sr);
+
+        canceller.prepare (B, maxPartitions, numMain);
+        const size_t coeffs = (size_t) maxPartitions * (size_t) (B + 1);
+        for (auto* snap : { &snapshot, &learnRef })
+            for (auto& row : *snap)
+                for (auto& f : row)
+                {
+                    f.Wre.assign (coeffs, 0.0f);
+                    f.Wim.assign (coeffs, 0.0f);
+                }
+        for (int i = 0; i < 3; ++i)
+        {
+            auto& m = modelOut.slot (i);
+            for (auto& row : m.re) for (auto& v : row) v.assign (coeffs, 0.0f);
+            for (auto& row : m.im) for (auto& v : row) v.assign (coeffs, 0.0f);
+        }
+        shiftTemp.assign ((size_t) maxPartitions * (size_t) B, 0.0f);
+        cancFftObj = std::make_unique<RealFFT> (juce::roundToInt (std::log2 (2.0 * B)));
+
+        fft = std::make_unique<RealFFT> (juce::roundToInt (std::log2 ((double) N)));
+        window.assign ((size_t) N, 0.0f);
+        double wsum = 0.0;
+        for (int i = 0; i < N; ++i)
+        {
+            const double hann = 0.5 - 0.5 * std::cos (2.0 * juce::MathConstants<double>::pi * i / N);
+            window[(size_t) i] = (float) std::sqrt (hann);
+            wsum += window[(size_t) i];
+        }
+        double s = 0.0;
+        for (int k = 0; k < kOverlap; ++k)
+            s += (double) window[(size_t) (k * B)] * window[(size_t) (k * B)];
+        olaScale  = (float) (1.0 / s);
+        powerNorm = (float) (4.0 / (wsum * wsum));
+
+        layout.build (sr, N, 20.0, 20000.0, 1.0, 2.0);
+
+        // Canceller-grid bins -> post-stage bands (same triangular weights by frequency)
+        const int Kc = B + 1;
+        cancBand.assign ((size_t) Kc, 0);
+        cancWeight.assign ((size_t) Kc, 1.0f);
+        for (int k = 0; k < Kc; ++k)
+        {
+            const double e = BandLayout::hzToErbRate (k * sr / (2.0 * B));
+            int b = 0;
+            float wgt = 1.0f;
+            if (e >= layout.erbRate[(size_t) layout.numBands - 1]) { b = layout.numBands - 2; wgt = 0.0f; }
+            else if (e > layout.erbRate[0])
+            {
+                while (b < layout.numBands - 2 && e >= layout.erbRate[(size_t) b + 1]) ++b;
+                wgt = (float) (1.0 - (e - layout.erbRate[(size_t) b]) / (layout.erbRate[(size_t) b + 1] - layout.erbRate[(size_t) b]));
+            }
+            cancBand[(size_t) k] = b;
+            cancWeight[(size_t) k] = wgt;
+        }
+        lateTail.assign ((size_t) Kc, 0.0f);
+
+        for (int c = 0; c < 2; ++c)
+        {
+            micRing[(size_t) c].assign ((size_t) N, 0.0f);
+            yRing[(size_t) c].assign ((size_t) N, 0.0f);
+            outAcc[(size_t) c].assign ((size_t) N, 0.0f);
+            hopMic[(size_t) c].assign ((size_t) B, 0.0f);
+            hopY[(size_t) c].assign ((size_t) B, 0.0f);
+            hopE[(size_t) c].assign ((size_t) B, 0.0f);
+            hopKey[(size_t) c].assign ((size_t) B, 0.0f);
+            specM[(size_t) c].assign ((size_t) N * 2, 0.0f);
+            specY[(size_t) c].assign ((size_t) N * 2, 0.0f);
+        }
+        rawMic.assign ((size_t) maxBlock, 0.0f);
+        rawRef.assign ((size_t) maxBlock, 0.0f);
+        binAlpha.assign ((size_t) K, 1.0f);
+        binScratch.assign ((size_t) K, 0.0f);
+        specScratchM.assign ((size_t) K, 0.0f);
+        specScratchY.assign ((size_t) K, 0.0f);
+        specScratchO.assign ((size_t) K, 0.0f);
+        cancMask.assign ((size_t) Kc, 1.0f);
+        muScale.assign ((size_t) Kc, 1.0f);
+
+        micDelayCap = juce::nextPowerOfTwo (maxLookahead + maxBlock + 1);
+        keyDelayCap = juce::nextPowerOfTwo (maxRefDelay + maxBlock + 1);
+        for (auto& d : micDelay) d.assign ((size_t) micDelayCap, 0.0f);
+        for (auto& d : keyDelay) d.assign ((size_t) keyDelayCap, 0.0f);
+
+        for (int i = 0; i < GoboTelemetry::kSpectrumPoints; ++i)
+        {
+            const double f0 = 20.0 * std::pow (1000.0, (double) i / GoboTelemetry::kSpectrumPoints);
+            const double f1 = 20.0 * std::pow (1000.0, (double) (i + 1) / GoboTelemetry::kSpectrumPoints);
+            specLo[(size_t) i] = juce::jlimit (0, K - 1, (int) std::floor (f0 * N / sr));
+            specHi[(size_t) i] = juce::jlimit (specLo[(size_t) i], K - 1, (int) std::ceil (f1 * N / sr));
+        }
+
+        lastFocusLo = lastFocusHi = -1.0f;
+        appliedLookaheadIdx = -1;
+        appliedRefOffset = -1;
+        appliedTopologyKey = -1;
+        modelStep = 0;
+        resetAll();
+        preparedFlag = true;
+    }
+
+    /** Clears all audio history (delay lines, FIFOs, meters) but keeps the learned path.
+        This is what AudioProcessor::reset() maps to: hosts call it on transport changes. */
+    void clearBuffers() noexcept
+    {
+        canceller.clearHistory();
+        for (auto* v : { &micRing, &yRing, &outAcc })
+            for (auto& r : *v) std::fill (r.begin(), r.end(), 0.0f);
+        for (auto& d : micDelay) std::fill (d.begin(), d.end(), 0.0f);
+        for (auto& d : keyDelay) std::fill (d.begin(), d.end(), 0.0f);
+        std::fill (lateTail.begin(), lateTail.end(), 0.0f);
+        micWrite = keyWrite = writePos = hopCount = 0;
+        resetMeters();
+        guardOverHops = inflateHops = guardLatchHops = guardQuietHops = snapshotTimer = 0;
+        cancelGate = 1.0f;
+    }
+
+    /** Clears everything including the learned path (not concurrently with process()). */
+    void resetAll() noexcept
+    {
+        canceller.reset();
+        clearBuffers();
+        snapshotValid = false;
+        learnElapsed = 0.0f;
+        learnComplete.store (false);
+        lastMode = -1;
+        convergedSec = 0.0f;
+        guardCount = 0;
+        realignRemaining = 0;
+        autoDual = false;
+        autoTimer = autoDwell = 0.0f;
+    }
+
+    void setParams (const GoboParams& p) noexcept { params = p; }
+
+    /** Any thread: forget the learned path (applied at the next hop). */
+    void requestResetPath() noexcept { resetRequest.store (true); }
+
+    /** Any thread: start a fresh Learn pass (applied at the next hop). */
+    void requestLearn() noexcept { learnRequest.store (true); }
+
+    bool isLearnComplete() const noexcept { return learnComplete.load(); }
+
+    /** Single consumer (the editor). */
+    TripleBuffer<GoboTelemetry>& getTelemetry() noexcept        { return telemetry; }
+    TripleBuffer<GoboPathSnapshot>& getPathSnapshot() noexcept  { return pathOut; }
+
+    //==============================================================================
+    /** Processes one block in place. key may be nullptr / 0 channels (no sidechain). */
+    void process (float* const* main, int numMainCh, const float* const* key, int numKeyCh, int numSamples) noexcept
+    {
+        const int nm = juce::jmin (numMainCh, numMain);
+        const int nk = key != nullptr ? juce::jmin (numKeyCh, 2) : 0;
+        refConnected = nk > 0;
+        numKeyChannels = nk;
+
+        applyPendingModel();
+        applyStructuralParams (nk);
+
+        const int la = juce::roundToInt (GoboParams::lookaheadMs (params.lookaheadIdx) * 0.001 * sampleRate);
+        const int off = juce::roundToInt (juce::jlimit (0.0f, kMaxRefOffsetMs, params.refOffsetMs) * 0.001 * sampleRate);
+        const int keyDelaySamples = juce::jmax (0, maxLookahead - la + off);
+        const int mask = N - 1;
+        const int mMask = micDelayCap - 1, kMask = keyDelayCap - 1;
+
+        int done = 0;
+        while (done < numSamples)
+        {
+            const int n = juce::jmin (B - hopCount, numSamples - done);
+
+            for (int c = 0; c < numMain; ++c)
+            {
+                float* io = c < nm ? main[c] + done : nullptr;
+                auto& d = micDelay[(size_t) c];
+                float* acc = outAcc[(size_t) c].data();
+                float* hm = hopMic[(size_t) c].data() + hopCount;
+
+                for (int i = 0; i < n; ++i)
+                {
+                    const int w = (micWrite + i) & mMask;
+                    float x = io != nullptr ? io[i] : 0.0f;
+                    if (! std::isfinite (x)) x = 0.0f;
+                    x = juce::jlimit (-64.0f, 64.0f, x);
+                    if (c == 0) rawMic[(size_t) i] = x;
+                    d[(size_t) w] = x;
+                    hm[i] = d[(size_t) ((w - maxLookahead) & mMask)];
+
+                    const int idx = (writePos + i) & mask;
+                    const float y = acc[idx];
+                    acc[idx] = 0.0f;
+                    if (io != nullptr) io[i] = y;
+                }
+            }
+
+            for (int r = 0; r < 2; ++r)
+            {
+                auto& d = keyDelay[(size_t) r];
+                const float* src = nk == 0 ? nullptr : (r < nk ? key[r] + done : key[0] + done);
+                float* hk = hopKey[(size_t) r].data() + hopCount;
+                for (int i = 0; i < n; ++i)
+                {
+                    const int w = (keyWrite + i) & kMask;
+                    float x = src != nullptr ? src[i] : 0.0f;
+                    if (! std::isfinite (x)) x = 0.0f;
+                    x = juce::jlimit (-64.0f, 64.0f, x);
+                    if (r == 0) rawRef[(size_t) i] = x;
+                    else        rawRef[(size_t) i] = 0.5f * (rawRef[(size_t) i] + x);
+                    d[(size_t) w] = x;
+                    hk[i] = d[(size_t) ((w - keyDelaySamples) & kMask)];
+                }
+            }
+
+            if (finder != nullptr)
+                finder->push (rawMic.data(), rawRef.data(), n, lastRefActive);
+
+            micWrite = (micWrite + n) & mMask;
+            keyWrite = (keyWrite + n) & kMask;
+            writePos = (writePos + n) & mask;
+            hopCount += n;
+            done     += n;
+
+            if (hopCount == B)
+            {
+                hopCount = 0;
+                runHop();
+            }
+        }
+    }
+
+    //==============================================================================
+    // Model exchange
+
+    /** Latest learned model published by the audio thread (any non-audio thread).
+        Returns false if nothing has been published for the current model yet. */
+    bool saveModel (juce::MemoryOutputStream& out)
+    {
+        const juce::ScopedLock sl (consumerLock);
+        modelOut.acquire();
+        const auto& m = modelOut.front();
+        if (m.serial == 0 || m.B <= 0 || m.epoch != modelEpoch.load())
+            return false;
+
+        const size_t n = (size_t) m.P * (size_t) (m.B + 1);
+        out.writeInt (kModelMagic);
+        out.writeInt (2);
+        out.writeInt (m.B);
+        out.writeInt (m.P);
+        out.writeDouble (m.sampleRate);
+        out.writeInt (m.topologyKey);
+        out.writeInt (m.lookaheadIdx);
+        out.writeInt (m.refOffsetSamples);
+        for (int c = 0; c < 2; ++c)
+            for (int f = 0; f < 2; ++f)
+            {
+                out.writeBool (m.used[(size_t) c][(size_t) f]);
+                if (! m.used[(size_t) c][(size_t) f]) continue;
+                out.write (m.re[(size_t) c][(size_t) f].data(), sizeof (float) * n);
+                out.write (m.im[(size_t) c][(size_t) f].data(), sizeof (float) * n);
+            }
+        return true;
+    }
+
+    /** Queues a model blob; the audio thread adopts it at its next block (or
+        immediately via applyPendingModelNow() when audio is not running). */
+    void queueModel (const juce::MemoryBlock& blob)
+    {
+        {
+            const juce::SpinLock::ScopedLockType sl (pendingLock);
+            pendingBlob = blob;
+        }
+        pendingReady.store (true);
+    }
+
+    bool hasPendingModel() const noexcept { return pendingReady.load(); }
+
+    /** Message thread, only while process() cannot run (e.g. inside prepareToPlay). */
+    void applyPendingModelNow() { applyPendingModel(); }
+
+    /** Copies the latest published IR of filter (c, f) at full resolution (message thread). */
+    bool copyLatestImpulseResponse (int c, int f, std::vector<float>& out)
+    {
+        const juce::ScopedLock sl (consumerLock);
+        modelOut.acquire();
+        const auto& m = modelOut.front();
+        if (m.serial == 0 || ! m.used[(size_t) c][(size_t) f] || m.epoch != modelEpoch.load())
+            return false;
+
+        const int M = 2 * m.B, Kc = m.B + 1;
+        juce::dsp::FFT tf (juce::roundToInt (std::log2 ((double) M)));
+        std::vector<float> w ((size_t) M * 2, 0.0f);
+        out.assign ((size_t) m.P * (size_t) m.B, 0.0f);
+        for (int p = 0; p < m.P; ++p)
+        {
+            std::fill (w.begin(), w.end(), 0.0f);
+            for (int k = 0; k < Kc; ++k)
+            {
+                w[(size_t) (2 * k)]     = m.re[(size_t) c][(size_t) f][(size_t) (p * Kc + k)];
+                w[(size_t) (2 * k + 1)] = m.im[(size_t) c][(size_t) f][(size_t) (p * Kc + k)];
+            }
+            tf.performRealOnlyInverseTransform (w.data());
+            std::copy (w.begin(), w.begin() + m.B, out.begin() + (long) ((size_t) p * (size_t) m.B));
+        }
+        return true;
+    }
+
+private:
+    static constexpr int kModelMagic = 0x474f424f;   // 'GOBO'
+
+    struct ModelSnapshot
+    {
+        int B = 0, P = 0, topologyKey = -1, lookaheadIdx = -1, refOffsetSamples = 0;
+        double sampleRate = 0.0;
+        unsigned serial = 0, epoch = 0;
+        std::array<std::array<bool, 2>, 2> used {};
+        std::array<std::array<std::vector<float>, 2>, 2> re, im;
+    };
+
+    static float smoothstep (float x, float a, float b) noexcept
+    {
+        const float t = juce::jlimit (0.0f, 1.0f, (x - a) / (b - a));
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    static float toDb (double p) noexcept { return (float) (10.0 * std::log10 (p + 1.0e-20)); }
+
+    float focusWindow (float hz) const noexcept
+    {
+        const float lo = juce::jmin (params.focusLowHz, params.focusHighHz / 1.26f);
+        const float hi = juce::jmax (params.focusLowHz * 1.26f, params.focusHighHz);
+        const float skirt = std::log (std::pow (2.0f, 1.0f / 3.0f));
+        const float lf = std::log (juce::jmax (hz, 1.0f));
+        const float a = lo <= 20.5f ? 1.0f : smoothstep (lf, std::log (lo) - skirt, std::log (lo));
+        const float b = hi >= 19999.0f ? 1.0f : 1.0f - smoothstep (lf, std::log (hi), std::log (hi) + skirt);
+        return a * b;
+    }
+
+    void resetMeters() noexcept
+    {
+        for (auto& row : bandStats) for (auto& st : row) st = {};
+        for (auto& row : bandGain) row.fill (1.0f);
+        for (auto& row : lSmooth) row.fill (0.0f);
+        for (auto& row : clampIn) row.fill (0.0f);
+        for (auto& row : clampOut) row.fill (0.0f);
+        bandGainDb.fill (0.0f);
+        bandRemoved.fill (0.0f);
+        removedTotal = removedLinear = erleEst = 0.0f;
+        removedHoldHops = 0;
+        smM = smE = smO = smL = 0.0;
+        refLevel = micLevel = outLevel = 0.0f;
+        guardMic = guardErr = 0.0;
+        bleedPow = localPow = 0.0;
+        matchIn = matchOut = 0.0;
+        matchGain = 1.0f;
+        bypassAmt = params.bypass ? 1.0f : 0.0f;
+        hopsSincePublish = hopsSincePath = 0;
+        cohLL = cohRR = 0.0;
+        cohLR_re = cohLR_im = 0.0;
+        coherence = 1.0f;
+        lastRefActive = false;
+    }
+
+    //==============================================================================
+    int topologyKeyFor (int nk) const noexcept
+    {
+        // 0: mono sidechain, 1: mono-sum, 2: dual
+        if (nk <= 1) return 0;
+        if (params.refMode == GoboParams::monoSum) return 1;
+        if (params.refMode == GoboParams::dual)    return 2;
+        return autoDual ? 2 : 1;
+    }
+
+    void applyTopology (int key) noexcept
+    {
+        const auto t = key == 0 ? BleedCanceller::Topology::monoSc
+                     : key == 1 ? BleedCanceller::Topology::monoSum
+                                : BleedCanceller::Topology::dual;
+        for (int c = 0; c < BleedCanceller::kMaxMain; ++c)
+            canceller.setTopology (c, t);
+    }
+
+    /** Lookahead, routing, path length and focus. Called at block start (audio thread). */
+    void applyStructuralParams (int nk) noexcept
+    {
+        // A missing sidechain never rewires (and so never forgets) the learned path.
+        if (nk > 0)
+        {
+            const int key = topologyKeyFor (nk);
+            if (key != appliedTopologyKey)
+            {
+                const bool exact = (appliedTopologyKey == 1 && key == 2) || (appliedTopologyKey == 2 && key == 1);
+                applyTopology (key);
+                appliedTopologyKey = key;
+                snapshotValid = false;
+                if (! exact) modelEpoch.fetch_add (1);
+            }
+        }
+        else if (appliedTopologyKey < 0)
+        {
+            applyTopology (1);
+            appliedTopologyKey = 1;
+        }
+
+        // Re-alignment: a lookahead / ref offset change shifts the learned path, it does not discard it
+        const int la  = juce::roundToInt (GoboParams::lookaheadMs (params.lookaheadIdx) * 0.001 * sampleRate);
+        const int off = juce::roundToInt (juce::jlimit (0.0f, kMaxRefOffsetMs, params.refOffsetMs) * 0.001 * sampleRate);
+        if (appliedLookaheadIdx < 0)
+        {
+            appliedLookaheadIdx = params.lookaheadIdx;
+            appliedRefOffset = off;
+            appliedLa = la;
+        }
+        else if (params.lookaheadIdx != appliedLookaheadIdx || off != appliedRefOffset)
+        {
+            const int delta = (la - appliedLa) - (off - appliedRefOffset);
+            appliedLookaheadIdx = params.lookaheadIdx;
+            appliedRefOffset = off;
+            appliedLa = la;
+            if (delta != 0)
+            {
+                realignDelta += delta;
+                realignRemaining = 4;   // one filter per hop
+                snapshotValid = false;
+            }
+        }
+
+        const double pathSec = (juce::jlimit (10.0f, kMaxPathMs, params.pathMs) + GoboParams::lookaheadMs (params.lookaheadIdx)) * 0.001;
+        canceller.setActivePartitions ((int) std::ceil (pathSec * sampleRate / B));
+
+        if (! juce::exactlyEqual (params.focusLowHz, lastFocusLo) || ! juce::exactlyEqual (params.focusHighHz, lastFocusHi))
+        {
+            lastFocusLo = params.focusLowHz;
+            lastFocusHi = params.focusHighHz;
+            for (int k = 0; k <= B; ++k)
+            {
+                const float hz = (float) (k * sampleRate / (2.0 * B));
+                const float lo = juce::jmin (params.focusLowHz, params.focusHighHz / 1.26f) / std::pow (2.0f, 1.0f / 6.0f);
+                const float hi = juce::jmax (params.focusLowHz * 1.26f, params.focusHighHz) * std::pow (2.0f, 1.0f / 6.0f);
+                cancMask[(size_t) k] = (hz >= lo || params.focusLowHz <= 20.5f) && (hz <= hi || params.focusHighHz >= 19999.0f) ? 1.0f : 0.0f;
+            }
+            for (int k = 0; k < K; ++k)
+                binAlpha[(size_t) k] = focusWindow ((float) (k * sampleRate / N));
+        }
+    }
+
+    /** Adopts a queued model blob (audio thread; try-lock, never waits). */
+    void applyPendingModel() noexcept
+    {
+        if (! pendingReady.load())
+            return;
+
+        const juce::SpinLock::ScopedTryLockType sl (pendingLock);
+        if (! sl.isLocked())
+            return;
+
+        pendingReady.store (false);
+        juce::MemoryInputStream in (pendingBlob.getData(), pendingBlob.getSize(), false);
+        if (pendingBlob.getSize() < 40 || in.readInt() != kModelMagic || in.readInt() != 2)
+            return;
+
+        const int b = in.readInt();
+        const int P = in.readInt();
+        const double sr = in.readDouble();
+        const int key = in.readInt();
+        const int laIdx = in.readInt();
+        const int off = in.readInt();
+        if (b != B || std::abs (sr - sampleRate) > 0.5 || P < 1 || P > maxPartitions || key < 0 || key > 2)
+            return;
+
+        canceller.reset();
+        applyTopology (key);
+        appliedTopologyKey = key;
+        autoDual = key == 2;   // Auto mode resumes in the topology the path was learned in
+        autoTimer = autoDwell = 0.0f;
+        appliedLookaheadIdx = laIdx;
+        appliedLa = juce::roundToInt (GoboParams::lookaheadMs (laIdx) * 0.001 * sampleRate);
+        appliedRefOffset = off;
+        canceller.setActivePartitions (P);
+
+        const size_t n = (size_t) P * (size_t) (B + 1);
+        const int bytes = (int) (sizeof (float) * n);
+        for (int c = 0; c < 2; ++c)
+            for (int f = 0; f < 2; ++f)
+            {
+                if (! in.readBool()) continue;
+                auto& fl = canceller.getFilter (c, f);
+                if (in.read (fl.Wre.data(), bytes) != bytes || in.read (fl.Wim.data(), bytes) != bytes)
+                {
+                    canceller.reset();
+                    modelEpoch.fetch_add (1);
+                    return;
+                }
+                std::fill (fl.P.begin(), fl.P.end(), BleedCanceller::kInitialP * 0.02f);
+            }
+
+        canceller.refreshImpulseResponses();
+        if (! canceller.coefficientsFinite())
+            canceller.reset();
+        snapshotValid = false;
+        modelStep = 0;
+        modelEpoch.fetch_add (1);
+        convergedSec = 1.0f;   // a restored path is trusted
+    }
+
+    /** Copies one filter per hop into the outgoing model snapshot. */
+    void publishModelStep() noexcept
+    {
+        auto& m = modelOut.back();
+        const int P = canceller.getActivePartitions();
+        if (modelStep == 0)
+        {
+            m.epoch = modelEpoch.load();
+            m.B = B;
+            m.P = P;
+            m.sampleRate = sampleRate;
+            m.topologyKey = appliedTopologyKey;
+            m.lookaheadIdx = appliedLookaheadIdx;
+            m.refOffsetSamples = appliedRefOffset;
+        }
+        else if (m.P != P || m.topologyKey != appliedTopologyKey || m.epoch != modelEpoch.load()
+                 || m.lookaheadIdx != appliedLookaheadIdx || m.refOffsetSamples != appliedRefOffset)
+        {
+            modelStep = 0;   // configuration changed mid-copy: start over
+            return;
+        }
+
+        const int c = modelStep / 2, f = modelStep % 2;
+        const bool used = c < numMain && f < canceller.numFiltersFor (c);
+        m.used[(size_t) c][(size_t) f] = used;
+        if (used)
+        {
+            const auto& fl = canceller.getFilter (c, f);
+            const size_t n = (size_t) P * (size_t) (B + 1);
+            std::copy (fl.Wre.begin(), fl.Wre.begin() + (long) n, m.re[(size_t) c][(size_t) f].begin());
+            std::copy (fl.Wim.begin(), fl.Wim.begin() + (long) n, m.im[(size_t) c][(size_t) f].begin());
+        }
+
+        if (++modelStep >= 4)
+        {
+            modelStep = 0;
+            m.serial = ++modelSerial;
+            modelOut.publish();
+        }
+    }
+
+    //==============================================================================
+    void runHop() noexcept
+    {
+        const float hopSec = (float) (B / sampleRate);
+        const int key = appliedTopologyKey;
+
+        // Reference activity
+        double refEnergy = 0.0;
+        const int nrefs = numKeyChannels >= 2 ? 2 : 1;
+        for (int r = 0; r < nrefs; ++r)
+            for (int i = 0; i < B; ++i)
+                refEnergy += hopKey[(size_t) r][(size_t) i] * hopKey[(size_t) r][(size_t) i];
+        refEnergy /= (double) (nrefs * B);
+        const bool refActive = refConnected && toDb (refEnergy) > params.refGateDb;
+        lastRefActive = refActive;
+        refLevel = refLevel * 0.8f + 0.2f * (float) refEnergy;
+
+        // Requests and mode handling
+        if (resetRequest.exchange (false))
+        {
+            canceller.reset();
+            modelEpoch.fetch_add (1);
+            snapshotValid = false;
+            learnElapsed = 0.0f;
+            learnComplete.store (false);
+            convergedSec = 0.0f;
+            removedTotal = removedLinear = erleEst = 0.0f;
+        }
+
+        const bool learnTrig = learnRequest.exchange (false);
+        if (params.mode != lastMode || learnTrig)
+        {
+            if (params.mode == GoboParams::learn || learnTrig)
+            {
+                if (lastMode >= 0 || learnTrig)
+                    canceller.reopenUncertainty();
+                learnElapsed = 0.0f;
+                plateauChecks = 0;
+                learnComplete.store (false);
+                learnRefValid = false;
+            }
+            if (params.mode == GoboParams::hold)
+                canceller.constrainAll();   // canonical coefficients for an exact recall
+            lastMode = params.mode;
+        }
+
+        const bool bypassed = params.bypass;
+        const bool learning = params.mode == GoboParams::learn && ! learnComplete.load();
+        const bool holding  = params.mode == GoboParams::hold || (params.mode == GoboParams::learn && learnComplete.load());
+
+        // Path re-alignment in progress: shift one filter per hop, adaptation frozen
+        const bool realigning = realignRemaining > 0;
+        if (realigning)
+        {
+            const int idx = 4 - realignRemaining;
+            const int c = idx / 2, f = idx % 2;
+            if (c < numMain && f < canceller.numFiltersFor (c))
+                shiftFilter (c, f, realignDelta);
+            if (--realignRemaining == 0)
+            {
+                realignDelta = 0;
+                modelEpoch.fetch_add (1);
+            }
+        }
+
+        // Canceller
+        BleedCanceller::Settings s;
+        const float tau = learning ? juce::jmin (0.5f, GoboParams::trackingSeconds (params.speed))
+                                   : GoboParams::trackingSeconds (params.speed);
+        s.forgetting2    = (float) std::exp (-2.0 * hopSec / tau);
+        s.deltaFloor     = 1.0e-7f;
+        s.adapt          = ! holding && ! bypassed && ! realigning;
+        s.refActive      = refActive;
+        s.adaptMask      = cancMask.data();
+        s.proximityBound = params.source == GoboParams::closeMic;
+        s.proximityGain2 = std::pow (10.0f, 0.1f * params.proximityDb);
+        s.zeroTapsBelow  = params.source == GoboParams::closeMic ? appliedLa : 0;
+        s.psiInflate     = inflateHops > 0 ? 4.0f : 1.0f;
+        s.leakage        = (key == 2 && coherence > 0.85f) ? 2.0e-4f : 0.0f;
+        s.muScale        = nullptr;
+        if (params.source == GoboParams::closeMic && confidence > 0.5f)
+        {
+            // protect the wanted source: slow down where it dominates
+            const auto& dg = canceller.getDiagnostics (0);
+            for (int k = 0; k <= B; ++k)
+                muScale[(size_t) k] = dg.psiS[(size_t) k] > 4.0f * dg.modelPowE[(size_t) k] ? 0.25f : 1.0f;
+            s.muScale = muScale.data();
+        }
+        if (inflateHops > 0) --inflateHops;
+
+        const float* refs[2] = { hopKey[0].data(), hopKey[1].data() };
+        const float* micPtrs[2] = { hopMic[0].data(), hopMic[1].data() };
+        float* yPtrs[2] = { hopY[0].data(), hopY[1].data() };
+        float* ePtrs[2] = { hopE[0].data(), hopE[1].data() };
+
+        canceller.processHop (refs, nrefs, micPtrs, yPtrs, ePtrs, s);
+
+        if (! canceller.coefficientsFinite())
+        {
+            canceller.clearCoefficients (BleedCanceller::kInitialP);
+            modelEpoch.fetch_add (1);
+            snapshotValid = false;
+            for (int c = 0; c < numMain; ++c)
+                std::fill (hopY[(size_t) c].begin(), hopY[(size_t) c].end(), 0.0f);
+        }
+
+        updateCoherence (refActive, nrefs);
+
+        // Never-worse guard (full-subtraction error vs mic)
+        double micEnergy = 0.0, eEnergy = 0.0;
+        for (int c = 0; c < numMain; ++c)
+            for (int i = 0; i < B; ++i)
+            {
+                const float m = hopMic[(size_t) c][(size_t) i];
+                const float e = m - hopY[(size_t) c][(size_t) i];
+                micEnergy += m * m;
+                eEnergy   += e * e;
+            }
+
+        const double ga = std::exp (-hopSec / 0.2);
+        guardMic = guardMic * ga + micEnergy * (1.0 - ga);
+        guardErr = guardErr * ga + eEnergy * (1.0 - ga);
+        const bool worse = refActive && guardMic > 1.0e-12 && guardErr > guardMic * 1.2589;   // +1 dB
+
+        float gateTarget = 1.0f;
+        if (worse)
+        {
+            if (++guardOverHops * hopSec >= 0.1f)
+            {
+                if (holding)
+                {
+                    gateTarget = 0.0f;   // Hold: protect the output, never touch the frozen path
+                }
+                else
+                {
+                    if (snapshotValid) canceller.restoreCoefficientsFrom (snapshot, BleedCanceller::kInitialP * 0.1f);
+                    else               canceller.clearCoefficients (BleedCanceller::kInitialP * 0.1f);
+                    modelEpoch.fetch_add (1);
+                    guardOverHops = 0;
+                    guardErr = guardMic;
+                    inflateHops = (int) std::ceil (0.5f / hopSec);
+                }
+                if (guardLatchHops == 0) ++guardCount;
+                guardLatchHops = (int) std::ceil (2.0f / hopSec);
+                guardQuietHops = 0;
+            }
+        }
+        else
+        {
+            guardOverHops = 0;
+            ++guardQuietHops;
+        }
+        if (guardLatchHops > 0) --guardLatchHops;
+
+        // Hold-mode subtraction gate (ramped across the hop)
+        {
+            const float target = (holding && worse && guardOverHops * hopSec >= 0.1f) ? 0.0f : gateTarget;
+            const float from = cancelGate;
+            const float to = target < cancelGate ? target : juce::jmin (1.0f, cancelGate + hopSec / 0.05f);
+            for (int c = 0; c < numMain; ++c)
+                for (int i = 0; i < B; ++i)
+                    hopY[(size_t) c][(size_t) i] *= from + (to - from) * (float) (i + 1) / (float) B;
+            cancelGate = to;
+        }
+
+        const float erleNow = (float) (guardErr > 1.0e-20 ? 10.0 * std::log10 (guardMic / guardErr) : 0.0);
+        if (++snapshotTimer * hopSec >= 0.5f)
+        {
+            snapshotTimer = 0;
+            if (erleNow > 6.0f && ! holding && refActive && guardQuietHops * hopSec > 1.0f)
+            {
+                canceller.copyCoefficientsTo (snapshot);
+                snapshotValid = true;
+            }
+
+            // Learn plateau detection (every 0.5 s of wall time)
+            if (learning && refActive)
+                checkLearnPlateau();
+        }
+
+        if (learning && refActive)
+        {
+            learnElapsed += hopSec;
+            if (learnElapsed >= params.learnTimeSec)
+                lockLearn();
+        }
+
+        if (refActive && erleEst > 4.0f) convergedSec = juce::jmin (10.0f, convergedSec + hopSec);
+        confidence = smoothstep (erleEst, 4.0f, 14.0f) * (guardLatchHops > 0 ? 0.0f : 1.0f) * juce::jmin (1.0f, convergedSec);
+
+        updateLateTail (refActive);
+        publishModelStep();
+
+        // Feed the post stage
+        const int mask = N - 1;
+        const int base = (writePos - B) & mask;
+        for (int c = 0; c < numMain; ++c)
+            for (int i = 0; i < B; ++i)
+            {
+                micRing[(size_t) c][(size_t) ((base + i) & mask)] = hopMic[(size_t) c][(size_t) i];
+                yRing[(size_t) c][(size_t) ((base + i) & mask)]   = hopY[(size_t) c][(size_t) i];
+            }
+
+        runFrame (refActive, learning, holding);
+    }
+
+    void lockLearn() noexcept
+    {
+        canceller.constrainAll();
+        learnComplete.store (true);
+    }
+
+    void checkLearnPlateau() noexcept
+    {
+        // relative coefficient change over 0.5 s and ERLE stability over 1.5 s
+        double diff = 0.0, energy = 0.0;
+        for (int c = 0; c < numMain; ++c)
+            for (int f = 0; f < canceller.numFiltersFor (c); ++f)
+            {
+                const auto& a = canceller.getFilter (c, f);
+                auto& b = learnRef[(size_t) c][(size_t) f];
+                const size_t n = (size_t) canceller.getActivePartitions() * (size_t) (B + 1);
+                for (size_t i = 0; i < n; ++i)
+                {
+                    const float dr = a.Wre[i] - b.Wre[i], di = a.Wim[i] - b.Wim[i];
+                    diff += dr * dr + di * di;
+                    energy += a.Wre[i] * a.Wre[i] + a.Wim[i] * a.Wim[i];
+                }
+            }
+        canceller.copyCoefficientsTo (learnRef);
+
+        erleHistory[(size_t) (plateauChecks % 3)] = erleEst;
+        ++plateauChecks;
+
+        const bool coeffStable = learnRefValid && energy > 0.0 && 10.0 * std::log10 ((diff + 1.0e-30) / energy) < -30.0;
+        learnRefValid = true;
+        const float lo = juce::jmin (erleHistory[0], juce::jmin (erleHistory[1], erleHistory[2]));
+        const float hi = juce::jmax (erleHistory[0], juce::jmax (erleHistory[1], erleHistory[2]));
+        const bool erleStable = plateauChecks >= 3 && hi - lo < 0.5f && erleEst > 6.0f;
+
+        if (learnElapsed >= 2.0f && coeffStable && erleStable)
+            lockLearn();
+    }
+
+    /** Shifts the learned path of filter (c, f) by delta samples (positive = later). */
+    void shiftFilter (int c, int f, int delta) noexcept
+    {
+        const int P = canceller.getActivePartitions();
+        const int L = P * B;
+        auto& fl = canceller.getFilter (c, f);
+
+        // Exact IR of the current coefficients
+        canceller.refreshImpulseResponses();
+        std::copy (fl.irTaps.begin(), fl.irTaps.begin() + L, shiftTemp.begin());
+        for (int i = 0; i < L; ++i)
+        {
+            const int src = i - delta;
+            fl.irTaps[(size_t) i] = (src >= 0 && src < L) ? shiftTemp[(size_t) src] : 0.0f;
+        }
+        rebuildFromTaps (fl, P);
+    }
+
+    void rebuildFromTaps (BleedCanceller::Filter& fl, int P) noexcept
+    {
+        const int M = 2 * B, Kc = B + 1;
+        float* w = specY[0].data();   // scratch, >= 2M floats (N = 4B)
+        for (int p = 0; p < P; ++p)
+        {
+            std::fill (w, w + 2 * M, 0.0f);
+            std::copy (fl.irTaps.begin() + (long) (p * B), fl.irTaps.begin() + (long) ((p + 1) * B), w);
+            cancFft()->forward (w);
+            for (int k = 0; k < Kc; ++k)
+            {
+                fl.Wre[(size_t) (p * Kc + k)] = w[2 * k];
+                fl.Wim[(size_t) (p * Kc + k)] = w[2 * k + 1];
+            }
+        }
+    }
+
+    RealFFT* cancFft() noexcept { return cancFftObj.get(); }   // created in prepare()
+
+    void updateCoherence (bool refActive, int nrefs) noexcept
+    {
+        if (nrefs < 2 || ! refActive)
+            return;
+
+        // magnitude-squared coherence of the sidechain L/R, 300 Hz .. 8 kHz, tau = 1 s
+        const float* lr = canceller.newestRe (0); const float* li = canceller.newestIm (0);
+        const float* rr = canceller.newestRe (1); const float* ri = canceller.newestIm (1);
+        const int k0 = juce::jmax (1, (int) std::floor (300.0 * 2.0 * B / sampleRate));
+        const int k1 = juce::jmin (B, (int) std::ceil (8000.0 * 2.0 * B / sampleRate));
+        double ll = 0, rrp = 0, cre = 0, cim = 0;
+        for (int k = k0; k <= k1; ++k)
+        {
+            ll  += lr[k] * lr[k] + li[k] * li[k];
+            rrp += rr[k] * rr[k] + ri[k] * ri[k];
+            cre += lr[k] * rr[k] + li[k] * ri[k];
+            cim += li[k] * rr[k] - lr[k] * ri[k];
+        }
+        const double a = std::exp (-(B / sampleRate) / 1.0);
+        cohLL = a * cohLL + (1 - a) * ll;
+        cohRR = a * cohRR + (1 - a) * rrp;
+        cohLR_re = a * cohLR_re + (1 - a) * cre;
+        cohLR_im = a * cohLR_im + (1 - a) * cim;
+        coherence = (float) juce::jlimit (0.0, 1.0, (cohLR_re * cohLR_re + cohLR_im * cohLR_im) / (cohLL * cohRR + 1.0e-30));
+
+        // Auto reference mode: promote/demote with hysteresis and a 10 s minimum dwell
+        if (params.refMode != GoboParams::autoRef)
+            return;
+        const float hopSec = (float) (B / sampleRate);
+        autoDwell += hopSec;
+        if (! autoDual) autoTimer = coherence < 0.90f ? autoTimer + hopSec : 0.0f;
+        else            autoTimer = coherence > 0.97f ? autoTimer + hopSec : 0.0f;
+        if (autoTimer >= 3.0f && autoDwell >= 10.0f)
+        {
+            autoDual = ! autoDual;
+            autoTimer = 0.0f;
+            autoDwell = 0.0f;
+        }
+    }
+
+    void updateLateTail (bool refActive) noexcept
+    {
+        // Decay of the learned path from its partition energies (last 30 %)
+        const auto& dg = canceller.getDiagnostics (0);
+        const int P = canceller.getActivePartitions();
+        float peak = 0.0f;
+        for (int p = 0; p < P; ++p) peak = juce::jmax (peak, dg.partEnergy[(size_t) p]);
+
+        tailDecay = 0.0f;
+        if (P >= 6 && peak > 0.0f && dg.partEnergy[(size_t) P - 1] > 1.0e-4f * peak)
+        {
+            const int p0 = (int) std::floor (P * 0.7);
+            double sx = 0, sy = 0, sxx = 0, sxy = 0;
+            int n = 0;
+            for (int p = p0; p < P; ++p)
+            {
+                const double y = 10.0 * std::log10 (dg.partEnergy[(size_t) p] + 1.0e-30);
+                sx += p; sy += y; sxx += (double) p * p; sxy += p * y; ++n;
+            }
+            const double slope = (n * sxy - sx * sy) / (n * sxx - sx * sx + 1.0e-30);   // dB per partition (= per hop)
+            if (slope < -0.05)
+                tailDecay = (float) std::pow (10.0, slope / 10.0);
+        }
+
+        if (! refActive && tailDecay <= 0.0f)
+            return;
+        for (int k = 0; k <= B; ++k)
+            lateTail[(size_t) k] = tailDecay * (lateTail[(size_t) k] + dg.tailPow[(size_t) k]);
+    }
+
+    //==============================================================================
+    void runFrame (bool refActive, bool learning, bool holding) noexcept
+    {
+        const int mask = N - 1;
+        const float hopSec = (float) (B / sampleRate);
+        const float* w = window.data();
+        const int nb = layout.numBands;
+
+        // Reduction / residual settings
+        const bool full = params.reductionDb <= GoboParams::kFullReductionDb + 0.1f;
+        const float alphaUser = full ? 1.0f : 1.0f - juce::Decibels::decibelsToGain (params.reductionDb);
+        const float beta = juce::jlimit (0.0f, 2.0f, params.residual);
+        const float betaEff = beta * smoothstep (confidence, 0.3f, 0.7f);
+        const float floorLin = juce::jmax (juce::Decibels::decibelsToGain (params.floorDb), 1.0f - alphaUser);
+
+        const float bypassTarget = params.bypass ? 1.0f : 0.0f;
+        bypassAmt = bypassTarget + (bypassAmt - bypassTarget) * std::exp (-hopSec / 0.02f);
+        if (std::abs (bypassAmt - bypassTarget) < 1.0e-4f) bypassAmt = bypassTarget;
+        const float wet = 1.0f - bypassAmt;
+        const float outG = juce::Decibels::decibelsToGain (params.outputDb);
+        const float mix = juce::jlimit (0.0f, 1.0f, params.mix);
+        const int listen = params.listen;
+
+        const float statA = std::exp (-hopSec / 1.5f);
+        const float gAtt = std::exp (-hopSec / 0.003f), gRel = std::exp (-hopSec / 0.060f), gRelFast = std::exp (-hopSec / 0.004f);
+        const float lA = std::exp (-hopSec / 0.020f);
+        const float cA = std::exp (-hopSec / 0.050f);
+        const bool meters = ! params.bypass;
+
+        // Canceller-grid quantities pooled into bands (dimensionless ratios)
+        std::array<float, BandLayout::kMaxBands> localRatio {}, tailRatio {};
+        {
+            const auto& dg = canceller.getDiagnostics (0);
+            std::array<float, BandLayout::kMaxBands> ps {}, ye {}, my {}, lt {};
+            for (int k = 0; k <= B; ++k)
+            {
+                const int b = cancBand[(size_t) k];
+                const float wa = cancWeight[(size_t) k], wb = 1.0f - wa;
+                ps[(size_t) b] += wa * dg.psiS[(size_t) k];      ps[(size_t) b + 1] += wb * dg.psiS[(size_t) k];
+                ye[(size_t) b] += wa * dg.modelPowE[(size_t) k]; ye[(size_t) b + 1] += wb * dg.modelPowE[(size_t) k];
+                my[(size_t) b] += wa * dg.modelPow[(size_t) k];  my[(size_t) b + 1] += wb * dg.modelPow[(size_t) k];
+                lt[(size_t) b] += wa * lateTail[(size_t) k];     lt[(size_t) b + 1] += wb * lateTail[(size_t) k];
+            }
+            double sumPs = 0.0, sumMy = 0.0;
+            for (int b = 0; b < nb; ++b)
+            {
+                const float yb = ye[(size_t) b] + 1.0e-20f;   // valid prediction, same domain as psiS
+                localRatio[(size_t) b] = ps[(size_t) b] / yb;
+                bandLocalRatio[(size_t) b] = localRatio[(size_t) b];
+                tailRatio[(size_t) b]  = juce::jmin (1.0f, lt[(size_t) b] / (my[(size_t) b] + 1.0e-20f));   // both circular
+                if (binAlpha[(size_t) juce::jlimit (0, K - 1, (int) layout.centreBin[(size_t) b])] > 0.5f)
+                {
+                    sumPs += ps[(size_t) b];
+                    sumMy += yb;
+                }
+            }
+            frameLocalToBleed = (float) (sumPs / (sumMy + 1.0e-20));
+            if (meters && refActive)
+            {
+                const double a = std::exp (-hopSec / 3.0);
+                bleedPow = a * bleedPow + (1 - a) * sumMy;
+                localPow = a * localPow + (1 - a) * sumPs;
+            }
+        }
+
+        double sumM = 0.0, sumY = 0.0, sumO = 0.0, sumL = 0.0, sumE = 0.0;
+        std::array<double, BandLayout::kMaxBands> bandM {}, bandO {}, bandY {};
+
+        for (int c = 0; c < numMain; ++c)
+        {
+            float* fm = specM[(size_t) c].data();
+            float* fy = specY[(size_t) c].data();
+            const float* mr = micRing[(size_t) c].data();
+            const float* yr = yRing[(size_t) c].data();
+
+            for (int i = 0; i < N; ++i)
+            {
+                const int idx = (writePos + i) & mask;
+                fm[i] = mr[idx] * w[i];
+                fy[i] = yr[idx] * w[i];
+            }
+            std::fill (fm + N, fm + 2 * N, 0.0f);
+            std::fill (fy + N, fy + 2 * N, 0.0f);
+            fft->forward (fm);
+            fft->forward (fy);
+
+            // Band powers: M (input), Y (model), E (full-subtraction residual), L (linear output)
+            std::array<float, BandLayout::kMaxBands> Eb {}, Yb {}, Lb {}, Mb {};
+            for (int k = 0; k < K; ++k)
+            {
+                const float a = alphaUser * binAlpha[(size_t) k];
+                const float m_r = fm[2 * k], m_i = fm[2 * k + 1];
+                const float y_r = fy[2 * k], y_i = fy[2 * k + 1];
+                const float e_r = m_r - y_r, e_i = m_i - y_i;
+                const float l_r = m_r - a * y_r, l_i = m_i - a * y_i;
+                const int   b0 = layout.lowBand[(size_t) k];
+                const float w0 = layout.lowWeight[(size_t) k], w1 = 1.0f - w0;
+                const float pe = (e_r * e_r + e_i * e_i) * powerNorm;
+                const float py = (y_r * y_r + y_i * y_i) * powerNorm;
+                const float pl = (l_r * l_r + l_i * l_i) * powerNorm;
+                const float pm = (m_r * m_r + m_i * m_i) * powerNorm;
+                Eb[(size_t) b0] += w0 * pe;  Eb[(size_t) b0 + 1] += w1 * pe;
+                Yb[(size_t) b0] += w0 * py;  Yb[(size_t) b0 + 1] += w1 * py;
+                Lb[(size_t) b0] += w0 * pl;  Lb[(size_t) b0 + 1] += w1 * pl;
+                Mb[(size_t) b0] += w0 * pm;  Mb[(size_t) b0 + 1] += w1 * pm;
+            }
+
+            std::array<float, BandLayout::kMaxBands> gDb {};
+            for (int b = 0; b < nb; ++b)
+            {
+                auto& st = bandStats[(size_t) c][(size_t) b];
+                // leakage regression only on bleed-dominant frames (unbiased by the performer)
+                if (refActive && meters && Yb[(size_t) b] > 1.0e-14f && localRatio[(size_t) b] < 0.25f)
+                {
+                    const double y = Yb[(size_t) b], e = Eb[(size_t) b];
+                    st.mY  = statA * st.mY  + (1.0 - statA) * y;
+                    st.mE  = statA * st.mE  + (1.0 - statA) * e;
+                    st.mYY = statA * st.mYY + (1.0 - statA) * y * y;
+                    st.mEY = statA * st.mEY + (1.0 - statA) * e * y;
+                    const double var = st.mYY - st.mY * st.mY;
+                    if (var > 1.0e-30)
+                    {
+                        // slope of residual power on model power, never above the plain ratio
+                        const double eta = juce::jmin ((st.mEY - st.mE * st.mY) / var, st.mE / (st.mY + 1.0e-30));
+                        st.eta = (float) juce::jlimit (0.0, 1.0, eta);
+                    }
+                }
+
+                auto& ls = lSmooth[(size_t) c][(size_t) b];
+                const bool onset = Lb[(size_t) b] > 2.0f * ls;   // the wanted source starts: release fast
+                ls = lA * ls + (1.0f - lA) * Lb[(size_t) b];
+
+                float target = 1.0f;
+                if (betaEff > 0.0f)
+                {
+                    const float a = alphaUser * binAlpha[(size_t) juce::jlimit (0, K - 1, (int) layout.centreBin[(size_t) b])];
+                    const float resid = a * a * (st.eta + tailRatio[(size_t) b]) * Yb[(size_t) b];
+                    target = juce::jlimit (floorLin, 1.0f, 1.0f - betaEff * resid / juce::jmax (ls, 1.0e-20f));
+                }
+
+                auto& g = bandGain[(size_t) c][(size_t) b];
+                g = target < g ? target + (g - target) * gAtt : target + (g - target) * (onset ? gRelFast : gRel);
+                if (beta <= 0.0f) g = 1.0f;
+
+                // never-worse band clamp: output band power <= input + 0.3 dB
+                auto& ci = clampIn[(size_t) c][(size_t) b];
+                auto& co = clampOut[(size_t) c][(size_t) b];
+                ci = cA * ci + (1.0f - cA) * Mb[(size_t) b];
+                co = cA * co + (1.0f - cA) * Lb[(size_t) b] * g * g;
+                float clamp = 1.0f;
+                if (co > 1.07f * ci && co > 1.0e-20f)
+                    clamp = std::sqrt (1.07f * ci / co);
+                // fast path: a sudden burst (e.g. a reference unrelated to the mic) is caught
+                // within the frame, with a +1 dB margin so normal frames are untouched
+                const float inst = Lb[(size_t) b] * g * g;
+                if (inst > 1.26f * Mb[(size_t) b] && inst > 1.0e-20f)
+                    clamp = juce::jmin (clamp, std::sqrt (1.26f * Mb[(size_t) b] / inst));
+
+                const float total = g * clamp;
+                gDb[(size_t) b] = total;   // linear (interpolated onto bins below)
+                if (c == 0) bandGainDb[(size_t) b] = juce::Decibels::gainToDecibels (g, -80.0f);
+
+                bandM[(size_t) b] += Mb[(size_t) b];
+                bandY[(size_t) b] += Yb[(size_t) b];
+                bandO[(size_t) b] += Lb[(size_t) b] * total * total;
+            }
+
+            layout.interpolate (gDb.data(), binScratch.data());
+
+            if (c == 0 && gainLog != nullptr && gainLogCount + nb <= gainLogCap)
+            {
+                for (int b = 0; b < nb; ++b)
+                    gainLog[gainLogCount + b] = juce::Decibels::gainToDecibels (gDb[(size_t) b], -80.0f);
+                gainLogCount += nb;
+            }
+
+            double sM = 0.0, sY = 0.0, sO = 0.0, sL = 0.0, sE = 0.0;
+            for (int k = 0; k < K; ++k)
+            {
+                const float gk = binScratch[(size_t) k];
+                const float a = alphaUser * binAlpha[(size_t) k];
+                const float m_r = fm[2 * k], m_i = fm[2 * k + 1];
+                const float y_r = fy[2 * k], y_i = fy[2 * k + 1];
+                const float l_r = m_r - a * y_r, l_i = m_i - a * y_i;
+                const float o_r = gk * l_r, o_i = gk * l_i;
+                const float e_r = m_r - y_r, e_i = m_i - y_i;
+
+                const float pm = m_r * m_r + m_i * m_i, py = y_r * y_r + y_i * y_i, po = o_r * o_r + o_i * o_i;
+                if (binAlpha[(size_t) k] > 0.5f)
+                {
+                    sM += pm; sY += py; sO += po;
+                    sL += l_r * l_r + l_i * l_i;
+                    sE += e_r * e_r + e_i * e_i;
+                }
+                if (c == 0)
+                {
+                    specScratchM[(size_t) k] = pm * powerNorm;
+                    specScratchY[(size_t) k] = py * powerNorm;
+                    specScratchO[(size_t) k] = po * powerNorm;
+                }
+
+                float r_r, r_i;
+                if (listen == GoboParams::removed)     { r_r = m_r - o_r; r_i = m_i - o_i; }
+                else if (listen == GoboParams::model)  { r_r = alphaUser * y_r; r_i = alphaUser * y_i; }
+                else if (listen == GoboParams::input)  { r_r = matchGain * m_r; r_i = matchGain * m_i; }
+                else                                   { r_r = m_r + mix * (o_r - m_r); r_i = m_i + mix * (o_i - m_i); }
+
+                // output gain, then bypass crossfade to the latency-aligned input
+                fm[2 * k]     = wet * r_r * outG + bypassAmt * m_r;
+                fm[2 * k + 1] = wet * r_i * outG + bypassAmt * m_i;
+            }
+            sumM += sM; sumY += sY; sumO += sO; sumL += sL; sumE += sE;
+
+            fft->inverse (fm);
+            float* acc = outAcc[(size_t) c].data();
+            for (int i = 0; i < N; ++i)
+                acc[(writePos + i) & mask] += fm[i] * w[i] * olaScale;
+        }
+
+        // Meters
+        if (meters)
+        {
+            const bool bleedDominant = refActive && frameLocalToBleed < 0.25f && sumM > 1.0e-14;
+            const double a = std::exp (-hopSec / 0.5);
+            if (bleedDominant)
+            {
+                smM = a * smM + (1 - a) * sumM;
+                smE = a * smE + (1 - a) * sumE;
+                smO = a * smO + (1 - a) * sumO;
+                smL = a * smL + (1 - a) * sumL;
+                erleEst       = juce::jlimit (0.0f, 80.0f, (float) (10.0 * std::log10 ((smM + 1e-30) / (smE + 1e-30))));
+                removedTotal  = juce::jlimit (0.0f, 80.0f, (float) (10.0 * std::log10 ((smM + 1e-30) / (smO + 1e-30))));
+                removedLinear = juce::jlimit (0.0f, 80.0f, (float) (10.0 * std::log10 ((smM + 1e-30) / (smL + 1e-30))));
+                removedHoldHops = 0;
+                for (int b = 0; b < nb; ++b)
+                {
+                    const float bi = bandO[(size_t) b] > 0.0 ? juce::jlimit (0.0f, 80.0f, (float) (10.0 * std::log10 (bandM[(size_t) b] / bandO[(size_t) b]))) : 0.0f;
+                    bandRemoved[(size_t) b] = bi + (bandRemoved[(size_t) b] - bi) * (float) a;
+                }
+            }
+            else
+            {
+                ++removedHoldHops;
+            }
+
+            // level match for the "Input" listen mode (frozen while selected)
+            if (refActive && listen != GoboParams::input)
+            {
+                const double am = std::exp (-hopSec / 10.0);
+                matchIn  = am * matchIn  + (1 - am) * sumM;
+                matchOut = am * matchOut + (1 - am) * sumO;
+                if (matchIn > 1.0e-20)
+                    matchGain = juce::jlimit (juce::Decibels::decibelsToGain (-12.0f), 1.0f, (float) std::sqrt (matchOut / matchIn));
+            }
+
+            micLevel = micLevel * 0.8f + 0.2f * (float) (sumM * powerNorm / juce::jmax (1, numMain));
+            outLevel = outLevel * 0.8f + 0.2f * (float) (sumO * powerNorm / juce::jmax (1, numMain));
+        }
+
+        for (int b = 0; b < nb; ++b)
+            bandBleedDb[(size_t) b] = toDb (bandY[(size_t) b] / juce::jmax (1, numMain));
+        lastBandO = bandO;
+
+        if (++hopsSincePublish >= 2)
+        {
+            hopsSincePublish = 0;
+            publishTelemetry (refActive, learning, holding);
+        }
+        if (++hopsSincePath >= 8)
+        {
+            hopsSincePath = 0;
+            publishPath();
+        }
+    }
+
+    void publishPath() noexcept
+    {
+        auto& t = pathOut.back();
+        const int len = canceller.getImpulseResponseLength();
+        const int dec = juce::jmax (1, (len + GoboPathSnapshot::kMaxIrTaps - 1) / GoboPathSnapshot::kMaxIrTaps);
+        const int outLen = len / dec;
+        const int nf = canceller.numFiltersFor (0);
+        for (int f = 0; f < nf; ++f)
+        {
+            const float* ir = canceller.getImpulseResponse (0, f);
+            auto& dst = t.ir[(size_t) f];
+            for (int i = 0; i < outLen; ++i)
+                dst[(size_t) i] = ir[i * dec];
+        }
+        t.irLength = outLen;
+        t.irCount = nf;
+        t.irDecimation = dec;
+        t.lookaheadSamples = appliedLa;
+        t.refOffsetSamples = appliedRefOffset;
+        t.sampleRate = sampleRate;
+        t.serial = ++pathSerial;
+        pathOut.publish();
+    }
+
+    void publishTelemetry (bool refActive, bool learning, bool holding) noexcept
+    {
+        auto& t = telemetry.back();
+
+        for (int i = 0; i < GoboTelemetry::kSpectrumPoints; ++i)
+        {
+            float pm = 0.0f, py = 0.0f, po = 0.0f;
+            for (int k = specLo[(size_t) i]; k <= specHi[(size_t) i]; ++k)
+            {
+                pm = juce::jmax (pm, specScratchM[(size_t) k]);
+                py = juce::jmax (py, specScratchY[(size_t) k]);
+                po = juce::jmax (po, specScratchO[(size_t) k]);
+            }
+            t.micDb[(size_t) i]   = toDb (pm);
+            t.modelDb[(size_t) i] = toDb (py);
+            t.outDb[(size_t) i]   = toDb (po);
+        }
+
+        const int nb = juce::jmin (layout.numBands, GoboTelemetry::kMaxBands);
+        t.numBands = nb;
+        const auto& dg = canceller.getDiagnostics (0);
+        juce::ignoreUnused (dg);
+        for (int b = 0; b < nb; ++b)
+        {
+            t.bandHz[(size_t) b]         = layout.centreHz[(size_t) b];
+            t.bleedDb[(size_t) b]        = bandBleedDb[(size_t) b];
+            t.residualOutDb[(size_t) b]  = toDb (lastBandO[(size_t) b] / juce::jmax (1, numMain)) ;
+            t.removedDb[(size_t) b]      = bandRemoved[(size_t) b];
+            const float eta              = bandStats[0][(size_t) b].eta;
+            t.ceilingDb[(size_t) b]      = juce::jlimit (0.0f, 60.0f, -10.0f * std::log10 (juce::jmax (eta, 1.0e-4f)));
+            t.residualGainDb[(size_t) b] = bandGainDb[(size_t) b];
+            t.inFocus[(size_t) b]        = binAlpha[(size_t) juce::jlimit (0, K - 1, (int) layout.centreBin[(size_t) b])] > 0.5f ? 1 : 0;
+            t.localDominant[(size_t) b]  = (refActive && bandLocalRatio[(size_t) b] > 4.0f) ? 1 : 0;
+        }
+
+        GoboTelemetry::State st = GoboTelemetry::State::tracking;
+        const bool localSource = refActive && frameLocalToBleed > 4.0f && confidence > 0.3f;
+        if (! refConnected)          st = GoboTelemetry::State::noReference;
+        else if (guardLatchHops > 0) st = GoboTelemetry::State::guard;
+        else if (! refActive)        st = GoboTelemetry::State::listening;
+        else if (learning)           st = GoboTelemetry::State::learning;
+        else if (holding)            st = GoboTelemetry::State::hold;
+        else if (localSource)        st = GoboTelemetry::State::localSource;
+
+        t.removedTotalDb    = removedTotal;
+        t.removedLinearDb   = removedLinear;
+        t.removedResidualDb = juce::jmax (0.0f, removedTotal - removedLinear);
+        t.erleDb            = erleEst;
+        t.confidence        = confidence;
+        t.bleedToSourceDb   = juce::jlimit (-60.0f, 60.0f, toDb (bleedPow) - toDb (localPow));
+        t.refLevelDb        = toDb (refLevel);
+        t.micLevelDb        = toDb (micLevel);
+        t.outLevelDb        = toDb (outLevel);
+        t.refCoherence      = coherence;
+        t.learnProgress     = params.mode == GoboParams::learn
+                                ? (learnComplete.load() ? 1.0f : juce::jlimit (0.0f, 1.0f, learnElapsed / juce::jmax (0.1f, params.learnTimeSec)))
+                                : 0.0f;
+        t.refModeInEffect   = appliedTopologyKey == 2 ? 1 : 0;
+        t.guardCount        = guardCount;
+        t.refConnected      = refConnected;
+        t.refActive         = refActive;
+        t.guardLatched      = guardLatchHops > 0;
+        t.learnComplete     = learnComplete.load();
+        t.bypassed          = params.bypass;
+        t.state             = st;
+        t.lookaheadSamples  = appliedLa;
+        t.refOffsetSamples  = appliedRefOffset;
+        t.latencySamples    = getLatencySamples();
+        t.hop               = B;
+        t.sampleRate        = sampleRate;
+        t.frameCounter      = ++frameCounter;
+        telemetry.publish();
+    }
+
+    //==============================================================================
+    struct BandStat { double mY = 0, mE = 0, mYY = 0, mEY = 0; float eta = 0.0f; };
+    using BandArray = std::array<float, BandLayout::kMaxBands>;
+
+    GoboParams params;
+    double sampleRate = 48000.0;
+    int numMain = 1, B = 256, N = 1024, K = 513, maxBlock = 512, maxLookahead = 480, maxPartitions = 1;
+    bool preparedFlag = false;
+    OffsetFinder* finder = nullptr;
+    float* gainLog = nullptr;
+    int gainLogCap = 0, gainLogCount = 0;
+
+    BleedCanceller canceller;
+    BleedCanceller::Snapshot snapshot, learnRef;
+    bool snapshotValid = false, learnRefValid = false;
+    std::unique_ptr<RealFFT> cancFftObj;
+    std::vector<float> shiftTemp;
+
+    TripleBuffer<ModelSnapshot> modelOut;
+    juce::CriticalSection consumerLock;
+    int modelStep = 0;
+    unsigned modelSerial = 0, pathSerial = 0;
+
+    juce::SpinLock pendingLock;
+    juce::MemoryBlock pendingBlob;
+    std::atomic<bool> pendingReady { false };
+    std::atomic<unsigned> modelEpoch { 1 };
+
+    std::unique_ptr<RealFFT> fft;
+    std::vector<float> window;
+    float olaScale = 1.0f, powerNorm = 1.0f;
+    BandLayout layout;
+    std::vector<int> cancBand;
+    std::vector<float> cancWeight, lateTail;
+
+    std::array<std::vector<float>, 2> micRing, yRing, outAcc, hopMic, hopY, hopE, hopKey, specM, specY;
+    std::array<std::vector<float>, 2> micDelay, keyDelay;
+    std::vector<float> rawMic, rawRef;
+    std::vector<float> binAlpha, binScratch, cancMask, muScale, specScratchM, specScratchY, specScratchO;
+    std::array<int, GoboTelemetry::kSpectrumPoints> specLo {}, specHi {};
+    int micDelayCap = 1, keyDelayCap = 1, micWrite = 0, keyWrite = 0, writePos = 0, hopCount = 0;
+    int numKeyChannels = 0;
+
+    std::array<std::array<BandStat, BandLayout::kMaxBands>, 2> bandStats {};
+    std::array<BandArray, 2> bandGain {}, lSmooth {}, clampIn {}, clampOut {};
+    BandArray bandGainDb {}, bandRemoved {}, bandBleedDb {}, bandLocalRatio {};
+    std::array<double, BandLayout::kMaxBands> lastBandO {};
+
+    float removedTotal = 0.0f, removedLinear = 0.0f, erleEst = 0.0f, confidence = 0.0f, convergedSec = 0.0f;
+    int removedHoldHops = 0;
+    double smM = 0, smE = 0, smO = 0, smL = 0;
+    float refLevel = 0.0f, micLevel = 0.0f, outLevel = 0.0f;
+    double guardMic = 0.0, guardErr = 0.0, bleedPow = 0.0, localPow = 0.0, matchIn = 0.0, matchOut = 0.0;
+    float matchGain = 1.0f, frameLocalToBleed = 0.0f, tailDecay = 0.0f;
+    float bypassAmt = 0.0f, learnElapsed = 0.0f, cancelGate = 1.0f;
+    int guardOverHops = 0, inflateHops = 0, guardLatchHops = 0, guardQuietHops = 0, snapshotTimer = 0, guardCount = 0;
+    int hopsSincePublish = 0, hopsSincePath = 0, plateauChecks = 0;
+    std::array<float, 3> erleHistory {};
+    int lastMode = -1, appliedLookaheadIdx = -1, appliedRefOffset = -1, appliedLa = 0, appliedTopologyKey = -1;
+    int realignRemaining = 0, realignDelta = 0;
+    float lastFocusLo = -1.0f, lastFocusHi = -1.0f;
+    bool refConnected = false, lastRefActive = false;
+    double cohLL = 0, cohRR = 0, cohLR_re = 0, cohLR_im = 0;
+    float coherence = 1.0f, autoTimer = 0.0f, autoDwell = 0.0f;
+    bool autoDual = false;
+    unsigned frameCounter = 0;
+
+    std::atomic<bool> resetRequest { false }, learnRequest { false }, learnComplete { false };
+
+    TripleBuffer<GoboTelemetry> telemetry;
+    TripleBuffer<GoboPathSnapshot> pathOut;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (GoboEngine)
+};
