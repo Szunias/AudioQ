@@ -20,7 +20,7 @@ namespace
     constexpr int kCardW     = 500;
     constexpr int kPadX      = 22;
     constexpr int kBadge     = 18;
-    constexpr int kNoteRowH  = 16;
+    constexpr int kNoteRowH  = 15;
     constexpr int kDawColW   = 104;
 
     juce::Font bodyFont (bool emphasis = false) { return theme::ui (12.5f, emphasis); }
@@ -149,7 +149,7 @@ void RoutingOverlay::layoutCard()
         const float firstLine = s.layout.getNumLines() > 0 ? s.layout.getLine (0).getLineBoundsY().getLength() : h;
         s.badge = { (float) kPadX, y, (float) kBadge, (float) kBadge };
         s.body  = { textX, y + ((float) kBadge - firstLine) * 0.5f, innerW - (textX - (float) kPadX), h };
-        y = juce::jmax (s.badge.getBottom(), s.body.getBottom()) + 10.0f;
+        y = juce::jmax (s.badge.getBottom(), s.body.getBottom()) + 9.0f;
     }
 
     y += 4.0f;

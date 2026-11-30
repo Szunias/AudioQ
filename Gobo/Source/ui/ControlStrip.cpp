@@ -49,9 +49,9 @@ ControlStrip::ControlStrip (GoboAudioProcessor& p)
       lookahead  (state, ids::lookahead, { "0", "1", "3", "10" },
                   "Lets the model start before the reference, for a reference that arrives late. Latency never changes."),
       source     (state, ids::sourceType, { "Playback", "Close mic" },
-                  "What is bleeding in. Playback: a recorded or electrical feed (beat, click, wedge). Close mic: another live mic."),
+                  "What is bleeding in. Playback: a recorded or electrical feed (beat, click, wedge). Close mic: another live mic (enables Proximity)."),
       reference  (state, ids::refMode, { "Auto", "Mono", "Dual" },
-                  "How a stereo sidechain is modelled. Auto moves between Mono (L+R summed) and Dual (L and R separately) as needed."),
+                  "How a stereo sidechain is modelled. Auto moves between Mono (L+R summed) and Dual (L and R separately); a mono sidechain is always Mono."),
       listen     (state, ids::listen, listenLabels(),
                   "What you hear: the cleaned Output, only what is Removed, the Model of the bleed, or the latency-matched Input.")
 {
