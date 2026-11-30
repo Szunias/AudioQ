@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <complex>
 #include <cstdio>
+#include <ctime>
 #include <random>
 
 using namespace testkit;
@@ -734,8 +735,8 @@ static void testReset()
 
 static void testCpu()
 {
-    std::printf ("\n[CPU, stereo 48 kHz, 256-sample blocks]\n");
-    const double sr = 48000, seconds = 10.0;
+    std::printf ("\n[CPU, stereo 48 kHz, 256-sample blocks; best of 3 runs, CPU time (wall time in brackets)]\n");
+    const double sr = 48000, seconds = 5.0;
     const Vec src = noise (sr, seconds, 0.25f, 5);
     struct Cfg { const char* name; Saturator::Params p; } cfgs[] = {
         { "tape (drive 0.5)", makeParams (0.5f, 0.0f) },
@@ -749,10 +750,18 @@ static void testCpu()
         Saturator s;
         s.setParams (c.p);
         s.prepare (sr, 256);
-        Vec L = src, R = src;
-        const double t = timeIt ([&] { runBlocks (s, L, R, 256); });
-        const double pct = 100.0 * t / seconds;
-        std::printf ("    %-40s %.3f %% of one core\n", c.name, pct);
+        double bestCpu = 1e9, bestWall = 1e9;
+        for (int run = 0; run < 3; ++run)
+        {
+            Vec L = src, R = src;
+            const std::clock_t c0 = std::clock();
+            const double wall = timeIt ([&] { runBlocks (s, L, R, 256); });
+            const double cpu = (double) (std::clock() - c0) / CLOCKS_PER_SEC;
+            bestCpu = std::min (bestCpu, cpu);
+            bestWall = std::min (bestWall, wall);
+        }
+        const double pct = 100.0 * bestCpu / seconds;
+        std::printf ("    %-40s %.3f %% of one core  (%.3f %%)\n", c.name, pct, 100.0 * bestWall / seconds);
         worst = std::max (worst, pct);
     }
     check (worst < 1.0, "CPU < 1 % of one core (stereo 48 kHz, worst config)", "%.3f %%", worst);

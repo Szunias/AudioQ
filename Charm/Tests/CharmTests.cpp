@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdio>
 #include <new>
+#include <typeinfo>
 
 //==============================================================================
 namespace alloc
@@ -595,6 +596,19 @@ void p15Editor()
                 juce::ignoreUnused (img);
             }
             const double avg = (juce::Time::getMillisecondCounterHiRes() - t0) / frames;
+            // per-component breakdown (children of the scaled canvas)
+            if (auto* canvas = ed->getChildComponent (0))
+                for (auto* child : canvas->getChildren())
+                {
+                    const auto c0 = juce::Time::getMillisecondCounterHiRes();
+                    for (int i = 0; i < 10; ++i)
+                    {
+                        if (ce != nullptr) ce->refreshFromProcessor();
+                        auto img = child->createComponentSnapshot (child->getLocalBounds(), true, 1.0f);
+                        juce::ignoreUnused (img);
+                    }
+                    std::printf ("    paint %-16s %6.2f ms\n", typeid (*child).name(), (juce::Time::getMillisecondCounterHiRes() - c0) / 10.0);
+                }
             report ("P15", "full editor repaint < 10 ms at 1x (software renderer)", avg < 10.0, juce::String (avg, 2) + " ms per frame");
         }
     }

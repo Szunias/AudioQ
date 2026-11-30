@@ -326,7 +326,7 @@ public:
 
         g.setColour (on ? Theme::text : (over ? Theme::textDim.brighter (0.2f) : Theme::textDim));
         g.setFont (caps (10.0f, 0.1f));
-        g.drawText (getButtonText(), r.withTrimmedLeft (rad + 9.0f).withTrimmedRight (rad * 0.5f),
+        g.drawText (getButtonText(), r.withTrimmedLeft (rad + 7.5f).withTrimmedRight (4.0f),
                     juce::Justification::centredLeft, false);
 
         if (down)
@@ -399,15 +399,15 @@ public:
         g.setColour (gestureActive || wheelGesture ? accent.withAlpha (0.6f) : Theme::line.brighter (hot ? 0.35f : 0.0f));
         g.drawRoundedRectangle (r, 6.0f, 1.0f);
 
-        const auto numberFont = Theme::font (13.0f);
+        const auto numberFont = Theme::font (host ? 12.5f : 13.0f);
         const auto unitFont = caps (9.0f, 0.1f);
         const auto chipFont = caps (8.5f, 0.1f);
         const auto& number = host ? hostText : valueText;
         const float wNum = juce::GlyphArrangement::getStringWidth (numberFont, number);
         const float wUnit = juce::GlyphArrangement::getStringWidth (unitFont, "BPM");
-        const float wChip = host ? juce::GlyphArrangement::getStringWidth (chipFont, "HOST") + 12.0f : 0.0f;
-        float total = (host ? wChip + 6.0f : 0.0f) + wNum + 4.0f + wUnit;
-        const bool showUnit = total <= r.getWidth() - 10.0f;
+        const float wChip = host ? juce::GlyphArrangement::getStringWidth (chipFont, "HOST") + 9.0f : 0.0f;
+        float total = (host ? wChip + 5.0f : 0.0f) + wNum + 4.0f + wUnit;
+        const bool showUnit = total <= r.getWidth() - 6.0f;
         if (! showUnit) total -= 4.0f + wUnit;
         float x = r.getCentreX() - total * 0.5f;
 
@@ -419,7 +419,7 @@ public:
             g.setColour (accent);
             g.setFont (chipFont);
             g.drawText ("HOST", chip.translated (0.5f, 0.0f), juce::Justification::centred, false);
-            x = chip.getRight() + 6.0f;
+            x = chip.getRight() + 5.0f;
         }
 
         g.setFont (numberFont);
@@ -735,8 +735,8 @@ void ControlPanel::resized()
 
     autoGainPill->setBounds (16, 262, 96, 24);
     gainTextArea = { 116, 262, 68, 24 };
-    tempoField->setBounds (16, 294, 106, 26);
-    syncPill->setBounds (128, 295, 56, 24);
+    tempoField->setBounds (16, 294, 104, 26);
+    syncPill->setBounds (124, 295, 60, 24);
     throwPad->setBounds (16, 336, 168, 68);
 }
 

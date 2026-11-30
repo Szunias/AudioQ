@@ -1,0 +1,83 @@
+# CHARM
+
+**One knob. It listens first.**
+
+CHARM is a creative multi-effect for vocals, guitars, keys, drums and whole mixes. One big **MAGIC** knob moves
+analog-style drive, tape echo, a lush reverb with shimmer, tempo-locked motion and stereo width along a curated path,
+the *flavour*. Three things make it more than a macro knob:
+
+1. **Listen.** Press it while your track plays. CHARM analyses the audio (what the source is, its tempo, brightness and
+   density) and sets itself up: flavour, MAGIC amount, tone and ducking, with one sentence explaining why. One undo step
+   takes you back.
+2. **Mix-ready by design.** The effect is ducked out of the way of the dry signal: a six-band, zero-latency spectral
+   ducker keeps echoes and reverb out of the frequencies the source is using right now, and they bloom in the gaps.
+   The **Mix-Ready** control sets how polite it is.
+3. **Loudness-matched.** Auto gain (ITU-R BS.1770 loudness) keeps the perceived level constant while you turn MAGIC,
+   so you judge the sound and not the volume.
+
+Zero latency. All six flavours are transparent at MAGIC 0.
+
+## Flavours
+
+| Flavour | What MAGIC does |
+|---|---|
+| **Tape Echo** | Warm tape slap that blooms into singing, darkening echoes with wow and saturation |
+| **Dream** | Lush floating space for vocals and leads: diffuse echoes into a long modulated hall, a touch of shimmer at the top |
+| **Crystal** | Octave shimmer cascades and sparkle for keys, pads and plucks |
+| **Grit** | Drive from tape warmth to tube bite to fuzz, with a short slap and a small room |
+| **Wide** | Width, depth and polish: ensemble, Haas taps and a short room, low end kept mono |
+| **Dub** | Deep ping-pong echoes with filter throws and a dark spring of space |
+
+Echo times follow the host tempo (or the tempo Listen detected when there is no host clock).
+
+## Controls
+
+- **MAGIC**: the amount, along the flavour's path. Double-click resets.
+- **Flavour chips**: pick the character. The whole interface takes on the flavour's colour.
+- **Tone**: dark to bright on the effect (and the drive's tone).
+- **Mix**: scales the whole effect; the dry signal is never blended against a phase-shifted copy.
+- **Mix-Ready**: how strongly the effect gets out of the source's way (50 % is the flavour's default, 0 is off).
+- **Output** and **Auto Gain**.
+- **Tempo**: host tempo when available, otherwise a manual BPM.
+- **THROW**: hold to throw the current phrase into the echoes (dub style); release and the tail rings out.
+- **Surprise**: a new, reproducible variation of the current flavour (echo divisions, shimmer interval, motion rate);
+  Shift-click also picks a different flavour.
+- Presets (12 factory, user presets as `.charmPreset` files), undo/redo, resizable UI (75–200 %).
+
+## Signal flow
+
+```
+in -> Drive (4x oversampled) -> Width (lows stay mono) -> body ---------------------------+-> + -> Auto Gain -> Output -> safety -> out
+                                         |                                                 |
+                                         +-> Tape Echo --+-> wet -> tilt -> Motion -> Mix-Ready (ducked against body)
+                                         |               |
+                                         +-> Space (FDN + shimmer) <- echo send
+```
+
+## Building
+
+Requirements: CMake 3.22+, a C++17 compiler; on Linux the usual JUCE dependencies
+(`libasound2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxcomposite-dev libfreetype-dev libfontconfig1-dev`).
+
+```
+cmake -S Charm -B Charm/build -DCMAKE_BUILD_TYPE=Release        # fetches JUCE 8.0.10
+cmake --build Charm/build --config Release --parallel
+```
+
+Pass `-DJUCE_DIR=/path/to/JUCE` to use a local JUCE checkout. Targets: `Charm_VST3`, `Charm_AU` (macOS),
+`Charm_Standalone`, plus `CharmTests`, `CharmHostValidator`, `CharmRender` and one `charm_<module>_test` per DSP module.
+
+## Testing
+
+- `ctest --test-dir Charm/build -R unit_` runs the pure C++ DSP unit tests (saturator aliasing and level tracking, echo
+  timing and decay per repeat, reverb RT60 and shimmer pitch, ducking flatness, loudness calibration, tempo and source
+  classification, engine transparency, loudness match and CPU).
+- `CharmTests` runs the processor suite: transparency at MAGIC 0, every flavour x MAGIC x TONE bounded, auto-gain
+  loudness match, tempo lock to the host, THROW, bit-exact bypass, layouts, Mix-Ready, CPU, no allocation on the audio
+  thread, state/presets/undo, Listen end to end, 44.1–192 kHz, automation torture and editor snapshots.
+- `CharmHostValidator <CHARM.vst3>` loads the built plugin the way a DAW does and hammers it (pluginval-style checks).
+- `CharmRender --out charm-demo --magic-sweep` renders every factory preset over matching material, plus a MAGIC sweep
+  per flavour, to WAV.
+
+CI (`.github/workflows/charm.yml`) builds on Linux, Windows and macOS, runs all of the above and pluginval at
+strictness 10.

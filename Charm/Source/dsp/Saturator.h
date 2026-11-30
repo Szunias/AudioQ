@@ -148,6 +148,7 @@ inline M4 operator>= (V4 a, V4 b) noexcept             { return { _mm_cmpge_ps (
 inline M4 operator< (V4 a, V4 b) noexcept              { return { _mm_cmplt_ps (a.v, b.v) }; }
 inline M4 sameMask (M4 a, M4 b) noexcept               { return { _mm_xor_ps (_mm_xor_ps (a.m, b.m), _mm_castsi128_ps (_mm_set1_epi32 (-1))) }; }
 inline V4 select (M4 m, V4 a, V4 b) noexcept           { return { _mm_or_ps (_mm_and_ps (m.m, a.v), _mm_andnot_ps (m.m, b.v)) }; }
+inline bool any (M4 m) noexcept                        { return _mm_movemask_ps (m.m) != 0; }
 #elif defined (CHARM_SAT_NEON)
 struct V4 { float32x4_t v; };
 struct M4 { uint32x4_t m; };
@@ -164,6 +165,7 @@ inline M4 operator>= (V4 a, V4 b) noexcept             { return { vcgeq_f32 (a.v
 inline M4 operator< (V4 a, V4 b) noexcept              { return { vcltq_f32 (a.v, b.v) }; }
 inline M4 sameMask (M4 a, M4 b) noexcept               { return { vmvnq_u32 (veorq_u32 (a.m, b.m)) }; }
 inline V4 select (M4 m, V4 a, V4 b) noexcept           { return { vbslq_f32 (m.m, a.v, b.v) }; }
+inline bool any (M4 m) noexcept                        { return vmaxvq_u32 (m.m) != 0; }
 #else
 struct V4 { float v[4]; };
 struct M4 { bool m[4]; };
@@ -180,6 +182,7 @@ inline M4 operator>= (V4 a, V4 b) noexcept             { M4 r; for (int i = 0; i
 inline M4 operator< (V4 a, V4 b) noexcept              { M4 r; for (int i = 0; i < 4; ++i) r.m[i] = a.v[i] < b.v[i]; return r; }
 inline M4 sameMask (M4 a, M4 b) noexcept               { for (int i = 0; i < 4; ++i) a.m[i] = a.m[i] == b.m[i]; return a; }
 inline V4 select (M4 m, V4 a, V4 b) noexcept           { for (int i = 0; i < 4; ++i) a.v[i] = m.m[i] ? a.v[i] : b.v[i]; return a; }
+inline bool any (M4 m) noexcept                        { return m.m[0] || m.m[1] || m.m[2] || m.m[3]; }
 #endif
 
 /** Four-lane polyphase allpass cascade. The lanes are {ch0 branch A0, ch0 branch A1, ch1 A0, ch1 A1},
@@ -296,9 +299,24 @@ struct FuzzCurve
         return 1.0f - q6 * (7.0f - 6.0f * q);
     }
 
-    /** First-order ADAA over 4 consecutive inputs: out[i] = mean of f over [x[i-1], x[i]], in float,
-        with no catastrophic cancellation. K is split as K = t_side |x| + R(x), with R = w2^2 knee(q) -
-        t min(|x|, w2) bounded (|R| < 0.3 w2^2):
+    /** Per-input terms of the ADAA below: sign (+-1), |x|, side ceiling t, and the bounded remainder
+        R = K - t |x| = w2^2 knee(q) - t min(|x|, w2). The caller keeps the last one (State) so each input is
+        evaluated once. */
+    struct State { float x = 0, s = 1, a = 0, t = 0.9f, r = 0; };
+
+    State stateFor (float x) const noexcept
+    {
+        State st;
+        const bool p = x >= 0.0f;
+        const float w2 = p ? wp : wn, ax = std::abs (x), q = std::min (ax * (p ? iwp : iwn), 1.0f);
+        const float q2 = q * q, q6 = q2 * q2 * q2;
+        st.x = x; st.s = p ? 1.0f : -1.0f; st.a = ax; st.t = p ? tp : tn;
+        st.r = w2 * w2 * q2 * (0.5f - q6 * (0.125f - q * (1.0f / 12.0f))) - st.t * std::min (ax, w2);
+        return st;
+    }
+
+    /** First-order ADAA over 4 consecutive inputs: out[i] = mean of f over [x[i-1], x[i]], in float, with
+        no catastrophic cancellation. K is split as K = t_side |x| + R(x), with R bounded (|R| < 0.3 w2^2):
           * linear part: if both ends are on the same side, t (|x1| - |x0|) / d. That difference is exact
             (Sterbenz) whenever the ends are close, so the flat top gives exactly +-t. On opposite sides,
             |d| >= both magnitudes, so there is nothing to cancel.
@@ -306,33 +324,42 @@ struct FuzzCurve
         For |d| < 1e-2 the midpoint value is used instead. Its error is d^2 |f''| / 24 < 0.1 d^2. The two
         error bounds cross near d = 1e-2, which keeps both below 1.2e-5 (-98 dB). Short intervals only
         happen for slow signals, where ADAA has nothing to remove anyway. */
-    void adaa4 (const float* x, float& xPrev, float* out) const noexcept
+    void adaa4 (const float* x, State& prev, float* out) const noexcept
     {
-        const float xpArr[4] = { xPrev, x[0], x[1], x[2] };
-        const V4 x1 = load4 (x), x0 = load4 (xpArr), zero = set4 (0.0f), one = set4 (1.0f);
-        const V4 d = x1 - x0;
-        const M4 p1 = x1 >= zero, p0 = x0 >= zero;
-        const V4 a1 = vabs (x1), a0 = vabs (x0);
-        const V4 t1 = select (p1, set4 (tp), set4 (tn)), t0 = select (p0, set4 (tp), set4 (tn));
-        const V4 w1 = select (p1, set4 (wp), set4 (wn)), w0 = select (p0, set4 (wp), set4 (wn));
+        const V4 zero = set4 (0.0f), one = set4 (1.0f), half = set4 (0.5f);
+        const V4 x1 = load4 (x);
+        const M4 p1 = x1 >= zero;
+        const V4 a1 = vabs (x1);
+        const V4 t1 = select (p1, set4 (tp), set4 (tn)), w1 = select (p1, set4 (wp), set4 (wn));
         const V4 q1 = vmin (a1 * select (p1, set4 (iwp), set4 (iwn)), one);
-        const V4 q0 = vmin (a0 * select (p0, set4 (iwp), set4 (iwn)), one);
-        const V4 c8 = set4 (0.125f), c12 = set4 (1.0f / 12.0f), half = set4 (0.5f);
-        const V4 q1s = q1 * q1, q0s = q0 * q0, q16 = q1s * q1s * q1s, q06 = q0s * q0s * q0s;
-        const V4 r1 = w1 * w1 * q1s * (half - q16 * (c8 - q1 * c12)) - t1 * vmin (a1, w1);
-        const V4 r0 = w0 * w0 * q0s * (half - q06 * (c8 - q0 * c12)) - t0 * vmin (a0, w0);
-        const V4 linNum = select (sameMask (p1, p0), t1 * (a1 - a0), t1 * a1 - t0 * a0);
+        const V4 q1s = q1 * q1, q16 = q1s * q1s * q1s;
+        const V4 r1 = w1 * w1 * q1s * (half - q16 * (set4 (0.125f) - q1 * set4 (1.0f / 12.0f))) - t1 * vmin (a1, w1);
+        const V4 s1 = select (p1, one, zero - one);
+
+        // the same terms one sub-sample earlier, by shifting in the previous state
+        float aA[4], tA[4], rA[4], sA[4];
+        store4 (aA, a1); store4 (tA, t1); store4 (rA, r1); store4 (sA, s1);
+        const float x0a[4] = { prev.x, x[0], x[1], x[2] }, a0a[4] = { prev.a, aA[0], aA[1], aA[2] };
+        const float t0a[4] = { prev.t, tA[0], tA[1], tA[2] }, r0a[4] = { prev.r, rA[0], rA[1], rA[2] };
+        const float s0a[4] = { prev.s, sA[0], sA[1], sA[2] };
+        const V4 x0 = load4 (x0a), a0 = load4 (a0a), t0 = load4 (t0a), r0 = load4 (r0a), s0 = load4 (s0a);
+
+        const V4 d = x1 - x0;
+        const M4 same = zero < s1 * s0;
+        const V4 linNum = select (same, t1 * (a1 - a0), t1 * a1 - t0 * a0);
         const M4 tiny = vabs (d) < set4 (1.0e-2f);
-        const V4 mean = (linNum + (r1 - r0)) / select (tiny, one, d);
-        // midpoint value for short intervals
-        const V4 m = half * (x0 + x1);
-        const M4 pm = m >= zero;
-        const V4 qm = vmin (vabs (m) * select (pm, set4 (iwp), set4 (iwn)), one);
-        const V4 qms = qm * qm, qm6 = qms * qms * qms;
-        const V4 ym = select (pm, set4 (wp), set4 (wn)) * qm * (one - qm6 * (one - set4 (0.75f) * qm));
-        const V4 fm = select (pm, ym, zero - ym);
-        store4 (out, select (tiny, fm, mean));
-        xPrev = x[3];
+        V4 res = (linNum + (r1 - r0)) / select (tiny, one, d);
+        if (any (tiny))
+        {
+            const V4 m = half * (x0 + x1);
+            const M4 pm = m >= zero;
+            const V4 qm = vmin (vabs (m) * select (pm, set4 (iwp), set4 (iwn)), one);
+            const V4 qms = qm * qm, qm6 = qms * qms * qms;
+            const V4 ym = select (pm, set4 (wp), set4 (wn)) * qm * (one - qm6 * (one - set4 (0.75f) * qm));
+            res = select (tiny, select (pm, ym, zero - ym), res);
+        }
+        store4 (out, res);
+        prev.x = x[3]; prev.a = aA[3]; prev.t = tA[3]; prev.r = rA[3]; prev.s = sA[3];
     }
 };
 } // namespace saturator_detail
@@ -503,7 +530,7 @@ private:
         float uPrev = 0;                          // previous oversampled shaper input (u domain)
         float vtPrev = 0, stPrev = 1;             // tape ADAA state (input incl. memory, sqrt term)
         float sbPrev = 1;                         // tube ADAA state (sqrt term at uPrev + kTubeBias)
-        float wPrev = 0;                          // fuzz ADAA state (previous input)
+        saturator_detail::FuzzCurve::State fz;   // fuzz ADAA state (previous input and its terms)
         float m = 0, mPrev = 0;                   // tape memory (base rate; interpolated at 4x)
         float dcX = 0, dcY = 0;                   // DC blocker
     };
@@ -537,7 +564,7 @@ private:
             ch.uPrev = ch.vtPrev = b;
             ch.stPrev = saturator_detail::softS (b);
             ch.sbPrev = saturator_detail::softS (b + kTubeBias);
-            ch.wPrev = kFuzzGain * b - b;
+            ch.fz = fuzz.stateFor (kFuzzGain * b - b);
         }
         flagT = flagB = flagF = false;
     }
@@ -674,7 +701,7 @@ private:
                 ch.vtPrev = ch.uPrev; ch.stPrev = saturator_detail::softS (ch.vtPrev);
             }
             if (useB && ! flagB) ch.sbPrev = saturator_detail::softS (ch.uPrev + kTubeBias);
-            if (useF && ! flagF) ch.wPrev = kFuzzGain * ch.uPrev - rampCur[kB];
+            if (useF && ! flagF) ch.fz = fuzz.stateFor (kFuzzGain * ch.uPrev - rampCur[kB]);
         }
         flagT = useT; flagB = useB; flagF = useF;
     }
@@ -861,7 +888,7 @@ private:
             // fuzz: hard polynomial knee (see FuzzCurve)
             float w[4], yf[4];
             for (int i = 0; i < 4; ++i) w[i] = kFuzzGain * u[i] - b;
-            fuzz.adaa4 (w, ch.wPrev, yf);
+            fuzz.adaa4 (w, ch.fz, yf);
             for (int i = 0; i < 4; ++i) y[i] += wF * 0.5f * yf[i];
         }
 

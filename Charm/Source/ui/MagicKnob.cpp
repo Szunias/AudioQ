@@ -399,7 +399,7 @@ void MagicKnob::mouseDown (const juce::MouseEvent& e)
     dragMode = e.position.getDistanceFrom (centre) > kDiscR + 3.0f ? DragMode::circular : DragMode::linear;
     dragValue = value;
     lastAngle = angleOf (e.position);
-    lastScreenPos = e.source.getScreenPosition();
+    lastScreenPos = localPointToGlobal (e.position);
 }
 
 void MagicKnob::mouseDrag (const juce::MouseEvent& e)
@@ -419,12 +419,11 @@ void MagicKnob::mouseDrag (const juce::MouseEvent& e)
     else
     {
         // screen pixels, so the feel is the same at every editor size
-        const auto sp = e.source.getScreenPosition();
-        const auto d = sp - lastScreenPos;
+        const auto d = localPointToGlobal (e.position) - lastScreenPos;
         delta = (d.x - d.y) / kDragPixelsFullRange;
     }
 
-    lastScreenPos = e.source.getScreenPosition();
+    lastScreenPos = localPointToGlobal (e.position);
 
     if (std::abs (delta) < 1.0e-7f)
         return;
@@ -541,7 +540,8 @@ void MagicKnob::setVisuals (const charm::CharmTelemetry& t, const float* wet, co
     // wet energy (smoothed RMS, fast attack / slow release)
     double sumSq = 0.0;
     for (int i = 0; i < n; ++i)
-        sumSq += (double) wet[i] * (double) wet[i];
+        if (std::isfinite (wet[i]))
+            sumSq += (double) wet[i] * (double) wet[i];
     const float rms = n > 0 ? (float) std::sqrt (sumSq / (double) n) : 0.0f;
     const float db = juce::Decibels::gainToDecibels (rms, -100.0f);
     const float energyTarget = juce::jlimit (0.0f, 1.0f, (db + 54.0f) / 48.0f);
