@@ -407,11 +407,9 @@ public:
         const auto r = getLocalBounds().toFloat().reduced (0.5f);
         const bool hot = ! host && (isMouseOverOrDragging() || gestureActive || wheelGesture);
 
-        if (! host)   // an input well while it is editable; following the host it is a plain readout
-        {
-            g.setColour (Theme::bg0.withAlpha (0.55f));
-            g.fillRoundedRectangle (r, Theme::keyRadius);
-        }
+        // a recessed display window: brighter while editable, dimmer (and no hover) while it follows the host
+        g.setColour (Theme::bg0.withAlpha (host ? 0.35f : 0.55f));
+        g.fillRoundedRectangle (r, Theme::keyRadius);
         if (! host || showFocusRing)
         {
             g.setColour (gestureActive || wheelGesture || showFocusRing ? accent.withAlpha (0.6f) : Theme::line.brighter (hot ? 0.35f : 0.0f));
@@ -426,10 +424,9 @@ public:
         const float wNum = juce::GlyphArrangement::getStringWidth (numberFont, number);
         const float wUnit = juce::GlyphArrangement::getStringWidth (unitFont, "BPM");
         const float wHost = host ? juce::GlyphArrangement::getStringWidth (hostFont, "HOST") + 1.0f : 0.0f;
-        float total = (host ? wHost + 5.0f : 0.0f) + wNum + 4.0f + wUnit;
-        const bool showUnit = total <= content.getWidth() - 6.0f;
-        if (! showUnit) total -= 4.0f + wUnit;
-        float x = content.getCentreX() - total * 0.5f;
+        const float total = (host ? wHost + 5.0f : 0.0f) + wNum + 4.0f + wUnit;
+        const bool showUnit = total <= content.getWidth() - 16.0f;
+        float x = content.getX() + 10.0f;   // left-justified like the key legends above it
 
         if (host)
         {
@@ -681,7 +678,11 @@ public:
         }
         g.setFont (Theme::caps (9.0f, 0.08f));
         g.setColour (Theme::textDim);
-        g.drawText ("HOLD TO THROW", textRow.translated (0.0f, 22.0f), juce::Justification::centredLeft, false);
+        g.drawText ("HOLD", textRow.translated (0.0f, 20.0f), juce::Justification::centredLeft, false);
+
+        // the throw envelope as a strip along the bottom, like the LISTEN key's progress strip
+        const auto strip = juce::Rectangle<float> (r.getX() + 12.0f, r.getBottom() - 14.0f, r.getWidth() - 24.0f, 5.0f);
+        Theme::segmentRow (g, strip, 20, juce::jmax (active ? 1.0f : 0.0f, level) * 20.0f, accent);
     }
 
     /** The component is larger than the pad so its focus ring is not clipped; only the pad is clickable. */

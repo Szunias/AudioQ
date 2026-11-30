@@ -217,9 +217,9 @@ void FlavourBar::paint (juce::Graphics& g)
 
     if (showFocusRing)
     {
-        const auto r = chipBounds[(size_t) selected].expanded (3.0f);
+        const auto r = chipBounds[(size_t) selected].reduced (2.5f);   // inside the key: the keys fill the bar's top edge
         g.setColour (accent.withAlpha (0.7f));
-        g.drawRoundedRectangle (r, Theme::keyRadius + 2.0f, 1.0f);
+        g.drawRoundedRectangle (r, Theme::keyRadius - 1.5f, 1.0f);
     }
 }
 

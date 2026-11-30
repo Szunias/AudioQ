@@ -28,6 +28,7 @@ CharmAudioProcessorEditor::CharmAudioProcessorEditor (CharmAudioProcessor& p)
     setConstrainer (constrainer.get());
     setResizable (true, true);
 
+    p.clearMeterPeaks();   // peaks gathered while no editor was open are stale
     const float s = p.getUiScale();
     setSize (juce::roundToInt (kDesignW * s), juce::roundToInt (kDesignH * s));
     refreshFromProcessor();

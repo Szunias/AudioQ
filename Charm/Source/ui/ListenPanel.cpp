@@ -31,7 +31,7 @@ namespace
 
     // source LEDs, left to right, and the analyser class each one shows
     constexpr int kNumSources = 6;
-    const char* const kSourceNames[kNumSources] = { "VOX", "DRM", "BASS", "KEYS", "GTR", "MIX" };
+    const char* const kSourceNames[kNumSources] = { "VOX", "DRUM", "BASS", "KEYS", "GTR", "MIX" };
     constexpr int kSourceClass[kNumSources] = { charm::Analyzer::kVocal, charm::Analyzer::kDrums, charm::Analyzer::kBass,
                                                 charm::Analyzer::kKeysPad, charm::Analyzer::kGuitar, charm::Analyzer::kFullMix };
 }
@@ -122,7 +122,7 @@ public:
             case State::listening: right = showWaiting ? juce::String ("WAITING")
                                                        : juce::String (juce::roundToInt (100.0f * (float) litSegments / (float) kSegments)) + " %"; break;
             case State::done:      right = undone ? "UNDONE" : "DONE"; break;
-            case State::failed:    right = failure == CharmAudioProcessor::ListenFailure::noSignal ? "NO SIGNAL" : "TOO QUIET"; break;
+            case State::failed:    right = failure == CharmAudioProcessor::ListenFailure::noSignal ? "NO SIGNAL" : "NOT ENOUGH"; break;
         }
         g.setFont (Theme::caps (9.0f, 0.06f));
         g.setColour (mode == State::failed ? Theme::warn : Theme::textDim);
@@ -260,7 +260,7 @@ void ListenPanel::stateChanged()
     {
         case State::idle:
             if (haveResult) updateUndoButton();
-            else { undoButton->setButtonText ("Undo"); undoButton->setEnabled (false); }
+            else disableUndoKey();
             break;
 
         case State::listening:
@@ -300,9 +300,7 @@ void ListenPanel::stateChanged()
 
         case State::failed:
             haveResult = false;
-            undoButton->setButtonText ("Undo");
-            undoButton->setTitle ("Undo Listen");
-            undoButton->setEnabled (false);
+            disableUndoKey();
             listenButton->setDetails (false, proc.getListenFailure());
             message = {};
             pollMessage();
@@ -400,6 +398,14 @@ void ListenPanel::updateUndoButton()
     listenButton->setDetails (undoShowsRedo, proc.getListenFailure());
     if (wasRedo != undoShowsRedo)
         repaint (display.getSmallestIntegerContainer());   // the readout dims ("UNDONE") or comes back
+}
+
+void ListenPanel::disableUndoKey()
+{
+    undoButton->setButtonText ("Undo");
+    undoButton->setTitle ("Undo Listen");
+    undoButton->setTooltip ("Undoes a Listen result. Nothing to undo yet.");
+    undoButton->setEnabled (false);
 }
 
 void ListenPanel::listenClicked()

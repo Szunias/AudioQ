@@ -99,11 +99,13 @@ public:
     ListenTempo getListenTempo() const noexcept { return listenTempo.load(); }
     /** True once the last published Listen result has been applied to the parameters (on the message thread). */
     bool isListenResultApplied() const noexcept { return resultApplied.load(); }
-    /** Why the last Listen failed: nothing reached the input, or not enough to read. */
-    enum class ListenFailure { noSignal, tooQuiet };
+    /** Why the last Listen failed: nothing reached the input, or not enough to read (too short or too quiet). */
+    enum class ListenFailure { noSignal, notEnough };
     ListenFailure getListenFailure() const noexcept { return listenFailure.load(); }
     /** UI thread: the input's sample peak (linear) since the last call (works while bypassed too). */
     float takeInputPeak() noexcept { return inputPeak.exchange (0.0f); }
+    /** Drops the meter peaks gathered while no editor was taking them (call when an editor opens). */
+    void clearMeterPeaks() noexcept { inputPeak.store (0.0f); engine.clearPeaks(); }
     float getListenTempoBpm() const noexcept { return listenTempoBpm.load(); }
     /** "Surprise me": a reproducible new variation (and, optionally, a different flavour), one undo step. */
     void surprise (bool changeFlavour);

@@ -122,6 +122,9 @@ public:
         return true;
     }
 
+    /** UI thread: drops the sample peaks gathered since the last pull (an editor that just opened). */
+    void clearPeaks() noexcept { inPeakAcc.store (0.0f); outPeakAcc.store (0.0f); }
+
     /** The resolved parameter set last used (for the UI / tests). */
     ResolvedParams lastResolved() const noexcept { return current; }
 
@@ -390,10 +393,14 @@ private:
             inPk = std::max (inPk, std::max (std::abs (dL[i]), std::abs (dR[i])));
             outPk = std::max (outPk, std::max (std::abs (L[i]), std::abs (bR[i])));
         }
+        if (fixedHere != 0) repaired.fetch_add (fixedHere, std::memory_order_relaxed);   // one lock-free add per chunk
+        if (mono)   // mono hosts: fold the stereo result; the OUT meter reads what the host actually receives
+        {
+            outPk = 0.0f;
+            for (int i = 0; i < n; ++i) { L[i] = 0.5f * (L[i] + bR[i]); outPk = std::max (outPk, std::abs (L[i])); }
+        }
         accumulatePeak (inPeakAcc, std::isfinite (inPk) ? inPk : 0.0f);
         accumulatePeak (outPeakAcc, outPk);
-        if (fixedHere != 0) repaired.fetch_add (fixedHere, std::memory_order_relaxed);   // one lock-free add per chunk
-        if (mono) { /* mono hosts: fold the stereo result */ for (int i = 0; i < n; ++i) L[i] = 0.5f * (L[i] + bR[i]); }
 
         // ---------------------------------------------------------------- telemetry
         const double norm = 1.0 / (2.0 * n);

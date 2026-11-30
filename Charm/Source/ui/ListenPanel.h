@@ -12,7 +12,7 @@
         idle       LED off
         listening  LED lit, "WAITING" until signal arrives, then how far it is ("40 %") - click cancels
         done       LED green for a few seconds, "DONE" ("UNDONE" once the Listen step is undone)
-        failed     LED red, "NO SIGNAL" (nothing reached the input) or "TOO QUIET" (not enough to read)
+        failed     LED red, "NO SIGNAL" (nothing reached the input) or "NOT ENOUGH" (too short or too quiet to read)
     The display shows, in every state, the detected SOURCE (one LED per class: lit = detected, dim = only the
     closest guess), the INPUT peak with a signal LED (live while bypassed), and the rows Listen sets (FLAVOUR,
     MAGIC, TONE, MIX-READY, TEMPO). A row dims once its control has moved away from what Listen set, and the
@@ -44,6 +44,7 @@ private:
     void pollReadout();
     void rebuildMessageLayout();
     void updateUndoButton();
+    void disableUndoKey();
     void listenClicked();
     void undoClicked();
 

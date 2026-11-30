@@ -5,7 +5,8 @@ namespace
 {
     constexpr double kListenSeconds = 6.0;          // window after which Listen gives up whatever it heard
     constexpr double kFreshSeconds = 3.0;           // audio with signal Listen waits for when the history did not answer
-    constexpr double kSilenceGiveUpSeconds = 3.0;   // continuous silence after which Listen reports "no signal"
+    constexpr double kSilenceGiveUpSeconds = 3.0;   // continuous silence after which Listen gives up
+    constexpr double kMinHeardSeconds = 0.5;        // signal needed before a later attempt may answer (no click decides)
 
     juce::String percent (float v, int) { return juce::String (juce::roundToInt (v * 100.0f)) + " %"; }
 
@@ -104,10 +105,12 @@ public:
             }
             // The first attempt (right after the press) may answer from the history alone. Every later one waits
             // until the music has been playing for kFreshSeconds since its first sound (sparse parts and pauses
-            // count: a snare on 2 and 4, a phrase and a breath), so a few hundred ms never decide the result.
+            // count: a snare on 2 and 4, a phrase and a breath) and at least kMinHeardSeconds of it carried
+            // signal, so a click, a bump or a few hundred ms of audio never decide the result.
             const bool usable = ok && ! r.silent;
             const bool firstAttempt = attemptsOnHistory++ == 0;
-            if (usable && (firstAttempt || heard >= fresh || playing >= fresh))
+            const bool enough = heard >= fresh || (playing >= fresh && heard >= kMinHeardSeconds * sr);
+            if (usable && (firstAttempt || enough))
             {
                 const auto s = charm::Analyzer::suggest (r);
                 const auto msg = describeResult (r, s);   // built here: published together with the report
@@ -117,11 +120,12 @@ public:
                     owner.triggerAsyncUpdate();
                 attemptsOnHistory = 0;
             }
-            else if ((heard <= 0.0 && silent >= kSilenceGiveUpSeconds * sr) || have >= window * 2.0)
+            else if ((silent >= kSilenceGiveUpSeconds * sr && heard < kMinHeardSeconds * sr) || have >= window * 2.0)
             {
-                // nothing at all reached the input, or something did but never enough to read (too quiet / too short)
+                // nothing at all reached the input, or something did but never enough to read (a fragment, or a
+                // signal too quiet for the analyser)
                 const bool nothing = heard <= 0.0;
-                owner.listenFailure.store (nothing ? ListenFailure::noSignal : ListenFailure::tooQuiet);
+                owner.listenFailure.store (nothing ? ListenFailure::noSignal : ListenFailure::notEnough);
                 if (publish (request, ListenState::failed,
                              nothing ? "Start playback of the part you want to treat, then press LISTEN again."
                                      : "Too quiet or too short to read. Play the part louder or for longer, then press LISTEN again.",

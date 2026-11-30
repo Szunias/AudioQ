@@ -664,14 +664,30 @@ void p12Listen()
                 "state " + juce::String ((int) state) + " after " + juce::String (fed, 2) + " s");
     }
     {
+        // a click (0.3 s of loud noise) and then silence: never enough to decide - the settings stay as they were
+        Rig rig (sr, 512, 2, 2, false);
+        rig.set (ParamIDs::flavour, (float) charm::grit);
+        rig.set (ParamIDs::magic, 0.9f);
+        Vec burst ((size_t) (8.0 * sr), 0.0f);
+        juce::Random rnd (5);
+        for (size_t i = 0; i < (size_t) (0.3 * sr); ++i) burst[i] = 0.3f * (rnd.nextFloat() * 2.0f - 1.0f);
+        rig.p->startListening();
+        const auto [state, fed] = feedUntilAnswer (rig, burst, 8.0);
+        const float magic = rig.p->getAPVTS().getRawParameterValue (ParamIDs::magic)->load();
+        report ("P12", "a click followed by silence is not enough: Listen fails and changes nothing",
+                state == CharmAudioProcessor::ListenState::failed && rig.p->getListenFailure() == CharmAudioProcessor::ListenFailure::notEnough
+                    && std::abs (magic - 0.9f) < 1.0e-4f,
+                "state " + juce::String ((int) state) + " after " + juce::String (fed, 2) + " s, MAGIC " + juce::String (magic, 2));
+    }
+    {
         // audible to the signal gate (peaks above -60 dBFS) but below the analyser's -60 dBFS RMS floor: it never
         // becomes readable, and the failure says so instead of claiming nothing arrived
         Rig rig (sr, 512, 2, 2, false);
         const auto faint = sine (sr, 14.0, 1000.0, 0.0012f);
         rig.p->startListening();
         const auto [state, fed] = feedUntilAnswer (rig, faint, 14.0);
-        report ("P12", "Listen on a signal too quiet to read reports 'too quiet', not 'no signal'",
-                state == CharmAudioProcessor::ListenState::failed && rig.p->getListenFailure() == CharmAudioProcessor::ListenFailure::tooQuiet,
+        report ("P12", "Listen on a signal too quiet to read reports 'not enough', not 'no signal'",
+                state == CharmAudioProcessor::ListenState::failed && rig.p->getListenFailure() == CharmAudioProcessor::ListenFailure::notEnough,
                 "state " + juce::String ((int) state) + " after " + juce::String (fed, 2) + " s: " + rig.p->getListenMessage());
     }
 }

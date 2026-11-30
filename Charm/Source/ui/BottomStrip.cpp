@@ -269,7 +269,7 @@ void BottomStrip::paint (juce::Graphics& g)
 
 void BottomStrip::drawMeter (juce::Graphics& g, const Meter& m, juce::Rectangle<float> track, bool)
 {
-    // Sample peak on 30 LED segments of 2 dB from -60 to 0 dBFS: neutral, the lamp colour from -6 dB, red in the top
+    // Sample peak on 30 LED segments of 2 dB from -60 to 0 dBFS: green, the lamp colour from -6 dB, red in the top
     // 2 dB. The peak hold lights one segment.
     constexpr int segments = 30;
     constexpr float gap = 1.5f;
@@ -279,7 +279,7 @@ void BottomStrip::drawMeter (juce::Graphics& g, const Meter& m, juce::Rectangle<
     for (int i = 0; i < segments; ++i)
     {
         const float topDb = kMinDb + 2.0f * (float) (i + 1);
-        const auto on = topDb > -2.0f ? Theme::hot : (topDb > -6.0f ? Theme::lamp : Theme::textDim);
+        const auto on = topDb > -2.0f ? Theme::hot : (topDb > -6.0f ? Theme::lamp : Theme::good);   // lit LEDs, not printed scale
         const float amount = i == peakSeg ? 1.0f : juce::jlimit (0.0f, 1.0f, lit - (float) i);
         g.setColour (Theme::bg0.withAlpha (0.85f).interpolatedWith (on, amount));
         g.fillRect (juce::Rectangle<float> (track.getX() + (float) i * (segW + gap), track.getY(), segW, track.getHeight()));
