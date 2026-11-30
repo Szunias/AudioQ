@@ -1806,8 +1806,8 @@ void t29DspAudit()
 
     // (e) Hold entry, the Learn lock, model adoption (session reload while playing), re-alignment and the guard
     //     rollback do whole-model work. It is spread over hops: no callback may run more canceller FFTs than a
-    //     Track callback does (a deterministic work counter, every configuration), and the worst callback around each event
-    //     may not cost much more CPU than the worst Track callback (default configuration, 64-sample blocks).
+    //     Track callback does (a deterministic work counter, every configuration), and the worst callback after
+    //     each event may not cost much more CPU than the worst one just before it (default configuration).
     {
         struct Config { double sr; int mainCh; float pathMs; int refMode; const char* name; };
         const Config configs[] = { { 48000.0, 1, 80.0f, 1, "mono mic, 80 ms" },  { 96000.0, 1, 80.0f, 1, "mono mic, 80 ms" },
@@ -1819,7 +1819,9 @@ void t29DspAudit()
         for (const auto& cfg : configs)
         {
             const int n = (int) (cfg.sr * 3.0);
-            auto l = sig::pink (n, 407, 0.2f), r = sig::pink (n, 408, 0.2f);
+            // mono sum: a mono source on a stereo track (L = R), so the path converges and the guard has a
+            // snapshot to roll back to; dual: two independent channels
+            auto l = sig::pink (n, 407, 0.2f), r = cfg.refMode == 1 ? l : sig::pink (n, 408, 0.2f);
             auto bl = sig::add (sig::convolve (l, sig::roomPath (cfg.sr, 4.1, 0.35, 60.0, -18.0f, 46)),
                                 sig::convolve (r, sig::roomPath (cfg.sr, 5.3, 0.35, 60.0, -18.0f, 47)));
             bl.resize ((size_t) n);
@@ -1831,53 +1833,50 @@ void t29DspAudit()
             auto& eng = rig.p->getEngine();
             drv.run (3.0);   // converge (and let the guard snapshot become valid)
 
-            // The CPU comparison (default configuration only): the median over repetitions of the worst callback
-            // in equal 0.5 s windows, so a burst of load on a shared machine moves neither side.
+            // The CPU comparison (default configuration only): every event window is paired with a window of the
+            // same length right before it, and the ratio of their worst callbacks is taken per repetition; the
+            // median over repetitions is the figure, so a burst of load on a shared machine hits both sides.
             const bool timeIt = cfg.mainCh == 1;
             const int reps = timeIt ? (quick ? 5 : 9) : 1;
             int trackFfts = 0;
             const int guardBefore = latestTelemetry (rig).guardCount;
             std::array<int, numEvents> eventFfts {};
-            std::vector<double> trackCpu;
-            std::array<std::vector<double>, numEvents> eventCpu;
+            std::vector<double> baseCpu;
+            std::array<std::vector<double>, numEvents> eventCpu, eventRatio;
             constexpr double win = 0.5;
             for (int t = 0; t < reps; ++t)
             {
-                auto track = [&]
+                // base: the plain window just before the event (Track, or Learn before the lock)
+                auto paired = [&] (int i, const std::function<void()>& trigger)
                 {
                     eng.takeMaxCallbackFfts();
-                    trackCpu.push_back (drv.run (win));
+                    const double base = drv.run (win);
                     trackFfts = juce::jmax (trackFfts, eng.takeMaxCallbackFfts());
-                };
-                auto event = [&] (int i)
-                {
-                    eventCpu[(size_t) i].push_back (drv.run (win));
+                    trigger();
+                    const double e = drv.run (win);
                     eventFfts[(size_t) i] = juce::jmax (eventFfts[(size_t) i], eng.takeMaxCallbackFfts());
+                    baseCpu.push_back (base);
+                    eventCpu[(size_t) i].push_back (e);
+                    eventRatio[(size_t) i].push_back (e / juce::jmax (1.0e-6, base));
                 };
-                track();
-                rig.set (ids::adaptMode, (float) GoboParams::hold);
-                event (0);                                            // the projection pass runs here
+                paired (0, [&] { rig.set (ids::adaptMode, (float) GoboParams::hold); });    // the projection pass runs here
                 rig.set (ids::adaptMode, (float) GoboParams::track);
                 drv.run (0.3);
-                track();
                 rig.p->startLearn();
-                drv.run (1.8);
-                event (1);                                            // locks at the 2 s cap (or the plateau), then projects
+                drv.run (1.3);
+                paired (1, [] {});                     // Learn: locks at the 2 s cap (or the plateau), then projects
                 rig.set (ids::adaptMode, (float) GoboParams::track);
                 drv.run (0.3);
-                track();
-                juce::MemoryBlock st;
-                rig.p->getStateInformation (st);
-                rig.p->setStateInformation (st.getData(), (int) st.getSize());   // a session reload while playing
-                event (2);
-                rig.set (ids::lookahead, 1.0f);
-                event (3);
-                rig.set (ids::lookahead, 2.0f);
-                event (3);
-                drv.run (1.1);                                        // the guard snapshot becomes valid again
-                track();
-                drv.micSign = -1.0f;                                  // the bleed flips polarity: rolled back
-                event (4);
+                paired (2, [&]                         // a session reload while playing
+                {
+                    juce::MemoryBlock st;
+                    rig.p->getStateInformation (st);
+                    rig.p->setStateInformation (st.getData(), (int) st.getSize());
+                });
+                paired (3, [&] { rig.set (ids::lookahead, 1.0f); });
+                paired (3, [&] { rig.set (ids::lookahead, 2.0f); });
+                drv.run (1.6);                         // the guard snapshot becomes valid again (restore, not clear)
+                paired (4, [&] { drv.micSign = -1.0f; });   // the bleed flips polarity: rolled back
                 drv.micSign = 1.0f;
                 drv.run (1.5);
             }
@@ -1893,21 +1892,23 @@ void t29DspAudit()
             if (! timeIt)
                 continue;
             auto median = [] (std::vector<double> v) { std::sort (v.begin(), v.end()); return v[v.size() / 2]; };
-            const double base = median (trackCpu);
-            double worstEvent = 0.0;
+            double worstRatio = 0.0;
+            int worstEvent = 0;
             for (int i = 0; i < numEvents; ++i)
             {
-                const double e = median (eventCpu[(size_t) i]);
-                worstEvent = juce::jmax (worstEvent, e);
+                const double r = median (eventRatio[(size_t) i]);
+                if (r > worstRatio) { worstRatio = r; worstEvent = i; }
                 if (std::getenv ("GOBO_T29_VERBOSE") != nullptr)
-                    std::printf ("      %s %.0f kHz: %s %.3f ms (Track %.3f ms)\n", cfg.name, cfg.sr / 1000.0, eventNames[i], e, base);
+                    std::printf ("      %s %.0f kHz: %s %.3f ms, %.2fx the window before\n", cfg.name, cfg.sr / 1000.0, eventNames[i],
+                                 median (eventCpu[(size_t) i]), r);
             }
-            worstCpuRatio = juce::jmax (worstCpuRatio, worstEvent / juce::jmax (1.0e-6, base));
-            cpuDetail << (cpuDetail.isEmpty() ? "" : "; ") << juce::String (cfg.sr / 1000.0, 0) << "k "
-                      << juce::String (worstEvent, 3) << " vs " << juce::String (base, 3) << " ms";
+            worstCpuRatio = juce::jmax (worstCpuRatio, worstRatio);
+            cpuDetail << (cpuDetail.isEmpty() ? "" : "; ") << juce::String (cfg.sr / 1000.0, 0) << "k " << eventNames[worstEvent] << " "
+                      << juce::String (median (eventCpu[(size_t) worstEvent]), 3) << " ms (" << juce::String (worstRatio, 2) << "x), Track "
+                      << juce::String (median (baseCpu), 3) << " ms";
         }
-        report ("T29", "model events: worst callback <= 1.5x a Track callback (CPU, mono mic)", worstCpuRatio <= 1.5 * perf::gateScale(),
-                juce::String (worstCpuRatio, 2) + "x; " + cpuDetail + perf::gateNote());
+        report ("T29", "model events: worst callback <= 1.5x the one before (CPU, mono mic)", worstCpuRatio <= 1.5 * perf::gateScale(),
+                cpuDetail + perf::gateNote());
     }
 }
 

@@ -80,7 +80,7 @@ You can also press **Find offset** at any time. GOBO never changes the alignment
 | | **Path length** | How much of the room's response is modelled (10 to 250 ms). |
 | | **Lookahead** | Lets the model reach bleed that arrives *before* the reference (0/1/3/10 ms). Latency does not change. Presets can lengthen it but never shorten it, so a measured alignment survives a preset change. |
 | | **Ref Offset** | Extra reference delay for record-offset errors (0 to 500 ms); usually set by *Find offset*. |
-| | **Reference** | *Auto* (mono-sum, promoted to dual when the stereo reference is decorrelated), *Mono sum*, *Dual*. |
+| | **Reference** | *Auto* (mono-sum, promoted to dual when the stereo reference is decorrelated or out of phase, where a mono sum would cancel), *Mono sum*, *Dual*. |
 | | **Source** | *Playback* (electrical reference) or *Close mic* (acoustic cross-bleed: adds causality and proximity constraints). |
 | | **Proximity** | Close mic only: the maximum per-band path gain. |
 | | **Focus** | Cancel only part of the spectrum (for example a click above 400 Hz). |
@@ -129,6 +129,16 @@ deterministic synthetic signals and known acoustic paths, at 48 kHz with 512-sam
   (60.2 → 59.5 dB); a path learned at 48 kHz is resampled when the session reopens at 96 kHz (24.2 dB in
   the first half second, against 13.8 dB from scratch) and the mode moves to Track; the offset search finds
   a 120 ms offset on a reverberant room (RT60 0.35 s). A/B slots are saved with the session.
+- Model changes (T29): switching Reference one block after a Lookahead change keeps the Hold path (57.0 dB,
+  was 2.8 dB). Lookahead 10 → 0 ms keeps the room tail (59.3 dB, was 17.4 dB). A path converted between
+  44.1 and 48 kHz at the default 3 ms lookahead stays aligned: 54.0 / 71.5 dB in the first half second,
+  was 31.2 / 32.3 dB. *Auto* promotes an out-of-phase reference (L = −R) to dual (45.7 dB, was 0 dB).
+- Bounded work per callback (T29): Hold entry, the Learn lock, loading a model, re-alignment and the guard
+  rollback spread their whole-model work over the next hops (about 8 hops for the default 80 ms model). No
+  callback runs more FFTs than a Track callback (before: up to 137 against 9 by default, 408 against 24 in
+  the worst case). The worst callback around these events now costs at most about as much as the worst
+  Track callback (≤ 1.12×, against 1.4–3.8× before). At 96 kHz with 64-sample blocks the default
+  configuration's worst event callback went from 0.68 ms, the whole 0.67 ms period, to 0.18 ms.
 
 **Where it is weaker, stated plainly:**
 
@@ -152,6 +162,10 @@ deterministic synthetic signals and known acoustic paths, at 48 kHz with 512-sam
   With broadband references (the beat, the podcast talker and the noise tests above) the readout is right.
 - **Acoustic cross-bleed** (hi-hat in a snare mic) is a second-tier use. Expect partial reduction, especially
   above about 5 kHz where the coherence between mics is low.
+- **Very small buffers at high rates.** A hop's work runs in the callback that completes the hop (512
+  samples at 96 kHz). With 64-sample buffers at 96 kHz the worst case (stereo, dual, 250 ms) needs about
+  0.9 ms in that callback, more than the 0.67 ms period. Use 128 samples or more there. The default
+  configuration needs about a quarter of the period.
 
 ## Building
 
@@ -174,9 +188,9 @@ Gobo/build/GoboRender_artefacts/Release/GoboRender --out demo   # golden scenari
 
 - **GoboTests** drives the real `AudioProcessor`. Its checks cover convergence, identification, double
   talk, partial reduction, late references, path readout, block-size and sample-rate invariance, the
-  never-worse guarantees, the soak test, real-time safety (an allocation counter), state recall, CPU,
-  nonlinear speakers, moving performers, Auto reference mode, the offset finder, the delta/mix identities
-  and GUI rendering time.
+  never-worse guarantees, the soak test, real-time safety (an allocation counter, and an FFT counter that
+  bounds the work per callback), state recall, CPU, nonlinear speakers, moving performers, Auto reference
+  mode, the offset finder, the delta/mix identities and GUI rendering time.
 - **GoboHostValidator** loads the built VST3 the way a DAW does. It checks every sample rate × block size
   combination, random block sizes, parameter fuzzing with concurrent automation, state round trip, bypass
   latency, sidechain layouts, the realtime factor and the editor.
@@ -193,8 +207,12 @@ Gobo/build/GoboRender_artefacts/Release/GoboRender --out demo   # golden scenari
   measured Lookahead, user presets store *Hold* as *Track*, the loaded preset is kept by identity (sessions, A/B
   slots, deletes, Save never silently overwrites another preset), every user action is one undo step, a corrupt
   model header is rejected before anything is allocated, and the test noise is identical on every platform.
+- A third audit (DSP) is covered by T29. A Reference change during a re-alignment waits for the sweep to
+  finish. A shorter Lookahead shrinks the window only after the shift. Model conversion resamples in
+  true-delay time, so the sub-sample rounding of the lookahead at the two rates no longer misaligns the path.
+  *Auto* also promotes when the mono sum would cancel. Whole-model work is spread over hops.
 
-Current status (AUDIOQ_CPU_GATE_SCALE=1.6, as in CI): GoboTests 116/116 (114/114 with `--quick`),
+Current status (AUDIOQ_CPU_GATE_SCALE=1.6, as in CI): GoboTests 128/128 (126/126 with `--quick`),
 GoboHostValidator 340/340.
 
 ## Source layout

@@ -152,7 +152,8 @@ namespace
             "Room decay time estimated from the learned tail (Schroeder backward integration).",
             "Modelled bleed against the wanted source at the mic, over 3 s. Positive: the bleed is louder.",
             "Reference mode in effect: Mono (mono sidechain or L+R sum) or Dual (separate L and R paths).",
-            "C_LR: coherence between the sidechain channels. Auto switches to Dual when it stays below 0.90."
+            "C_LR: coherence between the sidechain channels. Auto switches to Dual when it stays below 0.90, "
+            "or when the channels are mostly out of phase (their mono sum would cancel)."
         };
         return juce::isPositiveAndBelow (cell, (int) std::size (tips)) ? tips[cell] : "";
     }

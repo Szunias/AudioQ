@@ -121,7 +121,6 @@ public:
     /** Test hook (call between process() calls): the most canceller FFTs any single process() call has run
         since the previous call, then starts over. Whole-model work must never land in one callback. */
     int takeMaxCallbackFfts() noexcept { const int m = maxCallbackFfts; maxCallbackFfts = 0; return m; }
-    bool isRealigning() const noexcept { return realignActive; }
 
     //==============================================================================
     void prepare (double sr, int maxBlockSize, int numMainChannels)
@@ -1159,7 +1158,6 @@ private:
         updateLateTail (refActive);
         publishModelStep();
 
-
         // Feed the post stage
         const int mask = N - 1;
         const int base = (writePos - B) & mask;
@@ -1234,8 +1232,9 @@ private:
     /** One hop of the re-alignment sweep. Every used filter with a pending shift is gathered into
         shiftTemp (its impulse response, one inverse FFT per partition), shifted, and written back (one
         forward FFT per partition). A hop spends at most the FFTs the gradient constraint spends in an
-        adapting hop, so a sweep never costs more per callback than tracking does; a 2-filter stereo
-        sweep of a 250 ms model takes 25 hops (133 ms at 48 kHz) instead of 4 hops of whole-model work. */
+        adapting hop, so a sweep never costs more per callback than tracking does. It takes about
+        Pactive / 2 hops whatever the number of filters (8 hops, 43 ms, for the default 80 ms model at
+        48 kHz; 25 hops for 250 ms) instead of 4 hops of whole-model work. */
     void realignStep() noexcept
     {
         int budget = 2 * BleedCanceller::kConstraintsPerHop * canceller.usedFilterCount();
