@@ -1138,19 +1138,713 @@ inline Vec lowPiano (double sr, double bpm, double seconds, uint64_t seed)
 
 } // namespace ho
 
+// ------------------------------------------------------------------------------------------- round-3 family
+// r3:: written for round 3 (after the verifier's round-2 summary, so not blind): different synthesis again -
+// modal piano (stiff strings, unison detune, two-stage decay, hammer comb), FM Rhodes comping, tonewheel organ
+// through a two-rotor Leslie (AM + Doppler), additive guitar leads with bends and finger vibrato (clean or into an
+// amp), high-gain chugs with a tight boost, chicken-scratch funk, Latin hand percussion, 808 + hats, and kit + bass
+// stems (one-drop, rock, house; picked / FM / round / sub basses) at swept balances, a look-ahead brickwall limiter.
+namespace r3
+{
+using ho::Rng;
+using ho::mtof;
+using ho::tsin;
+using ho::mixIn;
+using ho::setRms;
+constexpr double kTau = ho::kTau;
+
+/** Look-ahead brickwall limiter (5 ms look-ahead, 80 ms release) after driveDb of gain; output ceiling -1 dBFS. */
+inline void limit (Vec& v, double sr, float driveDb)
+{
+    const float g = (float) std::pow (10.0, driveDb / 20.0), ceil = 0.891f;
+    const size_t la = (size_t) (0.005 * sr);
+    std::vector<float> need (v.size(), 1.0f);
+    for (size_t i = 0; i < v.size(); ++i) { const float a = std::abs (v[i] * g); need[i] = a > ceil ? ceil / a : 1.0f; }
+    // running minimum of the needed gain over the look-ahead window (monotonic queue)
+    std::vector<float> gmin (v.size(), 1.0f);
+    std::vector<size_t> q (v.size() + 1);
+    size_t qh = 0, qt = 0;
+    for (size_t j = 0, i = 0; i < v.size(); ++i)
+    {
+        for (; j < std::min (v.size(), i + la + 1); ++j)
+        {
+            while (qt > qh && need[q[qt - 1]] >= need[j]) --qt;
+            q[qt++] = j;
+        }
+        while (q[qh] < i) ++qh;
+        gmin[i] = need[q[qh]];
+    }
+    const float rel = (float) std::exp (-1.0 / (0.08 * sr)), att = (float) std::exp (-1.0 / (0.0015 * sr));
+    float cur = 1.0f;
+    Vec out (v.size(), 0.0f);
+    for (size_t i = 0; i < v.size(); ++i)
+    {
+        const float target = gmin[i];
+        cur = target < cur ? target + (cur - target) * att : target + (cur - target) * rel;
+        const size_t src = i >= la ? i - la : 0;
+        out[i] = std::max (-ceil, std::min (ceil, v[src] * g * std::min (cur, gmin[i])));
+    }
+    v.swap (out);
+}
+
+/** Sum with gains, any lengths. */
+inline Vec mixv (std::initializer_list<std::pair<const Vec*, double>> parts)
+{
+    size_t n = 0;
+    for (const auto& p : parts) n = std::max (n, p.first->size());
+    Vec out (n, 0.0f);
+    for (const auto& p : parts)
+        for (size_t i = 0; i < p.first->size(); ++i) out[i] += (float) p.second * (*p.first)[i];
+    return out;
+}
+
+/** b at relDb (RMS) re a. */
+inline Vec over (const Vec& a, const Vec& b, double relDb)
+{
+    const double g = testkit::rms (a) / std::max (1e-12, testkit::rms (b)) * std::pow (10.0, relDb / 20.0);
+    return mixv ({ { &a, 1.0 }, { &b, g } });
+}
+
+// ------------------------------------------------------------------------------------------- piano / Rhodes / organ
+/** One modal piano note: two or three unison strings, stiff-string partials f_n = n f0 sqrt (1 + B n^2), hammer-position
+    comb |sin (pi n x0)|, velocity-dependent brightness, two-stage (prompt / aftersound) decay, damper after `hold` unless
+    the pedal is down, and a short hammer thump. */
+inline void pianoNote (Vec& out, double sr, Rng& r, double t0, double midi, double vel, double hold, bool pedal)
+{
+    const double f0 = mtof (midi);
+    const double B = std::min (3e-3, std::max (4e-5, 1.2e-4 * std::pow (2.0, (midi - 48.0) / 14.0)));
+    const double x0 = r.range (0.11, 0.14), fc = 500.0 + 2600.0 * vel, len = std::min (6.0, (pedal ? 5.0 : hold + 0.3));
+    const size_t a = (size_t) (t0 * sr), n = std::min (out.size() - std::min (out.size(), a), (size_t) (len * sr));
+    if (n == 0) return;
+    const int strings = midi < 34 ? 1 : midi < 46 ? 2 : 3;
+    const double tauP = 0.25 + 1.2 * std::exp (-(midi - 30.0) / 30.0), tauA = 3.0 + 9.0 * std::exp (-(midi - 30.0) / 25.0);
+    std::vector<double> buf (n, 0.0);
+    for (int s = 0; s < strings; ++s)
+    {
+        const double det = strings == 1 ? 1.0 : std::pow (2.0, (s - 0.5 * (strings - 1)) * r.range (0.4, 1.4) / 1200.0);
+        for (int k = 1; k <= 48; ++k)
+        {
+            const double fk = k * f0 * det * std::sqrt (1.0 + B * k * k);
+            if (fk > std::min (8000.0, 0.45 * sr)) break;
+            const double amp = vel * std::abs (std::sin (charm::kPi * k * x0)) / (1.0 + std::pow (fk / fc, 2.0)) / std::sqrt ((double) k) / strings;
+            const double tp = tauP / (1.0 + 0.12 * k), ta = tauA / (1.0 + 0.08 * k);
+            const double w = kTau * fk / sr;
+            const double cr = std::cos (w), ci = std::sin (w);
+            double pr = std::cos (r.range (0, kTau)), pi = std::sin (r.range (0, kTau));
+            const double dp = std::exp (-1.0 / (tp * sr)), da = std::exp (-1.0 / (ta * sr));
+            double ep = 0.7, ea = 0.3;
+            for (size_t i = 0; i < n; ++i)
+            {
+                buf[i] += amp * (ep + ea) * pi;
+                const double nr = pr * cr - pi * ci;
+                pi = pr * ci + pi * cr; pr = nr;
+                ep *= dp; ea *= da;
+            }
+        }
+    }
+    charm::Biquad th;
+    th.set (charm::Biquad::Type::lowpass, (float) (300.0 + 900.0 * vel), 0.7f, 0.0f, (float) sr);
+    const double holdS = pedal ? 1e9 : hold;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const double t = (double) i / sr;
+        double e = std::min (1.0, t / 0.0015);
+        if (t > holdS) e *= std::exp (-(t - holdS) / 0.07);
+        const double thump = 0.08 * vel * th.process ((float) r.gauss()) * std::exp (-t / 0.012);
+        out[a + i] += (float) (e * buf[i] + thump);
+    }
+}
+
+/** Piano: 0 ballad (LH octaves, pedal, RH triads on the beats), 1 LH octaves only, 2 single LH notes + RH broken
+    chords, 3 pop eighth chords (RH triads, LH roots), 4 ballad with an RH melody over sustained LH octaves. */
+inline Vec piano (double sr, double bpm, double seconds, uint64_t seed, int style)
+{
+    Rng r (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    const int prog[4][4] = { { 45, 0, 3, 7 }, { 41, 0, 4, 7 }, { 36, 0, 4, 7 }, { 43, 0, 4, 7 } };   // Am F C G: LH root, triad
+    const double beat = 60.0 / bpm, bar = 4.0 * beat;
+    const int rot = r.pick (4);
+    for (int b = 0; b * bar < seconds; ++b)
+    {
+        const int* ch = prog[(b + rot) % 4];
+        const int root = ch[0] - (r.uni() < 0.5 ? 12 : 0);
+        const double tb = b * bar;
+        const bool lhOct = style != 2;
+        for (int h = 0; h < 2; ++h)   // LH twice per bar
+        {
+            if (style == 4 && h == 1) break;
+            const double t = tb + h * 2.0 * beat + 0.006 * r.gauss();
+            const double v = r.range (0.55, 0.8);
+            pianoNote (out, sr, r, t, root, v, style == 4 ? bar : 2.0 * beat, true);
+            if (lhOct) pianoNote (out, sr, r, t + 0.004, root + 12, v * 0.85, 2.0 * beat, true);
+        }
+        const int top = 60 + ch[0] % 12;
+        if (style == 0 || style == 3)
+        {
+            const int steps = style == 0 ? 4 : 8;
+            for (int s = 0; s < steps; ++s)
+            {
+                if (style == 0 && s == 0) continue;
+                const double t = tb + s * bar / steps + 0.005 * r.gauss();
+                const double v = r.range (0.35, 0.6) * (style == 3 && s % 2 ? 0.8 : 1.0);
+                for (int k = 1; k <= 3; ++k) pianoNote (out, sr, r, t + 0.003 * k, top + ch[k], v, bar / steps * 0.9, style == 0);
+            }
+        }
+        else if (style == 2)
+        {
+            const int order[8] = { 1, 2, 3, 2, 1, 2, 3, 2 };
+            for (int s = 0; s < 8; ++s)
+                pianoNote (out, sr, r, tb + s * 0.5 * beat + 0.005 * r.gauss(), top + ch[order[s]] + (s == 3 ? 12 : 0), r.range (0.35, 0.55), 0.5 * beat, true);
+        }
+        else if (style == 4)
+        {
+            const int scale[7] = { 0, 2, 4, 5, 7, 9, 11 };
+            for (int s = 0; s < 4; ++s)
+                if (r.uni() < 0.85)
+                    pianoNote (out, sr, r, tb + s * beat + 0.01 * r.gauss(), 67 + scale[r.pick (7)], r.range (0.5, 0.75), beat * r.range (0.8, 1.6), true);
+        }
+    }
+    setRms (out, -18.0);
+    return out;
+}
+
+/** FM Rhodes comping: two-operator tine (ratio 1, index decaying) + bell partial (ratio ~14), LH root an octave below
+    the voicing, syncopated RH voicings (rootless sevenths), tremolo optional. */
+inline Vec rhodes (double sr, double bpm, double seconds, uint64_t seed, bool tremolo)
+{
+    Rng r (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    const int prog[4][5] = { { 38, 53, 57, 60, 64 }, { 43, 53, 57, 59, 64 }, { 36, 52, 55, 59, 62 }, { 45, 52, 55, 60, 64 } };   // Dm9 G13 Cmaj9 Am7
+    const double beat = 60.0 / bpm, bar = 4.0 * beat;
+    auto note = [&] (double t0, double midi, double vel, double dur)
+    {
+        const double hz = mtof (midi);
+        const size_t a = (size_t) (t0 * sr), n = (size_t) ((dur + 0.25) * sr);
+        for (size_t i = 0; i < n && a + i < out.size(); ++i)
+        {
+            const double t = (double) i / sr;
+            const double idx = vel * (1.2 * std::exp (-t / 0.25) + 0.25), env = std::exp (-t / (1.6 - 0.008 * midi)) * std::min (1.0, t / 0.002)
+                             * (t > dur ? std::exp (-(t - dur) / 0.06) : 1.0);
+            const double bell = 0.12 * vel * tsin (13.9 * hz * t) * std::exp (-t / 0.04);
+            out[a + i] += (float) (0.25 * vel * env * (tsin (hz * t + idx * tsin (hz * t) / kTau) + bell));
+        }
+    };
+    const double pos[5] = { 0.0, 1.5, 2.0, 3.5, 3.75 };
+    for (int b = 0; b * bar < seconds; ++b)
+    {
+        const int* ch = prog[b % 4];
+        note (b * bar, ch[0], r.range (0.6, 0.9), 2.0 * beat);
+        note (b * bar + 2.0 * beat, ch[0] + (r.uni() < 0.5 ? 7 : 12), r.range (0.5, 0.8), 1.8 * beat);
+        for (double p : pos)
+        {
+            if (r.uni() < 0.25) continue;
+            const double vel = r.range (0.4, 0.75), dur = r.range (0.3, 0.9) * beat;
+            for (int k = 1; k < 5; ++k) note (b * bar + p * beat + 0.004 * k + 0.004 * r.gauss(), ch[k], vel * r.range (0.85, 1.0), dur);
+        }
+    }
+    if (tremolo)
+        for (size_t i = 0; i < out.size(); ++i) out[i] *= (float) (1.0 - 0.35 * (0.5 + 0.5 * tsin (4.5 * (double) i / sr)));
+    setRms (out, -18.0);
+    return out;
+}
+
+/** Tonewheel organ (drawbars as near-sine partials, key click, held chords with a bass note) through a Leslie: a
+    800 Hz crossover, horn and drum rotors with their own speed (fast 6.8 / 5.9 Hz or slow 0.8 / 0.7 Hz), amplitude
+    modulation and Doppler (a modulated delay). */
+inline Vec organ (double sr, double bpm, double seconds, uint64_t seed, bool fast, int regOverride = -1, bool bassNote = true)
+{
+    Rng r (seed);
+    const size_t N = (size_t) (seconds * sr);
+    Vec dry (N, 0.0f);
+    const int prog[4][4] = { { 45, 57, 60, 64 }, { 41, 57, 60, 65 }, { 43, 55, 59, 62 }, { 40, 55, 59, 64 } };
+    static const double mult[9] = { 0.5, 1.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0 };
+    double draw[9];
+    const int reg = regOverride >= 0 ? regOverride : r.pick (3);   // 888000000, 838000000, 886000004
+    const double regs[3][9] = { { 8, 8, 8, 0, 0, 0, 0, 0, 0 }, { 8, 3, 8, 0, 0, 0, 0, 0, 0 }, { 8, 8, 6, 0, 0, 0, 0, 0, 4 } };
+    for (int k = 0; k < 9; ++k) draw[k] = regs[reg][k] > 0 ? std::pow (10.0, (regs[reg][k] - 8.0) * 3.0 / 20.0) : 0.0;
+    const double beat = 60.0 / bpm, bar = 4.0 * beat;
+    for (int b = 0; b * bar < seconds; ++b)
+    {
+        const int* ch = prog[b % 4];
+        // the chord in two halves (re-struck on beat 3 with a little gap), the bass note held
+        for (int half = 0; half < 2; ++half)
+            for (int k = 0; k < 4; ++k)
+            {
+                if (k == 0 && (half == 1 || ! bassNote)) continue;
+                const double t0 = b * bar + half * 2.0 * beat + 0.003 * r.gauss(), dur = (k == 0 ? bar : 2.0 * beat) - 0.04;
+                const double hz = mtof (ch[k]);
+                const size_t a = (size_t) (std::max (0.0, t0) * sr), n = (size_t) (dur * sr);
+                for (size_t i = 0; i < n && a + i < N; ++i)
+                {
+                    const double t = (double) i / sr;
+                    double s = 0;
+                    for (int m = 0; m < 9; ++m)
+                        if (draw[m] > 0 && mult[m] * hz < 0.45 * sr) s += draw[m] * tsin (mult[m] * hz * t + 0.13 * m);
+                    const double env = std::min (1.0, t / 0.005) * std::min (1.0, (dur - t) / 0.01);
+                    dry[a + i] += (float) (0.12 * env * s);
+                }
+                // key click
+                const size_t a2 = (size_t) (std::max (0.0, t0) * sr);
+                for (size_t i = 0; i < (size_t) (0.004 * sr) && a2 + i < N; ++i) dry[a2 + i] += (float) (0.05 * r.gauss() * std::exp (-(double) i / (0.001 * sr)));
+            }
+    }
+    // Leslie
+    charm::Biquad lo1, lo2, hi1, hi2;
+    lo1.set (charm::Biquad::Type::lowpass, 800.0f, 0.707f, 0.0f, (float) sr); lo2 = lo1;
+    hi1.set (charm::Biquad::Type::highpass, 800.0f, 0.707f, 0.0f, (float) sr); hi2 = hi1;
+    charm::DelayLine dh, dd;
+    dh.prepare ((int) (0.01 * sr)); dd.prepare ((int) (0.01 * sr));
+    const double fh = fast ? 6.8 : 0.8, fd = fast ? 5.9 : 0.7;
+    Vec out (N, 0.0f);
+    const double ph0 = r.uni(), ph1 = r.uni();
+    for (size_t i = 0; i < N; ++i)
+    {
+        const double t = (double) i / sr;
+        const float l = lo2.process (lo1.process (dry[i])), h = hi2.process (hi1.process (dry[i]));
+        dh.push (h); dd.push (l);
+        const double sh = tsin (fh * t + ph0), sd = tsin (fd * t + ph1);
+        const float yh = dh.read ((float) ((0.0025 + 0.0011 * sh) * sr)) * (float) (1.0 - 0.45 * (0.5 + 0.5 * tsin (fh * t + ph0 + 0.25)));
+        const float yd = dd.read ((float) ((0.0030 + 0.0005 * sd) * sr)) * (float) (1.0 - 0.25 * (0.5 + 0.5 * tsin (fd * t + ph1 + 0.25)));
+        out[i] = yh + yd;
+    }
+    setRms (out, -18.0);
+    return out;
+}
+
+// ------------------------------------------------------------------------------------------- guitars
+/** Additive plucked-string tone with a time-varying pitch track: harmonic n decays with tau / (1 + 0.15 n), pluck
+    position comb, pick noise. f(t) in Hz is given per sample by fhz. */
+template <typename F> inline void stringTone (Vec& out, double sr, Rng& r, double t0, double dur, double f0, double vel, double brightHz, F&& fhz,
+                                            double tau = 1.2)
+{
+    const size_t a = (size_t) (std::max (0.0, t0) * sr), n = (size_t) (dur * sr);
+    const double x0 = r.range (0.12, 0.2);
+    const int H = std::max (1, std::min (40, (int) (std::min (7000.0, 0.45 * sr) / f0)));
+    double ph[40] = {}, amp[40] = {}, dec[40] = {}, e[40] = {};
+    for (int k = 1; k <= H; ++k)
+    {
+        amp[k - 1] = vel * std::abs (std::sin (charm::kPi * k * x0)) / k / (1.0 + std::pow (k * f0 / brightHz, 2.0));
+        dec[k - 1] = std::exp (-1.0 / (tau / (1.0 + 0.15 * k) * sr));
+        e[k - 1] = 1.0;
+        ph[k - 1] = r.uni();
+    }
+    for (size_t i = 0; i < n && a + i < out.size(); ++i)
+    {
+        const double t = (double) i / sr;
+        const double f = fhz (t);
+        double s = 0;
+        for (int k = 0; k < H; ++k)
+        {
+            if ((k + 1) * f > 0.45 * sr) break;
+            ph[k] += (k + 1) * f / sr;
+            if (ph[k] >= 1.0) ph[k] -= std::floor (ph[k]);
+            s += amp[k] * e[k] * tsin (ph[k]);
+            e[k] *= dec[k];
+        }
+        const double env = std::min (1.0, t / 0.001) * std::min (1.0, std::max (0.0, (dur - t) / 0.015));
+        const double pick = 0.25 * vel * r.gauss() * std::exp (-t / 0.0015);
+        out[a + i] += (float) (env * s + pick);
+    }
+}
+
+/** Amp: tight boost (HP 600 Hz shelf-ish), drive into tanh, cabinet (HP 90 Hz, LP 4.5 kHz, 2 kHz presence). driveDb 0 = clean. */
+inline void amp (Vec& v, double sr, double driveDb, bool tight)
+{
+    charm::Biquad pre, hp, lp1, lp2, pres;
+    pre.set (charm::Biquad::Type::lowShelf, 500.0f, 0.7f, tight ? -9.0f : -3.0f, (float) sr);
+    hp.set (charm::Biquad::Type::highpass, 90.0f, 0.7f, 0.0f, (float) sr);
+    lp1.set (charm::Biquad::Type::lowpass, 4800.0f, 0.7f, 0.0f, (float) sr);
+    lp2.set (charm::Biquad::Type::lowpass, 4000.0f, 0.9f, 0.0f, (float) sr);
+    pres.set (charm::Biquad::Type::peak, 2000.0f, 1.0f, 3.0f, (float) sr);
+    const double pk = std::max (1e-9, testkit::peak (v));
+    const float g = (float) std::pow (10.0, driveDb / 20.0);
+    for (auto& s : v)
+    {
+        float x = s / (float) pk;
+        if (driveDb > 0.0) x = std::tanh (g * pre.process (x)) / std::tanh (g);
+        s = lp2.process (lp1.process (pres.process (hp.process (x))));
+    }
+}
+
+/** Blues lead (A minor pentatonic, A3..A5): plucks with bends (a whole step up in 80..200 ms, some released), finger
+    vibrato (one-sided, 5..6.5 Hz, 20..60 cents) on held notes, hammer-on legato, phrase rests. driveDb 0 = clean. */
+inline Vec bluesLead (double sr, double bpm, double seconds, uint64_t seed, double driveDb)
+{
+    Rng r (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    const int pent[10] = { 57, 60, 62, 64, 67, 69, 72, 74, 76, 79 };
+    const double eighth = 30.0 / bpm;
+    double t = r.range (0.05, 0.3);
+    int deg = 4;
+    while (t < seconds)
+    {
+        const int phrase = 3 + r.pick (5);
+        for (int k = 0; k < phrase && t < seconds; ++k)
+        {
+            deg = std::max (0, std::min (9, deg + r.pick (5) - 2));
+            const double dur = eighth * (k == phrase - 1 ? 3 + r.pick (4) : 1 + r.pick (3));
+            const double f0 = mtof (pent[deg]);
+            const bool bend = r.uni() < 0.45, release = bend && r.uni() < 0.4;
+            const double rise = r.range (0.08, 0.2), vibHz = r.range (5.0, 6.5), vibC = dur > 2.5 * eighth ? r.range (20.0, 60.0) : 0.0;
+            const double bendSemis = r.uni() < 0.7 ? 2.0 : 1.0;
+            auto fhz = [=] (double tl)
+            {
+                double c = 0;
+                if (bend) { c = 100.0 * bendSemis * std::min (1.0, tl / rise); if (release && tl > dur * 0.6) c *= std::max (0.0, 1.0 - (tl - dur * 0.6) / 0.12); }
+                c += vibC * std::min (1.0, std::max (0.0, (tl - 0.2) / 0.25)) * (0.5 + 0.5 * tsin (vibHz * tl));
+                return f0 * std::pow (2.0, c / 1200.0);
+            };
+            stringTone (out, sr, r, t, dur + 0.05, f0, r.range (0.7, 1.0) * (k > 0 && r.uni() < 0.3 ? 0.5 : 1.0), 3500.0, fhz, 1.5);
+            t += dur;
+        }
+        t += eighth * (1 + r.pick (4));
+    }
+    amp (out, sr, driveDb, false);
+    setRms (out, -18.0);
+    return out;
+}
+
+/** High-gain 16th chugs: palm-muted E2 power chords (root, fifth, octave) with accents, open hits, a tight boost. */
+inline Vec chugs (double sr, double bpm, double seconds, uint64_t seed, int rootMidi = 40)
+{
+    Rng r (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    const double six = 15.0 / bpm;
+    const int shift[4] = { 0, 0, 3, 5 };
+    for (int k = 0; k * six < seconds; ++k)
+    {
+        const int p = k % 16;
+        if ((p == 7 || p == 15) && r.uni() < 0.6) continue;
+        const bool open = p == 0 && (k / 16) % 2 == 0;
+        const int root = rootMidi + (open ? shift[(k / 32) % 4] : 0);
+        const double dur = open ? 4.0 * six : 0.85 * six;
+        for (int n = 0; n < 3; ++n)
+        {
+            const double f0 = mtof (root + (n == 0 ? 0 : n == 1 ? 7 : 12));
+            stringTone (out, sr, r, k * six + 0.002 * n, dur + 0.02, f0, r.range (0.8, 1.0), open ? 4000.0 : 1200.0, [f0] (double) { return f0; }, open ? 1.5 : 0.08);
+        }
+    }
+    amp (out, sr, 30.0, true);
+    setRms (out, -18.0);
+    return out;
+}
+
+/** Funk chicken-scratch: muted-string scratches on the 16ths (noise-like, short) with chord stabs (E9) on accents. */
+inline Vec funkScratch (double sr, double bpm, double seconds, uint64_t seed)
+{
+    Rng r (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    const double six = 15.0 / bpm;
+    const int chord[5] = { 52, 56, 62, 66, 71 };
+    charm::Biquad bp;
+    bp.set (charm::Biquad::Type::bandpass, 1800.0f, 0.8f, 0.0f, (float) sr);
+    for (int k = 0; k * six < seconds; ++k)
+    {
+        const int p = k % 16;
+        const bool stab = p == 2 || p == 6 || p == 11 || p == 14;
+        const double t0 = k * six + 0.003 * r.gauss();
+        if (stab)
+            for (int n = 0; n < 5; ++n)
+            {
+                const double f0 = mtof (chord[n]);
+                stringTone (out, sr, r, t0 + 0.004 * n, 0.7 * six, f0, r.range (0.7, 1.0), 3500.0, [f0] (double) { return f0; }, 0.4);
+            }
+        else
+        {
+            const size_t a = (size_t) (t0 * sr), n = (size_t) (0.03 * sr);
+            const double vel = r.range (0.3, 0.6);
+            for (size_t i = 0; i < n && a + i < out.size(); ++i)
+            {
+                const double t = (double) i / sr;
+                // muted strings: a damped click of all six strings (fast-decaying partials) + scrape noise
+                double s = 0;
+                for (int sIdx = 0; sIdx < 4; ++sIdx) s += 0.2 * tsin (mtof (chord[sIdx]) * t) * std::exp (-t / 0.008);
+                out[a + i] += (float) (vel * (s + 0.6 * bp.process ((float) r.gauss()) * std::exp (-t / 0.01)));
+            }
+        }
+    }
+    amp (out, sr, 0.0, false);
+    setRms (out, -18.0);
+    return out;
+}
+
+// ------------------------------------------------------------------------------------------- percussion and kits
+/** Membrane: modes 1, 1.59, 2.14, 2.30 of f0 with a pitch drop, fast decay; slap adds a noise burst. */
+inline void membrane (Vec& out, double sr, Rng& r, double t0, double f0, double vel, double decay, bool slap)
+{
+    const size_t a = (size_t) (std::max (0.0, t0) * sr), n = (size_t) ((decay * 5.0 + 0.02) * sr);
+    const double ratio[4] = { 1.0, 1.59, 2.14, 2.30 }, ma[4] = { 1.0, 0.5, 0.3, 0.2 };
+    charm::Biquad bp;
+    bp.set (charm::Biquad::Type::bandpass, (float) (slap ? 2500.0 : 1200.0), 0.7f, 0.0f, (float) sr);
+    double ph[4] = {};
+    for (size_t i = 0; i < n && a + i < out.size(); ++i)
+    {
+        const double t = (double) i / sr;
+        const double bendF = 1.0 + 0.25 * std::exp (-t / 0.015);
+        double s = 0;
+        for (int m = 0; m < 4; ++m) { ph[m] += ratio[m] * f0 * bendF / sr; s += ma[m] * tsin (ph[m]) * std::exp (-t / (decay / (1.0 + 0.6 * m))); }
+        const double nz = (slap ? 0.9 : 0.3) * bp.process ((float) r.gauss()) * std::exp (-t / (slap ? 0.02 : 0.008));
+        out[a + i] += (float) (vel * (s * std::min (1.0, t / 0.0007) + nz));
+    }
+}
+
+/** Metallic hit: two square waves through a band-pass (cowbell) or a short sine (claves / woodblock). */
+inline void bell (Vec& out, double sr, double t0, double vel, bool cowbell)
+{
+    const size_t a = (size_t) (std::max (0.0, t0) * sr), n = (size_t) ((cowbell ? 0.35 : 0.06) * sr);
+    charm::Biquad bp;
+    bp.set (charm::Biquad::Type::bandpass, cowbell ? 900.0f : 2500.0f, cowbell ? 2.0f : 4.0f, 0.0f, (float) sr);
+    const double f1 = cowbell ? 545.0 : 2500.0, f2 = cowbell ? 815.0 : 2500.0 * 1.47;
+    for (size_t i = 0; i < n && a + i < out.size(); ++i)
+    {
+        const double t = (double) i / sr;
+        const double sq = (std::fmod (f1 * t, 1.0) < 0.5 ? 1.0 : -1.0) + (std::fmod (f2 * t, 1.0) < 0.5 ? 0.7 : -0.7);
+        const double src = cowbell ? sq : tsin (f1 * t) + 0.3 * tsin (f2 * t);
+        out[a + i] += (float) (vel * bp.process ((float) src) * std::exp (-t / (cowbell ? 0.07 : 0.012)) * (cowbell ? 1.0 : 3.0));
+    }
+}
+
+/** Noise hit through a high-pass (hats / shaker / cymbal), hpHz sets how dark it is. */
+inline void noiseHit (Vec& out, double sr, Rng& r, double t0, double vel, double decay, double hpHz, double len = 0.0)
+{
+    const size_t a = (size_t) (std::max (0.0, t0) * sr), n = (size_t) ((len > 0 ? len : std::min (1.5, 6.0 * decay)) * sr);
+    charm::Biquad h1, h2, pk;
+    h1.set (charm::Biquad::Type::highpass, (float) hpHz, 0.7f, 0.0f, (float) sr);
+    h2.set (charm::Biquad::Type::highpass, (float) hpHz, 0.7f, 0.0f, (float) sr);
+    pk.set (charm::Biquad::Type::peak, (float) std::min (0.4 * sr, hpHz * 2.2), 1.0f, 5.0f, (float) sr);
+    ho::Metal m (r.range (1.5, 2.2));
+    for (size_t i = 0; i < n && a + i < out.size(); ++i)
+    {
+        const double t = (double) i / sr;
+        const float src = 0.5f * m.next (sr) + 0.5f * (float) r.bip();
+        out[a + i] += (float) (vel * pk.process (h2.process (h1.process (src))) * std::exp (-t / decay) * std::min (1.0, t / 0.0005));
+    }
+}
+
+/** Kick: pitch-swept sine (f0 45..60 Hz) with a click; decay ~0.15 .. 0.5 s. */
+inline void kickHit (Vec& out, double sr, Rng& r, double t0, double vel, double decay, double f0 = 0.0)
+{
+    if (f0 <= 0.0) f0 = r.range (45.0, 60.0);
+    const size_t a = (size_t) (std::max (0.0, t0) * sr), n = (size_t) ((decay * 5.0) * sr);
+    double ph = 0;
+    for (size_t i = 0; i < n && a + i < out.size(); ++i)
+    {
+        const double t = (double) i / sr;
+        ph += f0 * (1.0 + 2.0 * std::exp (-t / 0.03)) / sr;
+        out[a + i] += (float) (vel * (std::sin (kTau * ph) * std::exp (-t / decay) * std::min (1.0, t / 0.0008) + 0.3 * r.gauss() * std::exp (-t / 0.0015)));
+    }
+}
+
+/** Snare (body + noise) or rim click (short bright). */
+inline void snareHit (Vec& out, double sr, Rng& r, double t0, double vel, bool rimShot)
+{
+    const size_t a = (size_t) (std::max (0.0, t0) * sr), n = (size_t) ((rimShot ? 0.1 : 0.35) * sr);
+    charm::Biquad hp, bp;
+    hp.set (charm::Biquad::Type::highpass, rimShot ? 1500.0f : 700.0f, 0.7f, 0.0f, (float) sr);
+    bp.set (charm::Biquad::Type::bandpass, rimShot ? 2200.0f : 3500.0f, 0.6f, 0.0f, (float) sr);
+    const double f = rimShot ? r.range (400, 500) : r.range (180, 220);
+    for (size_t i = 0; i < n && a + i < out.size(); ++i)
+    {
+        const double t = (double) i / sr;
+        const double body = (rimShot ? 0.5 : 0.6) * std::sin (kTau * f * t) * std::exp (-t / (rimShot ? 0.01 : 0.05));
+        const double nz = (rimShot ? 1.0 : 0.8) * bp.process (hp.process ((float) r.gauss())) * std::exp (-t / (rimShot ? 0.015 : 0.12));
+        out[a + i] += (float) (vel * (body + nz) * std::min (1.0, t / 0.0005));
+    }
+}
+
+/** Kits: 0 one-drop (kick + rim on 3, swung hats), 1 rock (kick 1 / 3, snare 2 / 4, eighth hats), 2 house (four on the
+    floor, offbeat open hats, clap 2 / 4), 3 808 + hats only (long tuned 808, closed hats, no snare), 4 Latin hand
+    percussion (congas, bongos, shaker, cowbell, claves, a low tumba), 5 breakdown (kick four on the floor + offbeat
+    open hats only). hatHp sets the hats' high-pass (3.8 kHz bright .. 2 kHz dark). */
+inline Vec kit (double sr, double bpm, double seconds, uint64_t seed, int style, double hatHp = 3800.0)
+{
+    Rng r (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    const double six = 15.0 / bpm;
+    for (int k = 0; k * six < seconds; ++k)
+    {
+        const int p = k % 16, bar = k / 16;
+        const double sw = (p % 2 == 1) ? 0.33 * six : 0.0;   // swing on the off-sixteenths
+        const double t = k * six + 0.003 * r.gauss();
+        auto v = [&] (double b) { return b * r.range (0.8, 1.0); };
+        switch (style)
+        {
+            case 0:
+                if (p == 8) { kickHit (out, sr, r, t, v (0.9), 0.25); snareHit (out, sr, r, t, v (0.6), true); }
+                if (p % 2 == 0 && r.uni() < 0.9) noiseHit (out, sr, r, t + (p % 4 == 2 ? 0.33 * 2 * six : 0.0), v (p % 4 == 0 ? 0.12 : 0.08), 0.03, hatHp);
+                if (p == 14 && bar % 2 == 1) noiseHit (out, sr, r, t, v (0.1), 0.15, hatHp);
+                break;
+            case 1:
+                if (p == 0 || p == 8 || (p == 10 && bar % 2)) kickHit (out, sr, r, t, v (1.0), 0.2);
+                if (p == 4 || p == 12) snareHit (out, sr, r, t, v (0.8), false);
+                if (p % 2 == 0) noiseHit (out, sr, r, t, v (p % 4 == 0 ? 0.14 : 0.09), 0.035, hatHp);
+                break;
+            case 2:
+                if (p % 4 == 0) kickHit (out, sr, r, t, v (1.0), 0.18);
+                if (p == 4 || p == 12) snareHit (out, sr, r, t, v (0.5), false);
+                if (p % 4 == 2) noiseHit (out, sr, r, t, v (0.14), 0.12, hatHp);
+                if (p % 2 == 1) noiseHit (out, sr, r, t, v (0.05), 0.02, hatHp * 1.2);
+                break;
+            case 3:
+            {
+                static const int roots[4] = { 33, 29, 36, 31 };
+                if (p == 0 || p == 7 || (p == 10 && bar % 2 == 0)) kickHit (out, sr, r, t, v (1.0), r.range (0.35, 0.7), mtof (roots[bar % 4]));
+                noiseHit (out, sr, r, t, v (p % 4 == 0 ? 0.1 : 0.06), 0.025, hatHp);
+                break;
+            }
+            case 4:
+            {
+                const double tt = t + sw * 0.3;
+                if (p == 3 || p == 6 || p == 11 || p == 14) membrane (out, sr, r, tt, r.range (190, 210), v (0.5), 0.12, p == 6 || p == 14);
+                if (p == 4 || p == 12) membrane (out, sr, r, tt, r.range (290, 310), v (0.45), 0.09, true);
+                if (p == 0 || p == 10) membrane (out, sr, r, tt, r.range (95, 110), v (0.6), 0.2, false);
+                if (p == 2 || p == 9 || p == 13) membrane (out, sr, r, tt, r.range (420, 460), v (0.3), 0.06, false);
+                noiseHit (out, sr, r, tt, v (p % 2 ? 0.05 : 0.09), 0.03, 3500.0, 0.06);
+                if (p == 0 || p == 4 || p == 8 || p == 12) bell (out, sr, tt, v (0.25), true);
+                if (p == 0 || p == 3 || p == 6 || p == 10 || p == 12) bell (out, sr, tt, v (0.18), false);
+                break;
+            }
+            default:
+                if (p % 4 == 0) kickHit (out, sr, r, t, v (1.0), 0.22);
+                if (p % 4 == 2) noiseHit (out, sr, r, t, v (0.12), 0.1, hatHp);
+                break;
+        }
+    }
+    setRms (out, -18.0);
+    return out;
+}
+
+/** Bass lines locked to bpm: 0 picked (Karplus-Strong, rests), 1 FM (two-operator, ratio 1, index envelope), 2 round
+    finger bass (sine + soft harmonics, slow attack), 3 octave FM pump (root / octave eighths), 4 reggae (long notes,
+    space on beat one, roots and fifths around A1..E2). */
+inline Vec bassLine (double sr, double bpm, double seconds, uint64_t seed, int style)
+{
+    Rng r (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    const int roots[4] = { 33, 29, 36, 31 };   // A1 F1 C2 G1
+    const double eighth = 30.0 / bpm;
+    for (int e = 0; e * eighth < seconds; ++e)
+    {
+        const int pos = e % 8, root = roots[(e / 8) % 4];
+        double midi = root, len = eighth * 0.9;
+        if (style == 0) { if (pos != 0 && r.uni() < 0.2) continue; midi = root + (r.uni() < 0.2 ? 7 : r.uni() < 0.15 ? 12 : 0); len = eighth * r.range (0.6, 0.95); }
+        else if (style == 3) { midi = root + (pos % 2 ? 12 : 0); len = eighth * 0.7; }
+        else if (style == 4) { if (pos == 0 || pos == 1 || (pos == 5 && r.uni() < 0.5)) continue; midi = root + (pos == 4 ? 7 : 0) + 12; len = eighth * (pos == 2 ? 1.8 : 0.9); }
+        else { if (pos % 2 == 1 && r.uni() < 0.5) continue; midi = root + (pos == 6 ? 7 : 0) + 12; len = eighth * (pos % 2 ? 0.9 : 1.8); }
+        const double hz = mtof (midi), t0 = e * eighth + 0.003 * r.gauss(), vel = r.range (0.8, 1.0);
+        if (style == 0)
+        {
+            Vec v = ho::pluck (sr, r, hz, len + 0.08, 900.0, 0.9985, len, 1800.0);
+            mixIn (out, v, (size_t) (std::max (0.0, t0) * sr), (float) vel);
+            continue;
+        }
+        const size_t a = (size_t) (std::max (0.0, t0) * sr), n = (size_t) ((len + 0.05) * sr);
+        for (size_t i = 0; i < n && a + i < out.size(); ++i)
+        {
+            const double t = (double) i / sr;
+            const double rel = std::min (1.0, std::max (0.0, (len + 0.05 - t) / 0.04));
+            double s;
+            if (style == 2 || style == 4)
+                s = (tsin (hz * t) + 0.25 * tsin (2.0 * hz * t + 0.2) + 0.08 * tsin (3.0 * hz * t + 0.4)) * std::min (1.0, t / 0.012) * std::exp (-t / 0.9);
+            else
+            {
+                const double idx = 2.2 * std::exp (-t / 0.12) + 0.6;
+                s = tsin (hz * t + idx * tsin (hz * t) / kTau) * std::min (1.0, t / 0.002) * std::exp (-t / 0.6);
+            }
+            out[a + i] += (float) (vel * rel * s);
+        }
+    }
+    setRms (out, -18.0);
+    return out;
+}
+
+/** Offbeat skank (muted chord plucks) and organ bubble for reggae. */
+inline Vec skank (double sr, double bpm, double seconds, uint64_t seed)
+{
+    Rng r (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    const int chords[4][3] = { { 57, 60, 64 }, { 53, 57, 60 }, { 60, 64, 67 }, { 55, 59, 62 } };
+    const double beat = 60.0 / bpm;
+    for (int b = 0; (b + 0.5) * beat < seconds; ++b)
+    {
+        const int* ch = chords[(b / 4) % 4];
+        for (int k = 0; k < 3; ++k)
+        {
+            const double f0 = mtof (ch[k] + 12);
+            stringTone (out, sr, r, (b + 0.5) * beat + 0.004 * k, 0.12, f0, r.range (0.7, 1.0), 4000.0, [f0] (double) { return f0; }, 0.3);
+        }
+        // organ bubble on the "and-a" sixteenths
+        for (double off : { 0.25, 0.75 })
+            for (int k = 0; k < 3; ++k)
+            {
+                const double hz = mtof (ch[k]);
+                const size_t a = (size_t) ((b + off) * beat * sr), n = (size_t) (0.09 * sr);
+                for (size_t i = 0; i < n && a + i < out.size(); ++i)
+                {
+                    const double t = (double) i / sr;
+                    out[a + i] += (float) (0.08 * std::min (1.0, t / 0.004) * std::min (1.0, (0.09 - t) / 0.01) * (tsin (hz * t) + 0.5 * tsin (2 * hz * t) + 0.3 * tsin (3 * hz * t)));
+                }
+            }
+    }
+    setRms (out, -18.0);
+    return out;
+}
+
+/** Synth leads: 0 saw with glide and delayed vibrato, 1 PWM square (pulse width swept by an LFO). */
+inline Vec synthLead (double sr, double bpm, double seconds, uint64_t seed, int style)
+{
+    Rng r (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    const int scale[8] = { 62, 64, 65, 67, 69, 70, 72, 74 };
+    const double eighth = 30.0 / bpm;
+    double t = 0.1, hz = mtof (scale[3]), ph = 0;
+    int deg = 3;
+    charm::Biquad lp;
+    lp.set (charm::Biquad::Type::lowpass, style == 0 ? 3500.0f : 2800.0f, 0.8f, 0.0f, (float) sr);
+    while (t < seconds)
+    {
+        deg = std::max (0, std::min (7, deg + r.pick (5) - 2));
+        const double target = mtof (scale[deg]), dur = eighth * (1 + r.pick (4)), start = hz;
+        const size_t a = (size_t) (t * sr), n = (size_t) (dur * sr);
+        for (size_t i = 0; i < n && a + i < out.size(); ++i)
+        {
+            const double tl = (double) i / sr;
+            const double vib = std::pow (2.0, 30.0 / 1200.0 * std::min (1.0, std::max (0.0, (tl - 0.25) / 0.3)) * tsin (5.2 * tl));
+            const double f = (target + (start - target) * std::exp (-tl / 0.03)) * vib;
+            ph += f / sr; if (ph >= 1.0) ph -= 1.0;
+            double s;
+            if (style == 0) s = ho::blepSaw (ph, f / sr);
+            else
+            {
+                const double pw = 0.5 + 0.35 * tsin (0.7 * (t + tl));
+                double p2 = ph - pw; if (p2 < 0) p2 += 1.0;
+                s = ho::blepSaw (ph, f / sr) - ho::blepSaw (p2, f / sr);
+            }
+            const double env = std::min (1.0, tl / 0.008) * std::min (1.0, std::max (0.0, (dur - tl) / 0.03));
+            out[a + i] = (float) (env * s);
+            hz = f;
+        }
+        t += dur + (r.uni() < 0.25 ? eighth : 0.0);
+    }
+    for (auto& x : out) x = lp.process (x);
+    setRms (out, -18.0);
+    return out;
+}
+} // namespace r3
+
 //======================================================================================================
 namespace
 {
 bool gDump = false;
 
-Analyzer::Report analyseSignal (const Vec& x, double sr)
+Analyzer::Report analyseSignal (const Vec& x, double sr, int block = 512)
 {
     static Analyzer a;
     static double preparedRate = 0;
-    if (preparedRate != sr) { a.prepare (sr, 512); preparedRate = sr; }
+    if (preparedRate != sr) { a.prepare (sr, block); preparedRate = sr; }
     a.reset();
-    for (size_t off = 0; off < x.size(); off += 512)
-        a.push (x.data() + off, (int) std::min<size_t> (512, x.size() - off));
+    for (size_t off = 0; off < x.size(); off += (size_t) block)
+        a.push (x.data() + off, (int) std::min<size_t> ((size_t) block, x.size() - off));
     Analyzer::Report r;
     a.analyse (r);
     return r;
@@ -1195,7 +1889,7 @@ void row (const Result& res)
                      f.noiseBurstsPerSecond);
         std::printf ("        layering: coherence %.2f (%.0f %% of frames) sub-bass %.1f dB top %.1f dB -> %.2f | transients %.2f/s\n", f.upperCoherence,
                      100.0 * f.coherenceFrames, f.subBassDb, f.upperShareDb, r.layering, f.presenceTransientsPerSecond);
-        std::printf ("        new: top-only transients %.2f/s postAttack %.1f dB upOn %.2f\n", f.topOnlyTransientsPerSecond, f.postAttackDb, f.upperOnsetShare);
+        std::printf ("        timing: top-only transients %.2f/s, mid-only onsets %.2f/s\n", f.topOnlyTransientsPerSecond, f.midOnlyOnsetsPerSecond);
         std::printf ("        p:");
         for (int c = 0; c < Analyzer::kNumClasses; ++c) std::printf (" %.2f", r.classScores[c]);
         std::printf ("  atypicality %.2f\n", r.atypicality);
@@ -1359,10 +2053,11 @@ int main (int argc, char** argv)
     using A = Analyzer;
     const unsigned kDenseOk = bit (A::kDrums) | bit (A::kFullMix);
     std::vector<Result> results;
-    results.reserve (320);
+    results.reserve (420);
+    int block = 512;   // the round-3 items vary the host block size (64 .. 1024)
     auto add = [&] (const std::string& name, const Vec& x, double sr, int truth, unsigned accept, bool dense, double bpm = 0.0, bool usedTempoOnly = false)
     {
-        Result res { { name, truth, accept | bit (truth), dense, bpm, usedTempoOnly }, analyseSignal (x, sr) };
+        Result res { { name, truth, accept | bit (truth), dense, bpm, usedTempoOnly }, analyseSignal (x, sr, block) };
         if (gDump || res.rep.sourceClass != res.item.truth) row (res);
         results.push_back (res);
     };
@@ -1630,12 +2325,155 @@ int main (int argc, char** argv)
             add (nm, x, sr, A::kGuitar, bit (A::kBass), false);
             x = ho::lowPiano (sr, 70.0 + 12.0 * v, 9.0, 4370u + (uint64_t) v);
             std::snprintf (nm, sizeof (nm), "ho low piano octaves @%.0fk", sr / 1000.0);
-            add (nm, x, sr, A::kKeysPad, bit (A::kGuitar) | bit (A::kBass), false);
+            add (nm, x, sr, A::kKeysPad, bit (A::kGuitar), false);   // round 3: a piano is keys (or guitar), never bass
             const Vec v1 = ho::voice (sr, 9.0, 4380u + (uint64_t) v, 200.0, 0, 92.0), v2 = ho::voice (sr, 9.0, 4390u + (uint64_t) v, 130.0, 0, 92.0);
             x = ho::sum ({ { &v1, 1.0f }, { &v2, 0.8f } });
             std::snprintf (nm, sizeof (nm), "ho two voices in harmony @%.0fk", sr / 1000.0);
             add (nm, x, sr, A::kVocal, bit (A::kFullMix), false);
         }
+    }
+
+    // ------------------------------------------------------------------ round 3: the r3:: family
+    // Written after the round-2 verifier's summary (kit + bass called "bass", piano left hands called "bass", a
+    // driven blues lead called "vocal"), with its own synthesis (see the r3 namespace). Accepted answers follow the
+    // product's labels: piano / Rhodes keys or guitar; synth lead keys or vocal; a drums + bass loop drums or full
+    // mix; everything else only its own class (the unsure full-mix fallback is always allowed, and counted).
+    // About a third of the items are mastered with a brickwall limiter; block sizes cycle through 64 .. 1024.
+    std::printf ("  round-3 family (kit + bass balances, pianos, organ, leads, riffs, percussion):\n");
+    int r3First = (int) results.size();
+    {
+        const double rates[3] = { 48000.0, 44100.0, 96000.0 };
+        const int blocks[5] = { 64, 128, 256, 512, 1024 };
+        int k = 0;
+        auto next = [&] () { block = blocks[k % 5]; return rates[k++ % 3]; };
+        // kit + bass at swept balances: never bass, whatever the balance; dark hats (2 kHz) and limiting on some
+        const char* kn[3] = { "one-drop", "rock", "house" };
+        const char* bn[5] = { "picked", "FM", "round", "octave FM", "reggae" };
+        const double kbpm[3] = { 74.0, 118.0, 124.0 };
+        for (int ks = 0; ks < 3; ++ks)
+            for (int bs = 0; bs < 5; ++bs)
+                for (double rel : { 0.0, 6.0, 9.0 })
+                {
+                    const double sr = next();
+                    const bool dark = (k % 4) == 1, lim = (k % 3) == 2;
+                    const double bpm = kbpm[ks] + 2.0 * bs;
+                    const Vec d = r3::kit (sr, bpm, 9.0, 7000u + (uint64_t) k, ks, dark ? 2000.0 : 3800.0), b = r3::bassLine (sr, bpm, 9.0, 7100u + (uint64_t) k, bs);
+                    Vec x = r3::over (d, b, rel);
+                    if (lim) r3::limit (x, sr, 6.0f);
+                    ho::gain (x, (float) (-12.0 + 3.0 * (k % 5) - 6.0));
+                    std::snprintf (nm, sizeof (nm), "r3 %s kit + %s bass %+.0f dB%s%s @%.0fk", kn[ks], bn[bs], rel, dark ? " dark hats" : "", lim ? " lim" : "", sr / 1000.0);
+                    add (nm, x, sr, A::kDrums, kDenseOk, true, bpm, true);
+                }
+        // full arrangements with a loud bass: reggae (kit, skank guitar and organ bubble, voice), dub, EDM breakdown
+        for (double rel : { 0.0, 3.0, 6.0, 8.0 })
+            for (int v = 0; v < 2; ++v)
+            {
+                const double sr = next(), bpm = 72.0 + 4.0 * v + rel;
+                const Vec d = r3::kit (sr, bpm, 9.0, 7200u + (uint64_t) k, 0, v ? 2000.0 : 3800.0), b = r3::bassLine (sr, bpm, 9.0, 7210u + (uint64_t) k, v ? 4 : 0),
+                          g = r3::skank (sr, bpm, 9.0, 7220u + (uint64_t) k), vo = ho::voice (sr, 9.0, 7230u + (uint64_t) k, 140.0 + 40.0 * v, 0, bpm);
+                const Vec rest = r3::mixv ({ { &d, 1.0 }, { &g, 0.6 }, { &vo, 0.7 } });
+                Vec x = r3::over (rest, b, rel);
+                if (v) r3::limit (x, sr, 6.0f);
+                std::snprintf (nm, sizeof (nm), "r3 reggae mix, bass %+.0f dB%s @%.0fk", rel, v ? " dark hats lim" : "", sr / 1000.0);
+                add (nm, x, sr, A::kFullMix, 0u, true, bpm, true);
+            }
+        for (int v = 0; v < 3; ++v)
+        {
+            double sr = next();
+            const Vec kk = r3::kit (sr, 126.0, 9.0, 7300u + (uint64_t) v, 5, v == 2 ? 2000.0 : 3800.0), b = r3::bassLine (sr, 126.0, 9.0, 7310u + (uint64_t) v, 3);
+            Vec x = r3::over (kk, b, 0.0);
+            if (v == 1) r3::limit (x, sr, 8.0f);
+            std::snprintf (nm, sizeof (nm), "r3 EDM breakdown kick + hats + FM bass%s @%.0fk", v == 1 ? " lim" : v == 2 ? " dark hats" : "", sr / 1000.0);
+            add (nm, x, sr, A::kDrums, kDenseOk, true, 126.0, true);
+            sr = next();
+            const Vec k8 = r3::kit (sr, 90.0 + 5.0 * v, 9.0, 7320u + (uint64_t) v, 3);
+            std::snprintf (nm, sizeof (nm), "r3 808 + hats only @%.0fk", sr / 1000.0);
+            add (nm, k8, sr, A::kDrums, 0u, true);
+            sr = next();
+            const Vec kb = r3::kit (sr, 124.0 + 2.0 * v, 9.0, 7330u + (uint64_t) v, 5);
+            std::snprintf (nm, sizeof (nm), "r3 kick + offbeat hats @%.0fk", sr / 1000.0);
+            add (nm, kb, sr, A::kDrums, 0u, true, 124.0 + 2.0 * v, true);
+        }
+        // pianos (modal: stiff strings, unisons, pedal) and FM Rhodes: keys or guitar, never bass
+        const char* ps[5] = { "ballad (LH octaves, RH triads)", "LH octaves only", "single LH + RH broken chords", "pop eighth chords", "melody over LH octaves" };
+        for (int st = 0; st < 5; ++st)
+            for (int v = 0; v < 2; ++v)
+            {
+                const double sr = next();
+                Vec x = r3::piano (sr, 68.0 + 8.0 * v + 4.0 * st, 9.0, 7400u + (uint64_t) (st * 2 + v), st);
+                if (v) { ho::room (x, sr, 1.2, -9.0f); ho::gain (x, -14.0f); }
+                std::snprintf (nm, sizeof (nm), "r3 piano %s%s @%.0fk", ps[st], v ? " + room, quiet" : "", sr / 1000.0);
+                add (nm, x, sr, A::kKeysPad, bit (A::kGuitar), false);
+            }
+        for (int v = 0; v < 2; ++v)
+        {
+            const double sr = next();
+            const Vec x = r3::rhodes (sr, 88.0 + 6.0 * v, 9.0, 7420u + (uint64_t) v, v == 1);
+            std::snprintf (nm, sizeof (nm), "r3 FM Rhodes comping%s @%.0fk", v ? " + tremolo" : "", sr / 1000.0);
+            add (nm, x, sr, A::kKeysPad, bit (A::kGuitar), false);
+        }
+        // tonewheel organ through a Leslie, comping without pedal bass: keys
+        for (int reg = 0; reg < 3; ++reg)
+            for (int fast = 0; fast < 2; ++fast)
+            {
+                const double sr = next();
+                const Vec x = r3::organ (sr, 96.0 + 4.0 * reg, 9.0, 7430u + (uint64_t) (reg * 2 + fast), fast != 0, reg, false);
+                std::snprintf (nm, sizeof (nm), "r3 organ reg %d, Leslie %s @%.0fk", reg, fast ? "fast" : "slow", sr / 1000.0);
+                add (nm, x, sr, A::kKeysPad, 0u, false);
+            }
+        // guitar leads (bends, finger vibrato; clean or driven) are guitar; synth leads keys or vocal
+        for (double drive : { 0.0, 10.0, 20.0 })
+            for (int v = 0; v < 2; ++v)
+            {
+                const double sr = next();
+                Vec x = r3::bluesLead (sr, 84.0 + 8.0 * v, 9.0, 7450u + (uint64_t) (drive + v), drive);
+                if (v) r3::limit (x, sr, 4.0f);
+                std::snprintf (nm, sizeof (nm), "r3 blues lead, drive %.0f dB%s @%.0fk", drive, v ? " lim" : "", sr / 1000.0);
+                add (nm, x, sr, A::kGuitar, 0u, false);
+            }
+        for (int st = 0; st < 2; ++st)
+            for (int v = 0; v < 2; ++v)
+            {
+                const double sr = next();
+                const Vec x = r3::synthLead (sr, 100.0 + 12.0 * v, 9.0, 7470u + (uint64_t) (st * 2 + v), st);
+                std::snprintf (nm, sizeof (nm), "r3 synth lead %s @%.0fk", st ? "PWM" : "saw", sr / 1000.0);
+                add (nm, x, sr, A::kKeysPad, bit (A::kVocal), false);
+            }
+        // riffs: high-gain E2 chugs and chicken-scratch funk are guitar
+        for (int v = 0; v < 3; ++v)
+        {
+            double sr = next();
+            Vec x = r3::chugs (sr, 100.0 + 15.0 * v, 9.0, 7480u + (uint64_t) v);
+            if (v == 2) r3::limit (x, sr, 6.0f);
+            std::snprintf (nm, sizeof (nm), "r3 metal 16th chugs E2%s @%.0fk", v == 2 ? " lim" : "", sr / 1000.0);
+            add (nm, x, sr, A::kGuitar, 0u, false);
+            sr = next();
+            x = r3::funkScratch (sr, 98.0 + 6.0 * v, 9.0, 7490u + (uint64_t) v);
+            std::snprintf (nm, sizeof (nm), "r3 funk chicken-scratch @%.0fk", sr / 1000.0);
+            add (nm, x, sr, A::kGuitar, 0u, false);
+        }
+        // solo basses of this family (they must stay basses: the round-3 rules are all about what a bass cannot do)
+        for (int bs = 0; bs < 5; ++bs)
+        {
+            const double sr = next();
+            Vec x = r3::bassLine (sr, 92.0 + 6.0 * bs, 9.0, 7500u + (uint64_t) bs, bs);
+            if (bs == 2) r3::limit (x, sr, 6.0f);
+            if (bs == 4) ho::addNoise (x, -40.0f, 7510u);
+            std::snprintf (nm, sizeof (nm), "r3 %s bass line%s @%.0fk", bn[bs], bs == 2 ? " lim" : bs == 4 ? " + noise -40 dB" : "", sr / 1000.0);
+            add (nm, x, sr, A::kBass, 0u, false);
+        }
+    }
+    block = 512;
+    const int r3Last = (int) results.size();
+
+    // known limits, printed but not scored: hand percussion (pitched congas and bongos, cowbell, shaker) looks like
+    // a sparse full mix; an organ playing its own bass line on the pedals is chords in the bass register
+    std::printf ("  known limits (not scored):\n");
+    {
+        const auto rl = analyseSignal (r3::kit (48000.0, 100.0, 9.0, 7600u, 4), 48000.0);
+        const auto ro = analyseSignal (r3::organ (44100.0, 100.0, 9.0, 7601u, true, 2, true), 44100.0);
+        std::printf ("    Latin hand percussion (expected drums)        -> %s %.2f\n", A::className (rl.sourceClass), rl.classConfidence);
+        std::printf ("    organ with a pedal bass line (expected keys)  -> %s %.2f\n", A::className (ro.sourceClass), ro.classConfidence);
     }
 
     // ------------------------------------------------------------------ evaluation
@@ -1658,6 +2496,24 @@ int main (int argc, char** argv)
         }
     testkit::check (stemFwdBad == 0, "voice / bass 6..12 dB above a band with drums: never vocal / bass", "%d of %d (%d full mix)", stemFwdBad, stemFwd,
                     stemFwdMix);
+    {
+        int kitBass = 0, kitBassBad = 0, piano = 0, pianoBass = 0, lead = 0, leadVocal = 0, r3n = 0, r3ok = 0, r3acc = 0;
+        for (int i = r3First; i < r3Last; ++i)
+        {
+            const auto& res = results[(size_t) i];
+            const int c = res.rep.sourceClass;
+            const std::string& n = res.item.name;
+            ++r3n; r3ok += c == res.item.truth; r3acc += (res.item.accept & bit (c)) != 0;
+            if (n.find (" kit + ") != std::string::npos || n.find ("reggae") != std::string::npos || n.find ("breakdown") != std::string::npos)
+            { ++kitBass; kitBassBad += c == A::kBass || c == A::kVocal; }
+            if (n.find ("piano") != std::string::npos || n.find ("Rhodes") != std::string::npos) { ++piano; pianoBass += c == A::kBass; }
+            if (n.find ("blues lead") != std::string::npos) { ++lead; leadVocal += c == A::kVocal; }
+        }
+        testkit::check (kitBassBad == 0, "round 3: a drum kit with a bass at any balance is never bass / vocal", "%d of %d", kitBassBad, kitBass);
+        testkit::check (pianoBass == 0, "round 3: piano left hands and Rhodes comping are never bass", "%d of %d", pianoBass, piano);
+        testkit::check (leadVocal == 0, "round 3: a guitar lead with bends is never vocal", "%d of %d", leadVocal, lead);
+        std::printf ("  round-3 family: %d / %d expected, %d acceptable\n", r3ok, r3n, r3acc);
+    }
     testkit::check (sigDrumsOk == sigDrums, "sig::drums at every tempo / seed / level / rate -> drums", "%d / %d", sigDrumsOk, sigDrums);
     testkit::check (sigMixOk == sigMix, "sig::fullMix (4..8 s, tempi, rates, levels, noise, loud bass) -> full mix", "%d / %d", sigMixOk, sigMix);
     testkit::check (st.denseBad == 0, "dense broadband material is never called bass or vocal", "%d violations", st.denseBad);

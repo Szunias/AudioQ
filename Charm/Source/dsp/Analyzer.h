@@ -122,8 +122,7 @@ public:
         float upperShareDb = -60;        ///< 1.2..4.5 kHz share of the total energy (dB)
         float presenceTransientsPerSecond = 0;  ///< bursts in the 2.4..5 kHz band re its own recent floor, per second
         float topOnlyTransientsPerSecond = 0;   ///< those with no rise below 1.2 kHz (hats, shakers, cymbals, sibilants)
-        float postAttackDb = 0;          ///< median level 160 ms after an onset's peak re the peak (plucks decay, voices / synths hold)
-        float upperOnsetShare = 0;       ///< share of onsets with no rise below 250 Hz (notes starting above the bass register)
+        float midOnlyOnsetsPerSecond = 0;  ///< 300 Hz..2.4 kHz onsets with no rise below 250 Hz, per second
     };
 
     struct Report
@@ -253,6 +252,7 @@ public:
         framePr.assign ((size_t) maxFrames, 0.0f);
         frameLmFlux.assign ((size_t) maxFrames, 0.0f);
         frameLoFlux.assign ((size_t) maxFrames, 0.0f);
+        frameMidFlux.assign ((size_t) maxFrames, 0.0f);
         framePrFlat.assign ((size_t) maxFrames, 0.0f);
         flux.assign ((size_t) maxFrames, 0.0f);
         novelty.assign ((size_t) maxFrames, 0.0f);
@@ -391,9 +391,11 @@ public:
         const int kPr0 = (int) std::lround (2400.0 / binHz);   // presence band 2.4 kHz .. kFlat1
         const int kLm1 = (int) std::lround (1200.0 / binHz);   // low-mid flux: the bands below 1.2 kHz
         int numLmBands = 0;
-        int numLoBands = 0;
+        const int kMid0 = (int) std::lround (300.0 / binHz);   // mid flux: 300 Hz .. 2.4 kHz
+        int numLoBands = 0, numMidBands = 0;
         for (int bnd = 0; bnd < numBands; ++bnd) numLmBands += bandEdges[(size_t) bnd + 1] <= kLm1 ? 1 : 0;
         for (int bnd = 0; bnd < numBands; ++bnd) numLoBands += bandEdges[(size_t) bnd + 1] <= kLow ? 1 : 0;
+        for (int bnd = 0; bnd < numBands; ++bnd) numMidBands += (bandEdges[(size_t) bnd] >= kMid0 && bandEdges[(size_t) bnd + 1] <= kPr0) ? 1 : 0;
         double wsum2 = 0;
         for (int i = 0; i < kN; ++i) wsum2 += (double) win[(size_t) i] * win[(size_t) i];
         const double eRef = 0.5 * kN * meanSq * wsum2;                 // expected one-sided frame energy
@@ -450,7 +452,7 @@ public:
             // banded log-magnitude flux
             float* cur = &bandHist[(size_t) ((t % (kFluxLag + 1)) * numBands)];
             const float* old = &bandHist[(size_t) (((t + 1) % (kFluxLag + 1)) * numBands)];   // t - kFluxLag
-            double fx = 0, fxLm = 0, fxLo = 0;
+            double fx = 0, fxLm = 0, fxLo = 0, fxMid = 0;
             for (int bnd = 0; bnd < numBands; ++bnd)
             {
                 double be = 0;
@@ -463,12 +465,14 @@ public:
                     fx += d;
                     if (bandEdges[(size_t) bnd + 1] <= kLm1) fxLm += d;
                     if (bandEdges[(size_t) bnd + 1] <= kLow) fxLo += d;
+                    else if (bandEdges[(size_t) bnd] >= kMid0 && bandEdges[(size_t) bnd + 1] <= kPr0) fxMid += d;
                 }
                 cur[bnd] = lv;
             }
             flux[(size_t) t] = (float) (fx / numBands);
             frameLmFlux[(size_t) t] = (float) (fxLm / std::max (1, numLmBands));
             frameLoFlux[(size_t) t] = (float) (fxLo / std::max (1, numLoBands));
+            frameMidFlux[(size_t) t] = (float) (fxMid / std::max (1, numMidBands));
         }
         if (F > kFluxLag) for (int t = 0; t < kFluxLag; ++t) flux[(size_t) t] = flux[(size_t) kFluxLag];
 
@@ -526,16 +530,29 @@ public:
         }
         r.onsetsPerSecond = (float) (numOnsets / std::max (0.25, len / fa));   // per second of the trimmed excerpt
         {
-            // onsets that start above the bass register: no rise in the bands below 250 Hz around the onset
-            int up = 0;
-            for (int i = 0; i < numOnsets; ++i)
+            // mid-only onsets: peaks of the 300 Hz .. 2.4 kHz flux (+-3 frames, above its +-200 ms mean + delta,
+            // >= 50 ms apart) with no rise below 250 Hz: a note, chord or syllable that starts above the bass register
+            const int half = std::max (1, (int) std::lround (0.2 * frameRate));
+            const int minGap = (int) std::lround (0.05 * frameRate);
+            double run = 0; int lo = 0, hi = -1, last = -1000, nMid = 0;
+            for (int t = 0; t < F; ++t)
             {
-                const int t = onsets[(size_t) i];
-                float lo = 0;
-                for (int j = std::max (0, t - 1); j <= std::min (F - 1, t + 1); ++j) lo = std::max (lo, frameLoFlux[(size_t) j]);
-                up += lo < 0.1f ? 1 : 0;
+                while (hi < std::min (F - 1, t + half)) run += frameMidFlux[(size_t) ++hi];
+                while (lo < t - half) run -= frameMidFlux[(size_t) lo++];
+                const float v = frameMidFlux[(size_t) t];
+                bool pk = v > kOnsetDelta && v > run / (hi - lo + 1) + kOnsetDelta && t - last >= minGap;
+                for (int j = 1; j <= 3 && pk; ++j)
+                {
+                    if (t - j >= 0 && frameMidFlux[(size_t) (t - j)] > v) pk = false;
+                    if (t + j < F && frameMidFlux[(size_t) (t + j)] >= v) pk = false;
+                }
+                if (! pk) continue;
+                last = t;
+                float lf = 0;
+                for (int j = std::max (0, t - 1); j <= std::min (F - 1, t + 1); ++j) lf = std::max (lf, frameLoFlux[(size_t) j]);
+                if (lf < 0.1f) ++nMid;
             }
-            ft.upperOnsetShare = numOnsets >= 4 ? (float) up / (float) numOnsets : 0.0f;
+            ft.midOnlyOnsetsPerSecond = (float) (nMid / std::max (0.25, len / fa));
         }
         {
             for (int i = 0; i < numOnsets; ++i) scratch[(size_t) i] = flux[(size_t) onsets[(size_t) i]];
@@ -544,7 +561,7 @@ public:
 
         // attack steepness from the 128-sample block envelope
         {
-            int cnt = 0, nDecay = 0;
+            int cnt = 0;
             for (int i = 0; i < numOnsets; ++i)
             {
                 const int bOn = onsets[(size_t) i] + kN / (2 * kHop);   // frame centre in region blocks
@@ -569,14 +586,8 @@ public:
                 for (int b = bmin + 1; b <= bp; ++b)
                     maxStep = std::max (maxStep, std::sqrt (blockE[(size_t) (bOff + b)]) - std::sqrt (blockE[(size_t) (bOff + b - 1)]));
                 scratch[(size_t) cnt++] = maxStep / rise;
-                // what the note does next: level 160 ms after the peak (when no new onset comes before)
-                const int bLate = bp + (int) std::lround (0.16 * fa / kHop);
-                const int nextOn = i + 1 < numOnsets ? onsets[(size_t) i + 1] + kN / (2 * kHop) : nbr + 100;
-                if (bLate < nbr && nextOn > bLate + 1)
-                    scratch[(size_t) (maxFrames + nDecay++)] = (float) (10.0 * std::log10 ((blockE[(size_t) (bOff + bLate)] + 1e-20) / (blockE[(size_t) (bOff + bp)] + 1e-20)));
             }
             ft.attackSteepness = cnt > 0 ? median (scratch.data(), cnt) : 0.0f;
-            ft.postAttackDb = nDecay >= 3 ? median (scratch.data() + maxFrames, nDecay) : 0.0f;
         }
 
         // ------------------------------------------------------------ tempo
@@ -1096,7 +1107,7 @@ private:
     std::vector<float> xbuf, fbuf, fbufHi, power, win, winAcf, bandHist;
     std::vector<double> bandAcc;
     std::vector<int> bandEdges, onsets;
-    std::vector<float> frameLow, frameUp, frameUpFlat, frameSub, framePr, framePrFlat, frameLmFlux, frameLoFlux;
+    std::vector<float> frameLow, frameUp, frameUpFlat, frameSub, framePr, framePrFlat, frameLmFlux, frameLoFlux, frameMidFlux;
     std::vector<float> frameE, frameFlat, flux, novelty, blockE, scratch, acf, pitchSal, pitchHz;
     std::unique_ptr<RealFFT> fft, fft2;
     float tempoSalience = 0;
@@ -1137,7 +1148,7 @@ inline void Analyzer::classify (Report& r) const noexcept
     // 12..18). The layering rules in 2) are the main fix; these columns only stop the prototypes fighting them.
     //
     //               noisy  bright  low<250 onsets regular pitch  wobble dynamics attack crest  upHarm topNz  comod  extent motion bursts cohere
-    static constexpr int kNumProtos = 9;
+    static constexpr int kNumProtos = 8;
     static const float mu[kNumProtos][kNumFeatures] = {
         /* vocal  */ { 0.15f, 0.55f, 0.05f, 0.35f, 0.15f, 0.88f, 0.80f, 1.00f, 0.30f, 0.55f,  0.93f, 0.18f, 0.25f, 0.30f, 0.80f, 0.30f, 0.85f },
         /* drums  */ { 0.35f, 0.40f, 0.80f, 0.45f, 0.75f, 0.65f, 0.10f, 0.90f, 0.85f, 0.70f,  0.20f, 0.85f, 0.25f, 0.90f, 1.00f, 1.00f, 0.12f },
@@ -1147,7 +1158,6 @@ inline void Analyzer::classify (Report& r) const noexcept
         /* mix    */ { 0.25f, 0.35f, 0.65f, 0.50f, 0.70f, 0.68f, 0.15f, 0.35f, 0.62f, 0.60f,  0.63f, 0.42f, 0.40f, 0.78f, 0.30f, 0.25f, 0.35f },
         /* piano  */ { 0.08f, 0.42f, 0.42f, 0.20f, 0.45f, 0.80f, 0.03f, 0.45f, 0.72f, 0.78f,  0.80f, 0.03f, 0.60f, 0.55f, 0.40f, 0.00f, 0.65f },
         /* lead   */ { 0.06f, 0.60f, 0.05f, 0.25f, 0.30f, 0.95f, 0.30f, 0.60f, 0.78f, 0.40f,  0.96f, 0.02f, 0.35f, 0.22f, 0.50f, 0.00f, 0.90f },
-        /* bright */ { 0.10f, 0.45f, 0.42f, 0.50f, 0.60f, 0.85f, 0.03f, 0.60f, 0.75f, 0.60f,  0.85f, 0.10f, 0.60f, 0.70f, 0.20f, 0.05f, 0.78f },
     };
     static const float sd[kNumProtos][kNumFeatures] = {
         /* vocal  */ { 0.12f, 0.15f, 0.10f, 0.25f, 0.20f, 0.11f, 0.40f, 0.35f, 0.20f, 0.20f,  0.11f, 0.15f, 0.25f, 0.15f, 0.35f, 0.25f, 0.18f },
@@ -1158,13 +1168,12 @@ inline void Analyzer::classify (Report& r) const noexcept
         /* mix    */ { 0.15f, 0.25f, 0.20f, 0.25f, 0.25f, 0.10f, 0.20f, 0.35f, 0.20f, 0.20f,  0.10f, 0.15f, 0.25f, 0.10f, 0.25f, 0.25f, 0.15f },
         /* piano  */ { 0.08f, 0.15f, 0.18f, 0.15f, 0.25f, 0.12f, 0.10f, 0.30f, 0.15f, 0.18f,  0.10f, 0.08f, 0.20f, 0.20f, 0.30f, 0.10f, 0.20f },
         /* lead   */ { 0.08f, 0.15f, 0.08f, 0.18f, 0.25f, 0.06f, 0.30f, 0.50f, 0.15f, 0.30f,  0.05f, 0.08f, 0.30f, 0.15f, 0.50f, 0.10f, 0.12f },
-        /* bright */ { 0.08f, 0.15f, 0.15f, 0.25f, 0.25f, 0.08f, 0.10f, 0.50f, 0.15f, 0.25f,  0.08f, 0.12f, 0.25f, 0.15f, 0.15f, 0.15f, 0.12f },
     };
     // which class each prototype speaks for: the percussive-keys prototype is keys; a monophonic lead line with an
     // instant attack is a guitar or a synth (nothing above tells them apart reliably), so it speaks half for each
     static const float protoShare[kNumProtos][kNumClasses] = {
         { 1, 0, 0, 0, 0, 0 }, { 0, 1, 0, 0, 0, 0 }, { 0, 0, 1, 0, 0, 0 }, { 0, 0, 0, 1, 0, 0 },
-        { 0, 0, 0, 0, 1, 0 }, { 0, 0, 0, 0, 0, 1 }, { 0, 0, 0, 1, 0, 0 }, { 0, 0, 0, 0.5f, 0.5f, 0 }, { 0, 0, 1, 0, 0, 0 },
+        { 0, 0, 0, 0, 1, 0 }, { 0, 0, 0, 0, 0, 1 }, { 0, 0, 0, 1, 0, 0 }, { 0, 0, 0, 0.5f, 0.5f, 0 },
     };
     // Calibration: classScores = softmax (-d^2 / (2 T)). The features are far from independent (the shape
     // features restate parts of the spectral ones), so T is wider than the original T = 2. With the round-2
@@ -1189,7 +1198,7 @@ inline void Analyzer::classify (Report& r) const noexcept
         // register and starts its notes at once (pluck, pick or synth envelope), percussive keys start at once
         auto over = [] (float x, float lim, float tol) { return x > lim ? ((x - lim) / tol) * ((x - lim) / tol) : 0.0f; };
         if (c == 7) s += over (v[2], 0.25f, 0.08f) + over (0.55f - v[8], 0.0f, 0.10f);
-        if (c == 6) s += over (0.50f - v[8], 0.0f, 0.10f);
+        if (c == 6) s += over (0.50f - v[8], 0.0f, 0.10f) + over (v[3], 0.375f, 0.10f);   // ... and play chords, not a busy line (> 3 onsets / s)
         d2[c] = s;
         best = std::min (best, s);
     }
@@ -1197,7 +1206,7 @@ inline void Analyzer::classify (Report& r) const noexcept
     std::printf ("      D2:");
     for (int j = 0; j < kNumProtos; ++j) std::printf (" %.1f", d2[j]);
     std::printf ("\n      Z:");
-    for (int j : { 2, 6, 7, 8 })
+    for (int j : { 2, 4, 6, 7 })
     {
         std::printf (" [%d]", j);
         for (int f2 = 0; f2 < kNumFeatures; ++f2) { const float z = (v[f2] - mu[j][f2]) / sd[j][f2]; std::printf (" %.1f", std::min (z * z, kCap)); }
@@ -1281,9 +1290,17 @@ inline void Analyzer::classify (Report& r) const noexcept
     moveShare (kGuitar, std::max (subBass, kitTop), kBass, oneSource * (1.0f - kitTop), kFullMix);
     moveShare (kKeysPad, std::max (subBassStrong * (1.0f - oneSource), kitTop), kFullMix, 1.0f, kFullMix);
     moveShare (kBass, std::max ({ independentTop, foreignTop, kitTop }), kDrums, std::max (noisyTop, noiseTop), kFullMix);
+    // notes, chords or syllables that start above the bass register while nothing starts below 250 Hz: a piano's
+    // right hand, a guitar, a voice over the bass - not a bass line, whose every note starts in its own register
+    const float upperNotes = ramp (f.midOnlyOnsetsPerSecond, 0.3f, 0.9f);
+    moveShare (kBass, upperNotes, kFullMix, 1.0f, kFullMix);
+    // a bass line plays one note at a time (pitch salience >= 0.75 for every bass here, distorted ones included);
+    // chords in the bass register are an organ (16' drawbar) or a low pad - or a bass under a pad: keys or mix
+    const float chords = ramp (0.78f - f.pitchSalience, 0.0f, 0.15f);
+    moveShare (kBass, chords, kKeysPad, 0.5f, kFullMix);
     p[kVocal] *= 1.0f - std::max ({ dense, ramp (6.5f - r.crestDb, 0.0f, 2.5f), ramp (f.attackSteepness, 0.55f, 0.75f) });
     p[kBass] *= 1.0f - std::max (dense, ramp (0.25f - f.lowRatio, 0.0f, 0.12f));
-    const float layered[kNumClasses] = { std::max (subBass, foreignLow), 0.0f, std::max ({ independentTop, foreignTop, kitTop }), std::max (subBassStrong, kitTop),
+    const float layered[kNumClasses] = { std::max (subBass, foreignLow), 0.0f, std::max ({ independentTop, foreignTop, kitTop, upperNotes, chords }), std::max (subBassStrong, kitTop),
                                          std::max (subBass, kitTop), 0.0f };
 
     int bestC = kFullMix;
