@@ -37,6 +37,7 @@ public:
 
     void prepare (double sampleRate)
     {
+        const juce::ScopedLock sl (bufferLock);   // analyse() copies the buffers under the same lock
         sr = sampleRate;
         decim = juce::jmax (1, (int) std::floor (sr / 12000.0));
         srd = sr / decim;
@@ -141,16 +142,23 @@ public:
     /** Background thread: GCC-PHAT over the captured buffers. */
     void analyse()
     {
-        if (stage.load() != (int) Stage::analysing)
-            return;
-
-        int order = 1;
-        while ((1 << order) < 2 * capLen) ++order;
-        const int n = 1 << order;
+        // Snapshot the capture under the lock (prepare() may reallocate it); the FFTs run outside.
+        int order = 1, n = 2;
+        double rateD = 1.0;
+        std::vector<float> a, b;
+        {
+            const juce::ScopedLock sl (bufferLock);
+            if (stage.load() != (int) Stage::analysing)
+                return;
+            rateD = srd;
+            while ((1 << order) < 2 * capLen) ++order;
+            n = 1 << order;
+            a.assign ((size_t) n * 2, 0.0f);
+            b.assign ((size_t) n * 2, 0.0f);
+            std::copy (mic.begin(), mic.end(), a.begin());
+            std::copy (ref.begin(), ref.end(), b.begin());
+        }
         juce::dsp::FFT fft (order);
-        std::vector<float> a ((size_t) n * 2, 0.0f), b ((size_t) n * 2, 0.0f);
-        std::copy (mic.begin(), mic.end(), a.begin());
-        std::copy (ref.begin(), ref.end(), b.begin());
         fft.performRealOnlyForwardTransform (a.data(), true);
         fft.performRealOnlyForwardTransform (b.data(), true);
 
@@ -167,8 +175,8 @@ public:
         }
         fft.performRealOnlyInverseTransform (a.data());
 
-        const int minLag = (int) std::floor (kMinLagMs * 0.001 * srd);
-        const int maxLag = (int) std::ceil (kMaxLagMs * 0.001 * srd);
+        const int minLag = (int) std::floor (kMinLagMs * 0.001 * rateD);
+        const int maxLag = (int) std::ceil (kMaxLagMs * 0.001 * rateD);
         auto at = [&] (int lag) { return a[(size_t) ((lag % n + n) % n)]; };
 
         int best = 0;
@@ -185,7 +193,7 @@ public:
         }
 
         // Peak-to-sidelobe ratio, excluding +-2 ms around the peak
-        const int excl = (int) std::ceil (0.002 * srd);
+        const int excl = (int) std::ceil (0.002 * rateD);
         double side = 0.0;
         int cnt = 0;
         for (int lag = minLag; lag <= maxLag; ++lag)
@@ -196,9 +204,15 @@ public:
             }
 
         const double psr = 20.0 * std::log10 (std::abs ((double) bestV) / juce::jmax (side, 1.0e-12));
-        resultLagMs.store ((best + frac) / srd * 1000.0);
-        resultPsr.store (psr);
-        stage.store ((int) (psr > 6.0 ? Stage::found : Stage::notFound));
+        // Publish only if nobody cancelled, re-armed or re-prepared meanwhile.
+        int expected = (int) Stage::analysing;
+        const int result = (int) (psr > 6.0 ? Stage::found : Stage::notFound);
+        if (stage.load() == expected)
+        {
+            resultLagMs.store ((best + frac) / rateD * 1000.0);
+            resultPsr.store (psr);
+        }
+        stage.compare_exchange_strong (expected, result);
     }
 
     Status getStatus() const noexcept
@@ -216,6 +230,7 @@ private:
     int decim = 4, capLen = 1, writeIdx = 0, phase = 0, waited = 0;
     std::vector<float> mic, ref, lp, histMic, histRef;
     std::atomic<int> stage { (int) Stage::idle };
+    juce::CriticalSection bufferLock;   // prepare() vs analyse(); never taken by push()
     std::atomic<bool> armRequest { false };
     std::atomic<float> progress { 0.0f };
     std::atomic<double> resultLagMs { 0.0 }, resultPsr { 0.0 };

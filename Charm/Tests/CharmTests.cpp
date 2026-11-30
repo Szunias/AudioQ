@@ -454,7 +454,7 @@ void p12Listen()
                 juce::String (charm::Analyzer::className (rep.sourceClass)) + ", " + juce::String (rep.bpm, 1) + " BPM -> "
                     + charm::flavourName ((int) std::lround (rig.p->getAPVTS().getRawParameterValue (ParamIDs::flavour)->load())) + " "
                     + juce::String (rig.p->getAPVTS().getRawParameterValue (ParamIDs::magic)->load(), 2) + " | " + msg);
-        if (c.name == juce::String ("drums 120 BPM"))
+        if (juce::String (c.name) == "drums 120 BPM")
             report ("P12", "standalone: detected tempo adopted (drums)", std::abs (rig.p->getAPVTS().getRawParameterValue (ParamIDs::bpm)->load() - 120.0f) < 1.5f,
                     juce::String (rig.p->getAPVTS().getRawParameterValue (ParamIDs::bpm)->load(), 1) + " BPM");
         rig.p->getUndoManager().undo();

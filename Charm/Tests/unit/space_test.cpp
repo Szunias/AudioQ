@@ -330,7 +330,7 @@ int main()
         struct Case { float semis; const char* name; };
         for (const Case c : { Case { 12.0f, "+12 st: 440 Hz -> 880 Hz (+-0.5 %)" }, Case { 7.0f, "+7 st: 440 Hz -> 659.3 Hz (+-0.5 %)" },
                               Case { -12.0f, "-12 st: 440 Hz -> 220 Hz (+-0.5 %)" }, Case { 19.0f, "+19 st: 440 Hz -> 1318.5 Hz (+-0.5 %)" },
-                              Case { 4.5f, "+4.5 st (fractional): 440 Hz -> 568.6 Hz (+-0.5 %)" } })
+                              Case { 4.5f, "+4.5 st (fractional): 440 Hz -> 570.6 Hz (+-0.5 %)" } })
         {
             const ShiftResult r = shiftSine (sr, 440.0, c.semis);
             const double expect = 440.0 * Space::semitonesToRatio (c.semis);
@@ -345,12 +345,13 @@ int main()
             // unity ratio is transparent (constant-sum windows)
             Space::GrainShifter g;
             g.prepare (sr);
-            const Vec in = sine (sr, 440.0, 0.5, 0.5f);
+            const Vec in = noise (sr, 0.5, 0.3f, 3);
+            const size_t lat = (size_t) g.unityLatency();
             double err = 0;
             for (size_t i = 0; i < in.size(); ++i)
             {
                 const float y = g.process (in[i], 1.0f);
-                if (i > 16) err = std::max (err, (double) std::abs (y - in[i - 2]));
+                if (i > lat) err = std::max (err, (double) std::abs (y - in[i - lat]));
             }
             check (err < 1e-5, "ratio 1 passes the signal unchanged (windows sum to 1)", "max err %.2e", err);
         }
@@ -390,20 +391,31 @@ int main()
         check (finiteStereo (t) && peakStereo (t) < 4.0, "... and the self-sustaining tail after the input stops stays bounded", "peak %.2f", peakStereo (t));
     }
     {
-        bool ok = true;
-        double worst = 0;
-        for (float semis : { 0.0f, 0.3f, -12.0f, 24.0f, -24.0f, 7.0f })
+        // worst cases: decay 20 s, damping 0, modulation 0, hot mono noise. Unison (0 st) is direct
+        // feedback around the tank; the loop guard must keep it bounded and stationary.
+        auto render = [&] (float shimmer, float semis)
         {
             Space::Params p = defaults();
-            p.shimmer = 1.0f; p.decay = 20.0f; p.damping = 0.0f; p.diffusion = 1.0f; p.modulation = 0.0f; p.shimmerInterval = semis;
+            p.shimmer = shimmer; p.decay = 20.0f; p.damping = 0.0f; p.diffusion = 1.0f; p.modulation = 0.0f; p.shimmerInterval = semis;
             Space s;
             setup (s, sr, p);
-            const Vec n = noise (sr, 10.0, 0.5f, 31);
-            const Stereo o = run (s, n, n);
-            ok = ok && finiteStereo (o) && peakStereo (o) < 4.0;
-            worst = std::max (worst, peakStereo (o));
+            const Vec n = noise (sr, 12.0, 0.25f, 31);
+            return run (s, n, n);
+        };
+        const Stereo dry = render (0.0f, 0.0f);
+        const double refPeak = peakStereo (dry);
+        bool ok = finiteStereo (dry);
+        double worstPeak = 0, worstGrowth = 0;
+        for (float semis : { 0.0f, 0.3f, -12.0f, 24.0f, -24.0f, 7.0f, 12.0f })
+        {
+            const Stereo o = render (1.0f, semis);
+            const double growth = std::abs (db (rms (o.l, (size_t) (9 * sr)) / rms (o.l, (size_t) (5 * sr), (size_t) (8 * sr))));
+            ok = ok && finiteStereo (o) && peakStereo (o) < 2.5 * refPeak && growth < 2.0;
+            worstPeak = std::max (worstPeak, peakStereo (o));
+            worstGrowth = std::max (worstGrowth, growth);
         }
-        check (ok, "worst-case shimmer intervals (0, 0.3, -12, +-24, 7) bounded", "worst peak %.2f", worst);
+        check (ok, "worst-case intervals (0, 0.3, +-12, +-24, 7) at shimmer 1: bounded, stationary",
+               "peak %.2f (no shimmer %.2f), drift %.2f dB", worstPeak, refPeak, worstGrowth);
     }
     {
         bool ok = true;

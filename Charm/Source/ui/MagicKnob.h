@@ -125,7 +125,8 @@ private:
     juce::ColourGradient arcGradient, headGlow, trailGradient;
 
     // fonts + text (rebuilt only when the number or flavour changes)
-    juce::Font numberFont, captionFont, nameFont, taglineFont;
+    juce::Font numberFont { juce::FontOptions {} }, captionFont { juce::FontOptions {} },
+               nameFont { juce::FontOptions {} }, taglineFont { juce::FontOptions {} };
     juce::GlyphArrangement numberText, captionText, nameText, taglineText;
 
     // caches at physical scale

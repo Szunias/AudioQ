@@ -177,49 +177,52 @@ inline float softS (float v) noexcept       { return std::sqrt (1.0f + kSoftC2 *
 inline float softF (float v) noexcept       { return v / softS (v); }
 inline float softSlope (float v) noexcept   { const float s = softS (v); return 1.0f / (s * s * s); }
 
-/** One side of the fuzz clipper: linear up to t - w, then a C2 polynomial knee to the ceiling t at t + w,
-    then flat. In the knee the slope is 1 - smoothstep(q), q = (x - (t - w)) / 2w, which integrates to
-    y = (t - w) + 2w (q - q^3 + q^4 / 2). Evaluated in double, because the ADAA difference quotient
-    (K(x1) - K(x0)) / (x1 - x0) cancels badly in float when the input is large. */
+/** One side of the fuzz clipper: a polynomial knee of order p = 6 that leaves zero at slope 1 and reaches
+    the ceiling t at x = 2w (2w = 4t/3). Its slope is 1 - h(q) with h = 7 q^6 - 6 q^7 and q = x / 2w: an
+    S-shaped step that stays flat at q = 0 and at q = 1. So the curve
+        y = 2w (q - q^7 + 3/4 q^8)
+    is almost perfectly linear at first (deviation ~ x^7, which keeps the THD continuous and rising from
+    zero, with no dead zone). The whole bend sits just below the ceiling, which is why it sounds and
+    behaves as a hard clipper, and it joins the flat top with a continuous slope AND curvature (C2), which
+    keeps aliasing in check. Antiderivative: K = (2w)^2 (q^2/2 - q^8/8 + q^9/12). Evaluated in double,
+    because the ADAA difference quotient (K(x1) - K(x0)) / (x1 - x0) cancels badly in float when the
+    input is large. */
 struct KneeSide
 {
-    double t = 1.0, w = 0.3, lo = 0.7, hi = 1.3, kLo = 0.245, kHi = 0.0;
+    double t = 1.0, w2 = 4.0 / 3.0, kTop = 0.0;
 
-    void set (double threshold, double halfWidth) noexcept
+    void set (double ceiling) noexcept
     {
-        t = threshold; w = halfWidth; lo = t - w; hi = t + w;
-        kLo = 0.5 * lo * lo;
-        kHi = kLo + 2.0 * w * lo + 4.0 * w * w * 0.35;   // 0.35 = 1/2 - 1/4 + 1/10 (q = 1 below)
+        t = ceiling;
+        w2 = ceiling * 4.0 / 3.0;
+        kTop = w2 * w2 * (0.5 - 0.125 + 1.0 / 12.0);
     }
     double f (double x) const noexcept                    // x >= 0
     {
-        if (x <= lo) return x;
-        if (x >= hi) return t;
-        const double q = (x - lo) / (2.0 * w);
-        return lo + 2.0 * w * q * (1.0 - q * q * (1.0 - 0.5 * q));
+        if (x >= w2) return t;
+        const double q = x / w2, q2 = q * q, q6 = q2 * q2 * q2;
+        return w2 * q * (1.0 - q6 * (1.0 - 0.75 * q));
     }
     double anti (double x) const noexcept                 // antiderivative, K(0) = 0
     {
-        if (x <= lo) return 0.5 * x * x;
-        if (x >= hi) return kHi + t * (x - hi);
-        const double s = x - lo, q = s / (2.0 * w), q2 = q * q;
-        return kLo + lo * s + 4.0 * w * w * q2 * (0.5 - q2 * (0.25 - 0.1 * q));
+        if (x >= w2) return kTop + t * (x - w2);
+        const double q = x / w2, q2 = q * q, q6 = q2 * q2 * q2;
+        return w2 * w2 * q2 * (0.5 - q6 * (0.125 - q / 12.0));
     }
     double slope (double x) const noexcept
     {
-        if (x <= lo) return 1.0;
-        if (x >= hi) return 0.0;
-        const double q = (x - lo) / (2.0 * w);
-        return 1.0 - q * q * (3.0 - 2.0 * q);
+        if (x >= w2) return 0.0;
+        const double q = x / w2, q2 = q * q, q6 = q2 * q2 * q2;
+        return 1.0 - q6 * (7.0 - 6.0 * q);
     }
 };
 
-/** Asymmetric hard-knee clipper. The positive side clips earlier and harder than the negative side, which
-    gives even harmonics on top of the dense odd series of a near-square wave. */
+/** Asymmetric hard-knee clipper. The positive side clips earlier than the negative side, which adds even
+    harmonics to the dense odd series of a near-square wave. */
 struct FuzzCurve
 {
     KneeSide pos, neg;
-    FuzzCurve() noexcept { pos.set (0.9, 0.25); neg.set (1.2, 0.4); }
+    FuzzCurve() noexcept { pos.set (0.9); neg.set (1.2); }
 
     double f (double x) const noexcept     { return x >= 0.0 ? pos.f (x) : -neg.f (-x); }
     double anti (double x) const noexcept  { return x >= 0.0 ? pos.anti (x) : neg.anti (-x); }
@@ -275,9 +278,10 @@ public:
         up2.setCoefs (c2, n2);  down2.setCoefs (c2, n2);
         stopbandDb = (float) std::min (saturator_detail::halfbandAttenuationDb (n1, tbw1),
                                        saturator_detail::halfbandAttenuationDb (n2, 0.22));
-        // up + down per stage, at 2x and 4x, plus half an oversampled sample from ADAA
+        // Up + down per stage (2x and 4x). Odd-phase decimation takes one high-rate sample off each stage
+        // (-0.5 - 0.25). ADAA adds half an oversampled sample (+0.125) and the HF compensation FIR one (+0.25).
         groupDelay = (float) (saturator_detail::halfbandGroupDelay (c1, n1)
-                              + 0.5 * saturator_detail::halfbandGroupDelay (c2, n2) + 0.125);
+                              + 0.5 * saturator_detail::halfbandGroupDelay (c2, n2) - 0.375);
 
         aTilt = std::exp (-kTwoPi * kTiltHz / sr);
         cTilt = 1.0f - aTilt;
@@ -376,7 +380,7 @@ private:
     static constexpr float kBiasRange = 0.5f;    // user bias -> offset in shaper units
     static constexpr float kFuzzGain = 2.0f;     // fuzz runs 6 dB hotter at the same drive
     static constexpr float kEngageSeconds = 0.02f;
-    static constexpr float kDcHz = 5.0f;
+    static constexpr float kDcHz = 3.0f;         // -0.1 dB at 20 Hz, DC settles with tau = 53 ms
     static constexpr float kSilence = 1.0e-7f;   // -70 dBFS mean square: freeze level tracking below this
     static constexpr float kTrimRangeDb = 6.0f;
 
@@ -386,6 +390,7 @@ private:
     struct Chan
     {
         float lpP = 0, lpD = 0, lpH = 0;          // tilt pre/de-emphasis and tape HF one-pole states
+        float fir1 = 0, fir2 = 0;                 // HF compensation FIR history (oversampled)
         float uPrev = 0;                          // previous oversampled shaper input (u domain)
         float vtPrev = 0, stPrev = 1;             // tape ADAA state (input, sqrt term)
         float vbPrev = 0, sbPrev = 1;             // tube ADAA state
@@ -654,7 +659,13 @@ private:
 
         for (int i = 0; i < 4; ++i)
         {
-            const float u = G * v[i] + b;
+            // ADAA returns the mean over one oversampled interval, and so does the aligned linear part.
+            // For the linear part that is the 2-tap average (1 + z^-1)/2, |H| = cos(w/2): -0.47 dB at
+            // 20 kHz (fs 48k). The symmetric FIR [-1/8, 5/4, -1/8] gives 1 + (1 - cos w)/4 ~ 1 + w^2/8,
+            // the series of 1/cos(w/2). Together they stay flat within 0.04 dB up to 20 kHz.
+            const float e = 1.25f * ch.fir1 - 0.125f * (v[i] + ch.fir2);
+            ch.fir2 = ch.fir1; ch.fir1 = v[i];
+            const float u = G * e + b;
             const float lin = 0.5f * (u + ch.uPrev) - b;   // half-sample aligned with the ADAA output
             float y = 0.0f;
             if (useT)

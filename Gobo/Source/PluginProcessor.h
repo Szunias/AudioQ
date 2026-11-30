@@ -155,6 +155,9 @@ private:
     } raw;
 
     juce::CriticalSection modelBlobLock;   // message thread only
+    uint32_t seenLearnLocks = 0;           // housekeepingTick: last Learn lock event acted on
+    std::atomic<bool> forceTrackPending { false };   // set when a model was converted to a new rate
+    void adaptModelToRate (double rate);
     juce::MemoryBlock pendingModel;
     bool prepared = false;
     double preparedRate = 0.0;

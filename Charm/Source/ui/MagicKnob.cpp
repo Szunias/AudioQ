@@ -835,6 +835,9 @@ juce::Colour MagicKnob::arcColourAt (float t) const noexcept
 
 void MagicKnob::paint (juce::Graphics& g)
 {
+   #ifdef KNOB_PROFILE
+    KNOB_PROFILE_BEGIN
+   #endif
     const float scale = juce::jlimit (0.25f, 8.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
     if (std::abs (scale - cacheScale) > 1.0e-3f)
     {
@@ -853,6 +856,9 @@ void MagicKnob::paint (juce::Graphics& g)
          || colourDistance (bloomPrimary, primary) > 2 || colourDistance (bloomSecondary, secondary) > 2)
         renderBloomCache (scale);
 
+   #ifdef KNOB_PROFILE
+    KNOB_PROFILE_MARK(0)
+   #endif
     g.setImageResamplingQuality (juce::Graphics::lowResamplingQuality);
     const auto rot = juce::AffineTransform::rotation (rotation, centre.x, centre.y);
 
@@ -875,11 +881,20 @@ void MagicKnob::paint (juce::Graphics& g)
         g.strokePath (auraPath, juce::PathStrokeType (1.25f), rot);
     }
 
+   #ifdef KNOB_PROFILE
+    KNOB_PROFILE_MARK(1)
+   #endif
     // 2. disc + groove (cached), track
     drawCached (g, discImage, discArea, 1.0f);
+   #ifdef KNOB_PROFILE
+    KNOB_PROFILE_MARK(2)
+   #endif
     g.setColour (Theme::bg3);
     g.strokePath (trackPath, juce::PathStrokeType (kTrackW, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
+   #ifdef KNOB_PROFILE
+    KNOB_PROFILE_MARK(3)
+   #endif
     // 3. THROW lights the whole ring
     if (throwLevel > 0.003f)
     {
@@ -888,15 +903,33 @@ void MagicKnob::paint (juce::Graphics& g)
         drawCached (g, flashImage, flashArea, 0.9f * throwLevel);
     }
 
+   #ifdef KNOB_PROFILE
+    KNOB_PROFILE_MARK(4)
+   #endif
     // 4. bloom under the value arc, breathing with the wet signal
     drawCached (g, bloomImage, bloomArea, bloomLevel + 0.6f * throwLevel);
 
+   #ifdef KNOB_PROFILE
+    KNOB_PROFILE_MARK(5)
+   #endif
     // 5. value arc, head, tempo dots, text
     drawValueArc (g);
+   #ifdef KNOB_PROFILE
+    KNOB_PROFILE_MARK(6)
+   #endif
     drawHead (g);
+   #ifdef KNOB_PROFILE
+    KNOB_PROFILE_MARK(7)
+   #endif
     drawOrbit (g);
+   #ifdef KNOB_PROFILE
+    KNOB_PROFILE_MARK(8)
+   #endif
     drawText (g);
 
+   #ifdef KNOB_PROFILE
+    KNOB_PROFILE_MARK(9)
+   #endif
     if (showFocusRing)
     {
         g.setColour (primary.withAlpha (0.55f));

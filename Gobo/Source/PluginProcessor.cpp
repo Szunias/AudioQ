@@ -206,13 +206,15 @@ void GoboAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     const juce::ScopedLock sl (modelBlobLock);
 
-    // Keep the learned path across re-prepares at the same rate (hosts re-prepare often).
-    if (prepared && std::abs (preparedRate - sampleRate) < 0.5 && ! engine.hasPendingModel())
+    // Keep the learned path across re-prepares (hosts re-prepare often); a path learned at
+    // another rate is converted below instead of being dropped.
+    if (prepared && ! engine.hasPendingModel())
     {
         juce::MemoryOutputStream mos;
         if (engine.saveModel (mos))
             pendingModel = mos.getMemoryBlock();
     }
+    adaptModelToRate (sampleRate);
 
     offsetFinder.prepare (sampleRate);
 
@@ -347,10 +349,8 @@ void GoboAudioProcessor::startLearn()
 
 void GoboAudioProcessor::resetPath()
 {
-    {
-        const juce::ScopedLock sl (modelBlobLock);
-        pendingModel.reset();
-    }
+    const juce::ScopedLock sl (modelBlobLock);   // ordered against setStateInformation's queueModel
+    pendingModel.reset();
     engine.requestResetPath();
 }
 
@@ -500,8 +500,19 @@ void GoboAudioProcessor::timerCallback()
 void GoboAudioProcessor::housekeepingTick()
 {
     // When a Learn pass finishes, lock the path by switching to Hold.
-    if (engine.isLearnComplete() && juce::roundToInt (raw.adaptMode->load()) == GoboParams::learn)
-        setParamValue (ids::adaptMode, (float) GoboParams::hold);
+    // React to the lock event, not to the completion level: a Learn entered from a preset, A/B,
+    // a restored state or the host UI must not be closed by the previous pass's completion.
+    // A path converted to (or dropped at) a new sample rate must re-converge: leave Hold / Learn.
+    if (forceTrackPending.exchange (false) && juce::roundToInt (raw.adaptMode->load()) != GoboParams::track)
+        setParamValue (ids::adaptMode, (float) GoboParams::track);
+
+    const auto locks = engine.getLearnLockCount();
+    if (locks != seenLearnLocks)
+    {
+        seenLearnLocks = locks;
+        if (engine.isLearnComplete() && juce::roundToInt (raw.adaptMode->load()) == GoboParams::learn)
+            setParamValue (ids::adaptMode, (float) GoboParams::hold);
+    }
 
     // Misalignment watchdog: the reference plays, yet after several seconds there is still no
     // clear direct path and almost nothing is removed. That is the signature of a DAW record
@@ -582,8 +593,32 @@ void GoboAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
 
     const juce::ScopedLock sl (modelBlobLock);
     pendingModel = model;
-    if (prepared && model.getSize() > 0)
-        engine.queueModel (model);
+    if (prepared)
+    {
+        adaptModelToRate (preparedRate);
+        if (pendingModel.getSize() > 0)
+            engine.queueModel (pendingModel);
+        else
+            engine.requestResetPath();   // a session without a learned path must not inherit the old one
+    }
+}
+
+void GoboAudioProcessor::adaptModelToRate (double rate)
+{
+    // modelBlobLock is held by the caller
+    double blobRate = 0.0;
+    int hop = 0, parts = 0;
+    if (pendingModel.getSize() == 0 || ! GoboEngine::readModelHeader (pendingModel, hop, parts, blobRate))
+        return;
+    if (std::abs (blobRate - rate) < 0.5)
+        return;
+
+    juce::MemoryBlock converted;
+    if (GoboEngine::convertModelBlob (pendingModel, rate, converted))
+        pendingModel = converted;
+    else
+        pendingModel.reset();
+    forceTrackPending.store (true);   // spec 5.12: re-converge at the new rate in Track
 }
 
 //==============================================================================

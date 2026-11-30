@@ -55,7 +55,7 @@ public:
         float proximityGain2   = 1.0f;    // max per-bin path power
         int   zeroTapsBelow    = 0;       // close mic: force taps [0, n) to zero (no negative lags)
         const float* adaptMask = nullptr; // per-bin 0..1 (focus band), nullptr = all bins
-        const float* muScale   = nullptr; // per-bin extra step scale (local-source protection)
+        std::array<const float*, kMaxMain> muScale {}; // per channel, per-bin extra step scale (local-source protection)
         bool  refActive        = true;    // reference above the gate this hop
         float psiInflate       = 1.0f;    // guard: temporarily distrust the error
         float leakage          = 0.0f;    // W <- (1 - leakage) W per hop (dual regularisation)
@@ -570,7 +570,7 @@ private:
         for (int k = 0; k < K; ++k)
         {
             float mask = s.adaptMask != nullptr ? s.adaptMask[k] : 1.0f;
-            if (s.muScale != nullptr) mask *= s.muScale[k];
+            if (s.muScale[(size_t) c] != nullptr) mask *= s.muScale[(size_t) c][k];
             stepScale[(size_t) k] = mask / (Ssum[(size_t) k] + 2.0f * ps[k] + 1.0e-30f);
         }
         std::fill (binPow.begin(), binPow.end(), 0.0f);

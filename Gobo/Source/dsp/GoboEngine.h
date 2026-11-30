@@ -192,7 +192,7 @@ public:
             cancBand[(size_t) k] = b;
             cancWeight[(size_t) k] = wgt;
         }
-        lateTail.assign ((size_t) Kc, 0.0f);
+        for (auto& lt : lateTail) lt.assign ((size_t) Kc, 0.0f);
 
         for (int c = 0; c < 2; ++c)
         {
@@ -215,7 +215,7 @@ public:
         specScratchY.assign ((size_t) K, 0.0f);
         specScratchO.assign ((size_t) K, 0.0f);
         cancMask.assign ((size_t) Kc, 1.0f);
-        muScale.assign ((size_t) Kc, 1.0f);
+        for (auto& ms : muScale) ms.assign ((size_t) Kc, 1.0f);
 
         micDelayCap = juce::nextPowerOfTwo (maxLookahead + B + 1);
         keyDelayCap = juce::nextPowerOfTwo (maxRefDelay + B + 1);
@@ -248,7 +248,8 @@ public:
             for (auto& r : *v) std::fill (r.begin(), r.end(), 0.0f);
         for (auto& d : micDelay) std::fill (d.begin(), d.end(), 0.0f);
         for (auto& d : keyDelay) std::fill (d.begin(), d.end(), 0.0f);
-        std::fill (lateTail.begin(), lateTail.end(), 0.0f);
+        for (auto& lt : lateTail) std::fill (lt.begin(), lt.end(), 0.0f);
+        tailDecay.fill (0.0f);
         micWrite = keyWrite = writePos = hopCount = 0;
         resetMeters();
         guardOverHops = inflateHops = guardLatchHops = guardQuietHops = snapshotTimer = 0;
@@ -274,7 +275,11 @@ public:
     void setParams (const GoboParams& p) noexcept { params = p; }
 
     /** Any thread: forget the learned path (applied at the next hop). */
-    void requestResetPath() noexcept { resetRequest.store (true); }
+    void requestResetPath() noexcept
+    {
+        resetRequest.store (true);
+        modelEpoch.fetch_add (1);   // consumers drop the pre-reset snapshot at once (even while suspended)
+    }
 
     /** Any thread: start a fresh Learn pass (applied at the next hop). */
     void requestLearn() noexcept
@@ -286,6 +291,9 @@ public:
     /** True once the Learn pass that was requested last has locked. A pass that finished
         before the latest requestLearn() does not count (the audio thread may not have seen
         the new request yet). */
+    /** Increments every time a Learn pass locks (an event, unlike the isLearnComplete() level). */
+    uint32_t getLearnLockCount() const noexcept { return learnLockCount.load(); }
+
     bool isLearnComplete() const noexcept
     {
         return learnComplete.load() && learnCompletedGen.load() == learnRequestedGen.load();
@@ -427,10 +435,135 @@ public:
             const juce::SpinLock::ScopedLockType sl (pendingLock);
             pendingBlob = blob;
         }
+        resetRequest.store (false);   // a model queued after a reset supersedes it
         pendingReady.store (true);
     }
 
     bool hasPendingModel() const noexcept { return pendingReady.load(); }
+
+    /** Any thread: reads a model blob's header. False if it is not a GOBO model. */
+    static bool readModelHeader (const juce::MemoryBlock& blob, int& hop, int& partitions, double& rate)
+    {
+        juce::MemoryInputStream in (blob.getData(), blob.getSize(), false);
+        if (blob.getSize() < 40 || in.readInt() != kModelMagic || in.readInt() != 2)
+            return false;
+        hop = in.readInt();
+        partitions = in.readInt();
+        rate = in.readDouble();
+        return hop >= 16 && partitions >= 1 && rate > 1000.0;
+    }
+
+    /** Message thread (spec 5.12): converts a model learned at another sample rate to `newRate`.
+        Each filter's partitioned frequency-domain coefficients are turned back into an impulse
+        response, resampled with a windowed-sinc kernel (band-limited to the lower of the two
+        Nyquist rates, unity DC gain), re-partitioned for the new hop and transformed again.
+        The reference offset is rescaled; the lookahead index is rate-independent. */
+    static bool convertModelBlob (const juce::MemoryBlock& blob, double newRate, juce::MemoryBlock& out)
+    {
+        juce::MemoryInputStream in (blob.getData(), blob.getSize(), false);
+        if (blob.getSize() < 40 || in.readInt() != kModelMagic || in.readInt() != 2)
+            return false;
+        const int b1 = in.readInt();
+        const int p1 = in.readInt();
+        const double sr1 = in.readDouble();
+        const int key = in.readInt();
+        const int laIdx = in.readInt();
+        const int off1 = in.readInt();
+        if (b1 < 16 || b1 > 8192 || juce::nextPowerOfTwo (b1) != b1 || p1 < 1 || p1 > 4096 || sr1 < 1000.0 || newRate < 1000.0
+            || key < 0 || key > 2 || laIdx < 0 || laIdx > 3)
+            return false;
+
+        const int b2 = hopForRate (newRate);
+        const int maxP2 = (int) std::ceil ((kMaxPathMs + kMaxLookaheadMs) * 0.001 * newRate / b2);
+        const double ratio = newRate / sr1;
+        const double fmin = juce::jmin (sr1, newRate) * 0.475;   // kernel cutoff, a little under the lower Nyquist
+        const int halfTaps = 16;                                 // zero crossings each side (in the lower rate)
+        const double support = halfTaps / (2.0 * fmin);         // seconds
+
+        const int len1 = p1 * b1;
+        const int len2 = juce::jmin (maxP2 * b2, (int) std::ceil (len1 * ratio));
+        const int p2 = juce::jmax (1, (len2 + b2 - 1) / b2);
+        const size_t n1 = (size_t) p1 * (size_t) (b1 + 1), n2 = (size_t) p2 * (size_t) (b2 + 1);
+
+        juce::MemoryOutputStream os (out, false);
+        os.writeInt (kModelMagic);
+        os.writeInt (2);
+        os.writeInt (b2);
+        os.writeInt (p2);
+        os.writeDouble (newRate);
+        os.writeInt (key);
+        os.writeInt (laIdx);
+        os.writeInt (juce::roundToInt (off1 * ratio));
+
+        juce::dsp::FFT f1 (juce::roundToInt (std::log2 (2.0 * b1))), f2 (juce::roundToInt (std::log2 (2.0 * b2)));
+        std::vector<float> re ((size_t) n1), im ((size_t) n1), w1 ((size_t) b1 * 4), w2 ((size_t) b2 * 4);
+        std::vector<double> h1 ((size_t) len1), h2 ((size_t) p2 * (size_t) b2);
+        const int bytes1 = (int) (sizeof (float) * n1);
+        for (int filt = 0; filt < 4; ++filt)
+        {
+            const bool used = in.readBool();
+            os.writeBool (used);
+            if (! used) continue;
+            if (in.read (re.data(), bytes1) != bytes1 || in.read (im.data(), bytes1) != bytes1)
+                return false;
+
+            // 1. partitions -> impulse response at the old rate
+            for (int p = 0; p < p1; ++p)
+            {
+                std::fill (w1.begin(), w1.end(), 0.0f);
+                for (int k = 0; k <= b1; ++k)
+                {
+                    w1[(size_t) (2 * k)]     = re[(size_t) (p * (b1 + 1) + k)];
+                    w1[(size_t) (2 * k + 1)] = im[(size_t) (p * (b1 + 1) + k)];
+                }
+                f1.performRealOnlyInverseTransform (w1.data());
+                for (int t = 0; t < b1; ++t) h1[(size_t) (p * b1 + t)] = w1[(size_t) t];
+            }
+
+            // 2. band-limited resampling: h2[n] = sum_t h1[t] g(n / sr2 - t / sr1),
+            //    g(tau) = (fmin / sr2) * sinc(2 fmin tau) * window
+            std::fill (h2.begin(), h2.end(), 0.0);
+            const double gain = 2.0 * fmin / newRate;
+            for (int n = 0; n < len2; ++n)
+            {
+                const double tn = n / newRate;
+                const int t0 = juce::jmax (0, (int) std::floor ((tn - support) * sr1));
+                const int t1 = juce::jmin (len1 - 1, (int) std::ceil ((tn + support) * sr1));
+                double acc = 0.0;
+                for (int t = t0; t <= t1; ++t)
+                {
+                    const double tau = tn - t / sr1;
+                    if (std::abs (tau) >= support) continue;
+                    const double x = 2.0 * fmin * tau;
+                    const double sinc = std::abs (x) < 1.0e-9 ? 1.0 : std::sin (juce::MathConstants<double>::pi * x) / (juce::MathConstants<double>::pi * x);
+                    const double win = 0.5 + 0.5 * std::cos (juce::MathConstants<double>::pi * tau / support);
+                    acc += h1[(size_t) t] * sinc * win;
+                }
+                h2[(size_t) n] = acc * gain;
+            }
+
+            // 3. re-partition for the new hop: each partition = FFT of [taps, zeros]
+            std::vector<float> outRe (n2, 0.0f), outIm (n2, 0.0f);
+            for (int p = 0; p < p2; ++p)
+            {
+                std::fill (w2.begin(), w2.end(), 0.0f);
+                for (int t = 0; t < b2; ++t) w2[(size_t) t] = (float) h2[(size_t) (p * b2 + t)];
+                f2.performRealOnlyForwardTransform (w2.data(), true);
+                for (int k = 0; k <= b2; ++k)
+                {
+                    outRe[(size_t) (p * (b2 + 1) + k)] = w2[(size_t) (2 * k)];
+                    outIm[(size_t) (p * (b2 + 1) + k)] = w2[(size_t) (2 * k + 1)];
+                }
+            }
+            for (auto v : outRe) if (! std::isfinite (v)) return false;
+            for (auto v : outIm) if (! std::isfinite (v)) return false;
+            os.write (outRe.data(), sizeof (float) * n2);
+            os.write (outIm.data(), sizeof (float) * n2);
+        }
+        os.flush();
+        return true;
+    }
+
 
     /** Message thread, only while process() cannot run (e.g. inside prepareToPlay). */
     void applyPendingModelNow() { applyPendingModel(); }
@@ -795,14 +928,18 @@ private:
         s.zeroTapsBelow  = params.source == GoboParams::closeMic ? appliedLa : 0;
         s.psiInflate     = inflateHops > 0 ? 4.0f : 1.0f;
         s.leakage        = (key == 2 && coherence > 0.85f) ? 2.0e-4f : 0.0f;
-        s.muScale        = nullptr;
+        s.muScale.fill (nullptr);
         if (params.source == GoboParams::closeMic && confidence > 0.5f)
         {
-            // protect the wanted source: slow down where it dominates
-            const auto& dg = canceller.getDiagnostics (0);
-            for (int k = 0; k <= B; ++k)
-                muScale[(size_t) k] = dg.psiS[(size_t) k] > 4.0f * dg.modelPowE[(size_t) k] ? 0.25f : 1.0f;
-            s.muScale = muScale.data();
+            // protect the wanted source: slow down where it dominates (each channel from its own estimates)
+            for (int c = 0; c < numMain; ++c)
+            {
+                const auto& dg = canceller.getDiagnostics (c);
+                auto& ms = muScale[(size_t) c];
+                for (int k = 0; k <= B; ++k)
+                    ms[(size_t) k] = dg.psiS[(size_t) k] > 4.0f * dg.modelPowE[(size_t) k] ? 0.25f : 1.0f;
+                s.muScale[(size_t) c] = ms.data();
+            }
         }
         if (inflateHops > 0) --inflateHops;
 
@@ -929,6 +1066,7 @@ private:
         canceller.constrainAll();
         learnCompletedGen.store (learnGen);
         learnComplete.store (true);
+        learnLockCount.fetch_add (1);
     }
 
     void checkLearnPlateau() noexcept
@@ -1042,13 +1180,15 @@ private:
 
     void updateLateTail (bool refActive) noexcept
     {
-        // Decay of the learned path from its partition energies (last 30 %)
-        const auto& dg = canceller.getDiagnostics (0);
+        // Decay of each channel's learned path from its partition energies (last 30 %)
         const int P = canceller.getActivePartitions();
+        for (int c = 0; c < numMain; ++c)
+        {
+        const auto& dg = canceller.getDiagnostics (c);
         float peak = 0.0f;
         for (int p = 0; p < P; ++p) peak = juce::jmax (peak, dg.partEnergy[(size_t) p]);
 
-        tailDecay = 0.0f;
+        float decay = 0.0f;
         if (P >= 6 && peak > 0.0f && dg.partEnergy[(size_t) P - 1] > 1.0e-4f * peak)
         {
             const int p0 = (int) std::floor (P * 0.7);
@@ -1061,13 +1201,16 @@ private:
             }
             const double slope = (n * sxy - sx * sy) / (n * sxx - sx * sx + 1.0e-30);   // dB per partition (= per hop)
             if (slope < -0.05)
-                tailDecay = (float) std::pow (10.0, slope / 10.0);
+                decay = (float) std::pow (10.0, slope / 10.0);
         }
+        tailDecay[(size_t) c] = decay;
 
-        if (! refActive && tailDecay <= 0.0f)
-            return;
+        if (! refActive && decay <= 0.0f)
+            continue;
+        auto& lt = lateTail[(size_t) c];
         for (int k = 0; k <= B; ++k)
-            lateTail[(size_t) k] = tailDecay * (lateTail[(size_t) k] + dg.tailPow[(size_t) k]);
+            lt[(size_t) k] = decay * (lt[(size_t) k] + dg.tailPow[(size_t) k]);
+        }
     }
 
     //==============================================================================
@@ -1100,29 +1243,42 @@ private:
         const bool meters = ! params.bypass;
 
         // Canceller-grid quantities pooled into bands (dimensionless ratios)
-        std::array<float, BandLayout::kMaxBands> localRatio {}, tailRatio {};
+        // Per main channel (each channel's residual stage is gated by its own estimates); the meters
+        // and the frame-level local/bleed ratio pool all channels.
+        std::array<std::array<float, BandLayout::kMaxBands>, 2> localRatio {}, tailRatio {};
         {
-            const auto& dg = canceller.getDiagnostics (0);
-            std::array<float, BandLayout::kMaxBands> ps {}, ye {}, my {}, lt {};
-            for (int k = 0; k <= B; ++k)
+            std::array<float, BandLayout::kMaxBands> psAll {}, yeAll {};
+            for (int c = 0; c < numMain; ++c)
             {
-                const int b = cancBand[(size_t) k];
-                const float wa = cancWeight[(size_t) k], wb = 1.0f - wa;
-                ps[(size_t) b] += wa * dg.psiS[(size_t) k];      ps[(size_t) b + 1] += wb * dg.psiS[(size_t) k];
-                ye[(size_t) b] += wa * dg.modelPowE[(size_t) k]; ye[(size_t) b + 1] += wb * dg.modelPowE[(size_t) k];
-                my[(size_t) b] += wa * dg.modelPow[(size_t) k];  my[(size_t) b + 1] += wb * dg.modelPow[(size_t) k];
-                lt[(size_t) b] += wa * lateTail[(size_t) k];     lt[(size_t) b + 1] += wb * lateTail[(size_t) k];
+                const auto& dg = canceller.getDiagnostics (c);
+                const auto& lat = lateTail[(size_t) c];
+                std::array<float, BandLayout::kMaxBands> ps {}, ye {}, my {}, lt {};
+                for (int k = 0; k <= B; ++k)
+                {
+                    const int b = cancBand[(size_t) k];
+                    const float wa = cancWeight[(size_t) k], wb = 1.0f - wa;
+                    ps[(size_t) b] += wa * dg.psiS[(size_t) k];      ps[(size_t) b + 1] += wb * dg.psiS[(size_t) k];
+                    ye[(size_t) b] += wa * dg.modelPowE[(size_t) k]; ye[(size_t) b + 1] += wb * dg.modelPowE[(size_t) k];
+                    my[(size_t) b] += wa * dg.modelPow[(size_t) k];  my[(size_t) b + 1] += wb * dg.modelPow[(size_t) k];
+                    lt[(size_t) b] += wa * lat[(size_t) k];          lt[(size_t) b + 1] += wb * lat[(size_t) k];
+                }
+                for (int b = 0; b < nb; ++b)
+                {
+                    const float yb = ye[(size_t) b] + 1.0e-20f;   // valid prediction, same domain as psiS
+                    localRatio[(size_t) c][(size_t) b] = ps[(size_t) b] / yb;
+                    tailRatio[(size_t) c][(size_t) b]  = juce::jmin (1.0f, lt[(size_t) b] / (my[(size_t) b] + 1.0e-20f));   // both circular
+                    psAll[(size_t) b] += ps[(size_t) b];
+                    yeAll[(size_t) b] += ye[(size_t) b];
+                }
             }
             double sumPs = 0.0, sumMy = 0.0;
             for (int b = 0; b < nb; ++b)
             {
-                const float yb = ye[(size_t) b] + 1.0e-20f;   // valid prediction, same domain as psiS
-                localRatio[(size_t) b] = ps[(size_t) b] / yb;
-                bandLocalRatio[(size_t) b] = localRatio[(size_t) b];
-                tailRatio[(size_t) b]  = juce::jmin (1.0f, lt[(size_t) b] / (my[(size_t) b] + 1.0e-20f));   // both circular
+                const float yb = yeAll[(size_t) b] + 1.0e-20f;
+                bandLocalRatio[(size_t) b] = psAll[(size_t) b] / yb;
                 if (binAlpha[(size_t) juce::jlimit (0, K - 1, (int) layout.centreBin[(size_t) b])] > 0.5f)
                 {
-                    sumPs += ps[(size_t) b];
+                    sumPs += psAll[(size_t) b];
                     sumMy += yb;
                 }
             }
@@ -1182,7 +1338,7 @@ private:
             {
                 auto& st = bandStats[(size_t) c][(size_t) b];
                 // leakage regression only on bleed-dominant frames (unbiased by the performer)
-                if (refActive && meters && Yb[(size_t) b] > 1.0e-14f && localRatio[(size_t) b] < 0.25f)
+                if (refActive && meters && Yb[(size_t) b] > 1.0e-14f && localRatio[(size_t) c][(size_t) b] < 0.25f)
                 {
                     const double y = Yb[(size_t) b], e = Eb[(size_t) b];
                     st.mY  = statA * st.mY  + (1.0 - statA) * y;
@@ -1206,7 +1362,7 @@ private:
                 if (betaEff > 0.0f)
                 {
                     const float a = alphaUser * binAlpha[(size_t) juce::jlimit (0, K - 1, (int) layout.centreBin[(size_t) b])];
-                    const float resid = a * a * (st.eta + tailRatio[(size_t) b]) * Yb[(size_t) b];
+                    const float resid = a * a * (st.eta + tailRatio[(size_t) c][(size_t) b]) * Yb[(size_t) b];
                     target = juce::jlimit (floorLin, 1.0f, 1.0f - betaEff * resid / juce::jmax (ls, 1.0e-20f));
                 }
 
@@ -1476,12 +1632,14 @@ private:
     float olaScale = 1.0f, powerNorm = 1.0f;
     BandLayout layout;
     std::vector<int> cancBand;
-    std::vector<float> cancWeight, lateTail;
+    std::vector<float> cancWeight;
+    std::array<std::vector<float>, 2> lateTail;       // per main channel
+    std::array<std::vector<float>, 2> muScale;        // per main channel
 
     std::array<std::vector<float>, 2> micRing, yRing, outAcc, hopMic, hopY, hopE, hopKey, specM, specY;
     std::array<std::vector<float>, 2> micDelay, keyDelay;
     std::vector<float> rawMic, rawRef;
-    std::vector<float> binAlpha, binScratch, cancMask, muScale, specScratchM, specScratchY, specScratchO;
+    std::vector<float> binAlpha, binScratch, cancMask, specScratchM, specScratchY, specScratchO;
     std::array<int, GoboTelemetry::kSpectrumPoints> specLo {}, specHi {};
     int micDelayCap = 1, keyDelayCap = 1, micWrite = 0, keyWrite = 0, writePos = 0, hopCount = 0;
     int numKeyChannels = 0;
@@ -1496,7 +1654,8 @@ private:
     double smM = 0, smE = 0, smO = 0, smL = 0;
     float refLevel = 0.0f, micLevel = 0.0f, outLevel = 0.0f;
     double guardMic = 0.0, guardErr = 0.0, bleedPow = 0.0, localPow = 0.0, matchIn = 0.0, matchOut = 0.0;
-    float matchGain = 1.0f, frameLocalToBleed = 0.0f, tailDecay = 0.0f;
+    float matchGain = 1.0f, frameLocalToBleed = 0.0f;
+    std::array<float, 2> tailDecay {};
     float bypassAmt = 0.0f, learnElapsed = 0.0f, cancelGate = 1.0f;
     int guardOverHops = 0, inflateHops = 0, guardLatchHops = 0, guardQuietHops = 0, snapshotTimer = 0, guardCount = 0;
     int hopsSincePublish = 0, hopsSincePath = 0, plateauChecks = 0;
@@ -1519,7 +1678,7 @@ private:
     unsigned frameCounter = 0;
 
     std::atomic<bool> resetRequest { false }, learnRequest { false }, learnComplete { false };
-    std::atomic<uint32_t> learnRequestedGen { 0 }, learnCompletedGen { 0 };
+    std::atomic<uint32_t> learnRequestedGen { 0 }, learnCompletedGen { 0 }, learnLockCount { 0 };
     uint32_t learnGen = 0;   // audio thread: the request generation of the pass in progress
     std::atomic<float> erleShared { 0.0f };
     std::atomic<bool> refActiveShared { false };

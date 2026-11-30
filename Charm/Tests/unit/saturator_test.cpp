@@ -20,6 +20,13 @@ Saturator::Params makeParams (float drive, float character, float bias = 0, floa
     return p;
 }
 
+/** Processes L/R in place in blocks of `block` samples (last block clamped). */
+void runBlocks (Saturator& s, Vec& L, Vec& R, int block)
+{
+    for (size_t i = 0; i < L.size(); i += (size_t) block)
+        s.process (&L[i], &R[i], (int) std::min ((size_t) block, L.size() - i));
+}
+
 /** Runs a mono test signal through both channels (in blocks). Returns the left output. */
 Vec render (double sr, const Vec& in, const Saturator::Params& p, int block = 256, Vec* rightOut = nullptr)
 {
@@ -195,12 +202,13 @@ static void testFilterDesign()
         check (worst < 0.1 && worstMix < 0.1, what, "max dev %.4f dB / %.4f dB", worst, worstMix);
     }
 
-    // Measured group delay matches the reported one (phase of a 500 Hz tone).
+    // Measured group delay matches the reported one (2 kHz tone: far enough above the DC blocker that its
+    // phase lead is < 0.01 samples, low enough that the half-band group delay is still its LF value).
     {
         const double sr = 48000;
         Saturator s;
         s.prepare (sr, 256);
-        const Vec in = sine (sr, 500.0, 1.0, 0.25f);
+        const Vec in = sine (sr, 2000.0, 1.0, 0.25f);
         const Vec y = render (sr, in, makeParams (1e-4f, 0.0f));
         // cross-correlate the second half at fractional lags
         double best = -1e9, bestLag = 0;
@@ -209,12 +217,12 @@ static void testFilterDesign()
             double acc = 0;
             for (size_t i = 24000; i < 48000; ++i)
             {
-                const double ref = 0.25 * std::sin (2 * kPi * 500.0 * ((double) i - lag) / sr);
+                const double ref = 0.25 * std::sin (2 * kPi * 2000.0 * ((double) i - lag) / sr);
                 acc += ref * y[i];
             }
             if (acc > best) { best = acc; bestLag = lag; }
         }
-        check (std::abs (bestLag - s.getGroupDelaySamples()) < 0.15, "measured LF group delay == getGroupDelaySamples()",
+        check (std::abs (bestLag - s.getGroupDelaySamples()) < 0.1, "measured group delay == getGroupDelaySamples()",
                "measured %.2f, reported %.2f samples (stopband %.0f dB)", bestLag, s.getGroupDelaySamples(), s.getStopbandDb());
     }
 }
@@ -574,7 +582,7 @@ static void testStability()
         s.prepare (48000, 64);
         Vec L = sine (48000, 440, 1.0, 0.3f), R = L;
         L[1000] = std::numeric_limits<float>::quiet_NaN();
-        for (size_t i = 0; i < L.size(); i += 64) s.process (&L[i], &R[i], 64);
+        runBlocks (s, L, R, 64);
         bool ok = true;
         for (size_t i = 24000; i < L.size(); ++i) if (! std::isfinite (L[i])) ok = false;
         check (ok && rms (L, 24000, 48000) > 0.1, "recovers from a NaN input sample", "rms after %.3f", rms (L, 24000, 48000));
@@ -588,9 +596,9 @@ static void testStability()
         Vec Ln = noise (48000, 5.0, 0.3f), Rn = Ln, Ls (48000 * 5, 0.0f), Rs (48000 * 5, 0.0f);
         // silence after a loud signal is the classic denormal trap
         Vec warm = noise (48000, 1.0, 0.5f), warmR = warm;
-        for (size_t i = 0; i < warm.size(); i += 256) s.process (&warm[i], &warmR[i], 256);
-        const double tSil = timeIt ([&] { for (size_t i = 0; i < Ls.size(); i += 256) s.process (&Ls[i], &Rs[i], 256); });
-        const double tSig = timeIt ([&] { for (size_t i = 0; i < Ln.size(); i += 256) s.process (&Ln[i], &Rn[i], 256); });
+        runBlocks (s, warm, warmR, 256);
+        const double tSil = timeIt ([&] { runBlocks (s, Ls, Rs, 256); });
+        const double tSig = timeIt ([&] { runBlocks (s, Ln, Rn, 256); });
         check (tSil < 1.5 * tSig, "no denormal stall in silence after signal", "silence %.1f ms vs signal %.1f ms", tSil * 1e3, tSig * 1e3);
     }
 }
@@ -668,19 +676,19 @@ static void testReset()
     s.setParams (makeParams (1.0f, 2.0f, 1.0f, 1.0f, 0.7f));
     s.prepare (sr, 256);
     Vec L = noise (sr, 1.0, 0.8f), R = L;
-    for (size_t i = 0; i < L.size(); i += 256) s.process (&L[i], &R[i], 256);
+    runBlocks (s, L, R, 256);
     s.reset();
     Vec Z (4800, 0.0f), ZR = Z;
-    for (size_t i = 0; i < Z.size(); i += 256) s.process (&Z[i], &ZR[i], (int) std::min<size_t> (256, Z.size() - i));
+    runBlocks (s, Z, ZR, 256);
     check (peak (Z) < 1e-6 && peak (ZR) < 1e-6, "reset() clears state: silence in -> silence out", "peak %.2g", std::max (peak (Z), peak (ZR)));
 
     // determinism: same input after reset -> identical output
     const Vec in = noise (sr, 0.5, 0.4f, 9);
     Vec A = in, AR = in, B = in, BR = in;
     s.reset();
-    for (size_t i = 0; i < A.size(); i += 256) s.process (&A[i], &AR[i], (int) std::min<size_t> (256, A.size() - i));
+    runBlocks (s, A, AR, 256);
     s.reset();
-    for (size_t i = 0; i < B.size(); i += 256) s.process (&B[i], &BR[i], (int) std::min<size_t> (256, B.size() - i));
+    runBlocks (s, B, BR, 256);
     double diff = 0;
     for (size_t i = 0; i < A.size(); ++i) diff = std::max (diff, (double) std::abs (A[i] - B[i]));
     check (diff == 0.0, "reset() -> deterministic output", "max diff %.3g", diff);
@@ -692,8 +700,8 @@ static void testReset()
         s2.setParams (makeParams (0.7f, 1.3f, 0.2f, -0.4f, 0.8f));
         s1.prepare (sr, 1); s2.prepare (sr, 512);
         Vec X1 = in, X1R = in, X2 = in, X2R = in;
-        for (size_t i = 0; i < X1.size(); ++i) s1.process (&X1[i], &X1R[i], 1);
-        for (size_t i = 0; i < X2.size(); i += 512) s2.process (&X2[i], &X2R[i], (int) std::min<size_t> (512, X2.size() - i));
+        runBlocks (s1, X1, X1R, 1);
+        runBlocks (s2, X2, X2R, 512);
         double dd = 0;
         for (size_t i = 0; i < X1.size(); ++i) dd = std::max (dd, (double) std::abs (X1[i] - X2[i]));
         check (db (dd) < -60.0, "block-size independence (1 vs 512 samples)", "max diff %.1f dB", db (dd));
@@ -735,7 +743,7 @@ static void testCpu()
         s.setParams (c.p);
         s.prepare (sr, 256);
         Vec L = src, R = src;
-        const double t = timeIt ([&] { for (size_t i = 0; i < L.size(); i += 256) s.process (&L[i], &R[i], 256); });
+        const double t = timeIt ([&] { runBlocks (s, L, R, 256); });
         const double pct = 100.0 * t / seconds;
         std::printf ("    %-40s %.3f %% of one core\n", c.name, pct);
         worst = std::max (worst, pct);

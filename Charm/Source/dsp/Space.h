@@ -100,8 +100,9 @@ public:
             inc = 1.0 / grain;
             searchMax = std::max (1, (int) std::lround (0.012 * sampleRate));
             win = std::max (8, (int) std::lround (0.005 * sampleRate));
-            step = std::max (1, (int) std::lround (sampleRate / 24000.0));
+            step = std::max (1, (int) std::lround (sampleRate / 12000.0));
             ref.assign ((size_t) win, 0.0f);
+            lin.assign ((size_t) (searchMax + win + 1), 0.0f);
             buf.prepare ((int) std::ceil (grain * (kMaxRatio - 1.0) + kMargin + win + searchMax + 8.0));
             reset();
         }
@@ -140,48 +141,57 @@ public:
         }
 
         double grainSamples() const noexcept { return grain; }
+        /** At ratio 1 the output is the input delayed by this many samples (alignment is off at unison). */
+        int unityLatency() const noexcept { return (int) kMargin + win - 1; }
 
     private:
         /** Offset o in [0, searchMax] (samples, further into the past) for a head starting at delay `startDelay`,
             maximising sum x_other[m] x_new[m] / sqrt(sum x_new[m]^2) over a 5 ms window of the input that both
-            heads will read next. Coarse search on a ~24 kHz grid, then refined at full resolution. With r ~ 1
-            the splice drift |span| is tiny, so the range shrinks to it (ratio 1 stays perfectly transparent). */
+            heads will read next. Coarse search on a ~12 kHz grid, then refined at full resolution. With r ~ 1
+            the splice drift |span| is tiny, so the range shrinks to it (ratio 1 stays perfectly transparent).
+            Runs twice per grain and channel (~10k multiply-adds each). */
         double align (double startDelay, double otherDelay, double span) noexcept
         {
             const int range = std::min (searchMax, (int) std::abs (span));
             if (range < step) return 0.0;
             const int d0 = (int) std::lround (startDelay), dOther = (int) std::lround (otherDelay);
-            double refEnergy = 0.0;
+            // Linearise: lin[j] is the sample at delay d0 + range - j, so candidate o, tap m sits at lin[range - o + m].
+            for (int j = 0; j < range + win; ++j) lin[(size_t) j] = buf.readInt (d0 + range - j);
+            float refEnergy = 0.0f;
             for (int m = 0; m < win; ++m)
             {
                 ref[(size_t) m] = buf.readInt (dOther - m);
-                refEnergy += (double) ref[(size_t) m] * ref[(size_t) m];
+                refEnergy += ref[(size_t) m] * ref[(size_t) m];
             }
-            if (refEnergy < 1.0e-12) return 0.0;
-            auto score = [this, d0] (int o, int mStep)
+            if (refEnergy < 1.0e-12f) return 0.0;
+            auto score = [this, range] (int o, int mStep)
             {
-                double c = 0.0, e = 1.0e-12;
-                for (int m = 0; m < win; m += mStep)
+                const float* c = lin.data() + (range - o);
+                const float* r0 = ref.data();
+                float xc0 = 0, xc1 = 0, e0 = 1.0e-12f, e1 = 0;   // two independent chains (latency hiding)
+                int m = 0;
+                for (; m + mStep < win; m += 2 * mStep)
                 {
-                    const float v = buf.readInt (d0 + o - m);
-                    c += (double) v * ref[(size_t) m];
-                    e += (double) v * v;
+                    xc0 += c[m] * r0[m];                 e0 += c[m] * c[m];
+                    xc1 += c[m + mStep] * r0[m + mStep]; e1 += c[m + mStep] * c[m + mStep];
                 }
-                return c / std::sqrt (e);
+                for (; m < win; m += mStep) { xc0 += c[m] * r0[m]; e0 += c[m] * c[m]; }
+                return (xc0 + xc1) / std::sqrt (e0 + e1);
             };
             int best = 0;
-            double bestScore = -1.0e30;
+            float bestScore = -1.0e30f;
             for (int o = 0; o <= range; o += step)
             {
-                const double sc = score (o, step);
+                const float sc = score (o, step);
                 if (sc > bestScore) { bestScore = sc; best = o; }
             }
+            const int fineStep = std::max (1, step / 4);
             const int lo = std::max (0, best - step + 1), hi = std::min (range, best + step - 1);
-            bestScore = -1.0e30;
+            bestScore = -1.0e30f;
             int fine = best;
             for (int o = lo; o <= hi; ++o)
             {
-                const double sc = score (o, 1);
+                const float sc = score (o, fineStep);
                 if (sc > bestScore) { bestScore = sc; fine = o; }
             }
             return (double) fine;
@@ -197,11 +207,11 @@ public:
             return s * s;
         }
         FracDelay buf;
-        std::vector<float> ref;
+        std::vector<float> ref, lin;
         double grain = 3840.0, inc = 1.0 / 3840.0, p = 0.0;
         double off[2] { 0.0, 0.0 };
         bool restart[2] { false, false };
-        int searchMax = 576, win = 240, step = 2;
+        int searchMax = 576, win = 240, step = 4;
     };
 
     //==================================================================================================
@@ -241,6 +251,8 @@ public:
         shAtk = std::exp (-1.0f / (0.002f * sr));
         outAtk = std::exp (-1.0f / (0.005f * sr));
         outRel = std::exp (-1.0f / (0.400f * sr));
+        guardDown = 1.0f / (0.010f * sr);
+        guardUp = 1.0f / (0.300f * sr);
         shRel = std::exp (-1.0f / (0.300f * sr));
         xfadeInc = 1.0f / std::max (1.0f, kPreXfadeSec * sr);
 
@@ -261,6 +273,7 @@ public:
         shLpL.reset(); shLpR.reset(); shHpL.reset(); shHpR.reset();
         shimRetL = shimRetR = 0.0f;
         shEnv = outEnv = 0.0f;
+        guard = 1.0f;
         for (int i = 0; i < kLines; ++i)
         {
             lp[i] = 0.0f;
@@ -342,12 +355,16 @@ private:
         float process (float x, float g) noexcept
         {
             const float v = buf[(size_t) ((write - delay + size) & mask)];
-            const float w = sanitize (x + g * v);
+            const float w = flush (x + g * v);
             buf[(size_t) write] = w;
             write = (write + 1) & mask;
             return v - g * w;     // H(z) = (z^-D - g) / (1 - g z^-D), |H| == 1, mean group delay D
         }
     };
+
+    /** Cheaper sanitize for recursive states fed by already-sanitised input: flushes |v| < 1e-25 (denormal
+        guard) and NaN (comparison is false) to 0 with a branch-free compare. */
+    static float flush (float v) noexcept { return std::abs (v) > 1.0e-25f ? v : 0.0f; }
 
     static float safe (float v, float lo, float hi, float def) noexcept
     {
@@ -555,7 +572,7 @@ private:
                 gaCur[i] += gaInc[i];
                 bCur[i] += bInc[i];
                 y[i] = lines[i].read (dCur[i]);
-                lp[i] = sanitize (gaCur[i] * y[i] + bCur[i] * lp[i]);
+                lp[i] = flush (gaCur[i] * y[i] + bCur[i] * lp[i]);
                 sum += lp[i];
             }
             // Feedback matrix A = P H with H = I - (2/N) 1 1^T (Householder) and P the cyclic permutation
@@ -605,12 +622,17 @@ private:
             {
                 ratioCur += ratioInc;
                 shgCur += shgInc;
-                // Loop-gain guard: the wet output's peak envelope (5 ms attack, 400 ms release) above
-                // kShimmerCeiling scales the feedback down, so even a near-unison interval at decay 20 s
-                // (loop gain > 1 at the tank's modes) settles at a sane level instead of howling up.
+                // Loop-gain guard (integrating AGC): while the wet output's peak envelope (5 ms attack, 400 ms
+                // release) is above kShimmerCeiling the feedback gain is pulled down (time constant 10 ms per
+                // unit of overshoot), below it recovers in ~300 ms. A proportional limiter is not enough here:
+                // at unison the shimmer loop can lock onto a tank mode whose gain is in the hundreds, so only an
+                // integrator drives the loop back to unity gain at a bounded level. Normal program never
+                // reaches the ceiling, so the guard is inaudible unless the loop runs away.
                 const float opk = std::max (std::abs (wl), std::abs (wr));
                 outEnv = sanitize (opk > outEnv ? opk + (outEnv - opk) * outAtk : opk + (outEnv - opk) * outRel);
-                const float guard = outEnv > kShimmerCeiling ? kShimmerCeiling / outEnv : 1.0f;
+                const float over = outEnv * (1.0f / kShimmerCeiling) - 1.0f;
+                if (over > 0.0f) guard = std::max (0.0f, guard - guard * std::min (1.0f, over * guardDown));
+                else             guard += (1.0f - guard) * guardUp;
                 const float zl = shHpL.process (shiftL.process (sl, ratioCur)) * (shgCur * guard);
                 const float zr = shHpR.process (shiftR.process (sr2, ratioCur)) * (shgCur * guard);
                 // Soft limiter on the return: peak envelope (2 ms attack, 300 ms release) holds the return
@@ -668,13 +690,13 @@ private:
     static constexpr float kTapFracR[kLines] = { 0.31f, 0.67f, 0.23f, 0.79f, 0.47f, 0.19f, 0.59f, 0.43f };
     static constexpr float kInNorm = 0.35355339f;     // 1/sqrt(8)
     static constexpr float kOutNorm = 0.25f;          // 1/sqrt(16 taps per channel)
-    static constexpr float kOutCal = 1.5f;            // ~ -1.5 dB noise gain at the defaults
+    static constexpr float kOutCal = 1.9f;            // ~ -1.5 dB noise gain at the defaults
     static constexpr float kDampRefHz = 6000.0f;
     static constexpr float kMinHfLoss = 0.0158f;      // at most -18 dB extra HF loss per pass
     static constexpr float kShimmerFeedback = 0.6f;
     static constexpr float kShimmerThreshold = 0.25f;
     static constexpr float kShimmerClip = 0.6f;
-    static constexpr float kShimmerCeiling = 0.8f;    // wet peak level above which shimmer feedback backs off
+    static constexpr float kShimmerCeiling = 1.5f;    // wet peak level above which shimmer feedback backs off
     static constexpr float kPreXfadeSec = 0.04f;
 
     struct Smoothed
@@ -715,7 +737,7 @@ private:
     Biquad shLpL, shLpR, shHpL, shHpR;
     float shLpHz = 10000.0f;
     float shimRetL = 0.0f, shimRetR = 0.0f, shEnv = 0.0f, shAtk = 0.9f, shRel = 0.999f;
-    float outEnv = 0.0f, outAtk = 0.99f, outRel = 0.9999f;
+    float outEnv = 0.0f, outAtk = 0.99f, outRel = 0.9999f, guard = 1.0f, guardDown = 0.002f, guardUp = 0.0001f;
     bool shimOn = false;
 
     float ogCur = 1, ogInc = 0, ogTgt = 1;

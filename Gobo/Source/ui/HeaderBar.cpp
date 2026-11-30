@@ -6,7 +6,6 @@ namespace
     juce::String utf8 (const char* s) { return juce::String (juce::CharPointer_UTF8 (s)); }
     juce::String midDot()             { return utf8 ("\xc2\xb7"); }       // ·
     juce::String minusSign()          { return utf8 ("\xe2\x88\x92"); }   // −
-    juce::String rightArrow()         { return utf8 ("\xe2\x86\x92"); }   // →
     juce::String ellipsis()           { return utf8 ("\xe2\x80\xa6"); }   // …
 
     float textWidth (const juce::Font& f, const juce::String& s)
@@ -244,8 +243,8 @@ public:
         g.strokePath (chevron, juce::PathStrokeType (1.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
         // name, centred; an edited preset gets a dim asterisk
-        const auto area = r.withTrimmedLeft (18).toFloat();
-        const auto font = theme::ui (12.5f);
+        const auto area = r.withTrimmedLeft (6).toFloat();
+        const auto font = theme::ui (12.0f);
         const juce::String marker = edited ? " *" : "";
         const float markerW = edited ? textWidth (font, marker) : 0.0f;
         const float nameW = juce::jmin (textWidth (font, presetText), area.getWidth() - markerW);
@@ -367,9 +366,10 @@ private:
 
 //==============================================================================
 /**
-    Reference status pill: LED + "REFERENCE · Stereo→Dual · −14.2 dBFS".
-    The level has meter ballistics (instant rise, ~24 dB/s fall) and its text is
-    refreshed at ~6 Hz so it stays readable.
+    Reference status pill: LED + "REFERENCE · Stereo → Dual · −14.2 dBFS".
+    The mode is "what the sidechain carries → what GOBO models"; the arrow is drawn as a
+    vector so it never depends on a fallback font. The level has meter ballistics
+    (instant rise, ~24 dB/s fall) and its text refreshes at ~6 Hz so it stays readable.
 */
 class HeaderBar::ReferenceChip final : public juce::Component,
                                        public juce::SettableTooltipClient
@@ -381,17 +381,20 @@ public:
         updateDescription();
     }
 
-    void update (bool isConnected, bool isActive, const juce::String& modeText, float levelDb, const juce::String& gateText)
+    /** modeTo is empty when there is nothing to map (a mono sidechain is simply "Mono"). */
+    void update (bool isConnected, bool isActive, const juce::String& modeFrom, const juce::String& modeTo,
+                 float levelDb, const juce::String& gateText)
     {
         const float lvl = std::isfinite (levelDb) ? juce::jlimit (-120.0f, 12.0f, levelDb) : -120.0f;
         shownLevel = lvl > shownLevel ? lvl : juce::jmax (lvl, shownLevel - 0.8f);
 
         bool changed = false;
-        if (isConnected != connected || isActive != active || modeText != mode || gateText != gate)
+        if (isConnected != connected || isActive != active || modeFrom != from || modeTo != to || gateText != gate)
         {
             connected = isConnected;
             active = isActive;
-            mode = modeText;
+            from = modeFrom;
+            to = modeTo;
             gate = gateText;
             updateTooltip();
             changed = true;
@@ -441,40 +444,57 @@ public:
         x += 6.0f + 8.0f;
 
         const float right = r.getRight() - 12.0f;
-        auto drawPart = [&] (const juce::String& s, const juce::Font& f, juce::Colour c, bool fitRemaining)
+        auto drawPart = [&] (const juce::String& s, const juce::Font& f, juce::Colour c)
         {
-            const float w = fitRemaining ? juce::jmax (0.0f, right - x) : juce::jmin (textWidth (f, s), right - x);
+            const float w = juce::jmax (0.0f, juce::jmin (textWidth (f, s), right - x));
             g.setFont (f);
             g.setColour (c);
             g.drawText (s, juce::Rectangle<float> (x, r.getY(), w + 1.0f, r.getHeight()), juce::Justification::centredLeft, true);
             x += w;
         };
+
+        const auto textFont = theme::ui (11.5f);
         const auto sep = " " + midDot() + " ";
 
         if (! connected)
         {
-            drawPart ("NO REFERENCE", labelFont(), theme::warn, false);
-            drawPart (sep + "sidechain empty", theme::ui (11.5f), theme::textDim, true);
+            drawPart ("NO REFERENCE", labelFont(), theme::warn);
+            drawPart (sep + "sidechain empty", textFont, theme::textDim);
             return;
         }
 
         const auto valueFont = theme::mono (11.5f);
-        const float levelW = textWidth (valueFont, level);
-        const float sepW = textWidth (theme::ui (11.5f), sep);
+        drawPart ("REFERENCE", labelFont(), theme::textDim);
+        drawPart (sep, textFont, theme::textFaint);
 
-        drawPart ("REFERENCE", labelFont(), theme::textDim, false);
-        drawPart (sep, theme::ui (11.5f), theme::textFaint, false);
+        // "Stereo → Dual"; when room is short, only what GOBO models is shown
+        constexpr float arrowW = 16.0f;   // 4 px air, 8 px arrow, 4 px air
+        const float room = right - x - textWidth (textFont, sep) - textWidth (valueFont, level);
+        const bool mapped = to.isNotEmpty();
+        const bool full = ! mapped || textWidth (textFont, from) + arrowW + textWidth (textFont, to) <= room;
 
-        // the mode gives way (ellipsis) before the level does
-        const float modeRoom = right - x - sepW - levelW;
-        g.setFont (theme::ui (11.5f));
-        g.setColour (theme::text);
-        const float modeW = juce::jmax (0.0f, juce::jmin (textWidth (theme::ui (11.5f), mode), modeRoom));
-        g.drawText (mode, juce::Rectangle<float> (x, r.getY(), modeW + 1.0f, r.getHeight()), juce::Justification::centredLeft, true);
-        x += modeW;
+        if (mapped && full)
+        {
+            drawPart (from, textFont, theme::text);
+            const float cy = r.getCentreY() + 0.5f;
+            juce::Path arrow;
+            arrow.startNewSubPath (x + 4.0f, cy);
+            arrow.lineTo (x + 12.0f, cy);
+            arrow.startNewSubPath (x + 9.0f, cy - 3.0f);
+            arrow.lineTo (x + 12.0f, cy);
+            arrow.lineTo (x + 9.0f, cy + 3.0f);
+            g.setColour (theme::textDim);
+            g.strokePath (arrow, juce::PathStrokeType (1.1f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            x += arrowW;
+            drawPart (to, textFont, theme::text);
+        }
+        else
+        {
+            drawPart (mapped ? to : from, textFont, theme::text);
+        }
 
-        drawPart (sep, theme::ui (11.5f), theme::textFaint, false);
-        drawPart (level, valueFont, active ? theme::text : theme::textDim, false);
+        drawPart (sep, textFont, theme::textFaint);
+        drawPart (level, valueFont, active ? theme::text : theme::textDim);
     }
 
     std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
@@ -489,10 +509,10 @@ private:
             setTooltip ("NO REFERENCE\nThe sidechain carries no channels. Send the bleed source (beat, click, other mic) "
                         "to GOBO's sidechain, unprocessed and exactly as played.");
         else if (active)
-            setTooltip ("Reference: " + mode + "\nThe reference is above the Ref gate (" + gate
+            setTooltip ("Reference: " + modeWords() + "\nThe reference is above the Ref gate (" + gate
                         + "), so GOBO keeps learning the path.");
         else
-            setTooltip ("Reference: " + mode + "\nBelow the Ref gate (" + gate
+            setTooltip ("Reference: " + modeWords() + "\nBelow the Ref gate (" + gate
                         + "): adaptation pauses and the learned path is kept.");
     }
 
@@ -501,11 +521,17 @@ private:
         if (! connected)
             setDescription ("No reference: the sidechain is not connected");
         else
-            setDescription (mode + ", " + level + (active ? ", active" : ", below the gate"));
+            setDescription (modeWords() + ", " + level + (active ? ", active" : ", below the gate"));
+    }
+
+    /** "Stereo sidechain, modelled as Dual" */
+    juce::String modeWords() const
+    {
+        return to.isEmpty() ? from + " sidechain" : from + " sidechain, modelled as " + to;
     }
 
     bool connected = false, active = false;
-    juce::String mode, level, gate;
+    juce::String from, to, level, gate;
     float shownLevel = -120.0f;
     int textTick = 0;
 };
@@ -638,7 +664,7 @@ void HeaderBar::resized()
 
     // Left: preset browser, A|B + copy, undo / redo
     int x = separatorX + 12;
-    presetBox = { x, y, 216, ctrlH };
+    presetBox = { x, y, 222, ctrlH };
     auto box = presetBox;
     prevButton->setBounds (box.removeFromLeft (24));
     nextButton->setBounds (box.removeFromRight (24));
@@ -692,11 +718,17 @@ void HeaderBar::setTelemetry (const GoboTelemetry& t)
 
     // Reference: what the sidechain carries, and what GOBO does with it
     const int scChannels = processor.getChannelCountOfBus (true, 1);
-    juce::String mode;
-    if (scChannels == 1)       mode = "Mono";
-    else if (scChannels >= 2)  mode = "Stereo" + rightArrow() + (t.refModeInEffect == 1 ? "Dual" : "Mono");
-    else                       mode = t.refModeInEffect == 1 ? "Dual" : "Mono";
-    refChip->update (t.refConnected, t.refActive, mode, t.refLevelDb,
+    juce::String from, to;
+    if (scChannels >= 2)
+    {
+        from = "Stereo";
+        to = t.refModeInEffect == 1 ? "Dual" : "Mono";
+    }
+    else
+    {
+        from = scChannels == 1 || t.refModeInEffect != 1 ? "Mono" : "Dual";
+    }
+    refChip->update (t.refConnected, t.refActive, from, to, t.refLevelDb,
                      refGateParam != nullptr ? refGateParam->getCurrentValueAsText() : juce::String());
 
     // Latency: the engine's figure once audio runs, the processor's before that

@@ -522,12 +522,11 @@ void TimelineView::renderColumn (juce::Image::BitmapData& data, int x, const His
         return;
     }
 
-    computeLeak (h, column - 1, leakPrev);
+    // A neighbour that is not held (scrolled out, or not arrived yet) counts as equal: no edge
+    // against it. The next column's arrival redraws this one with its real right-hand edge.
     computeLeak (h, column, leakCur);
-    if (column + 1 < h.total)
-        computeLeak (h, column + 1, leakNext);
-    else
-        leakNext = leakCur;   // the next column has not arrived yet: its edge is drawn when it does
+    if (h.holds (column - 1)) computeLeak (h, column - 1, leakPrev); else leakPrev = leakCur;
+    if (h.holds (column + 1)) computeLeak (h, column + 1, leakNext); else leakNext = leakCur;
 
     const float* bleedBands = h.bleedAt (h.slotOf (column));
     constexpr float span = kBleedTopDb - kBleedFloorDb;
