@@ -1195,7 +1195,7 @@ void row (const Result& res)
                      f.noiseBurstsPerSecond);
         std::printf ("        layering: coherence %.2f (%.0f %% of frames) sub-bass %.1f dB top %.1f dB -> %.2f | transients %.2f/s\n", f.upperCoherence,
                      100.0 * f.coherenceFrames, f.subBassDb, f.upperShareDb, r.layering, f.presenceTransientsPerSecond);
-        std::printf ("        new: top-only transients %.2f/s\n", f.topOnlyTransientsPerSecond);
+        std::printf ("        new: top-only transients %.2f/s postAttack %.1f dB upOn %.2f\n", f.topOnlyTransientsPerSecond, f.postAttackDb, f.upperOnsetShare);
         std::printf ("        p:");
         for (int c = 0; c < Analyzer::kNumClasses; ++c) std::printf (" %.2f", r.classScores[c]);
         std::printf ("  atypicality %.2f\n", r.atypicality);
