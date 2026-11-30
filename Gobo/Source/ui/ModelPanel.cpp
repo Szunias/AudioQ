@@ -313,8 +313,9 @@ ModelPanel::ModelPanel (GoboAudioProcessor& p)
     learnButton->onClick = [this] { processor.startLearn(); };
 
     holdButton.setToggleable (true);
-    holdButton.setColour (juce::TextButton::buttonOnColourId, theme::cyan);
-    holdButton.setColour (juce::TextButton::textColourOnId, theme::plotBg);
+    // engaged: a lit key (dim cyan face, cyan legend) rather than a solid slab; the state lamp above says HOLD too
+    holdButton.setColour (juce::TextButton::buttonOnColourId, theme::cyan.interpolatedWith (theme::raised, 0.8f));
+    holdButton.setColour (juce::TextButton::textColourOnId, theme::cyan);
     setUp (holdButton, "HOLD", "Hold", "Freeze the learned path: steady removal, no adaptation. Off returns to continuous tracking.");
     holdButton.onClick = [this] { processor.setHold (! holdEngaged); };
 

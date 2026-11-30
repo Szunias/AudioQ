@@ -429,7 +429,7 @@ public:
     void paint (juce::Graphics& g) override
     {
         const auto r = getLocalBounds().toFloat().reduced (0.5f);
-        const float corner = r.getHeight() * 0.5f;
+        const float corner = 4.0f;   // the same corners as every other control
         g.setColour (theme::raised);
         g.fillRoundedRectangle (r, corner);
         g.setColour (connected ? theme::hairline : theme::warn);
