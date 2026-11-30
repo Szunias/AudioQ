@@ -45,6 +45,14 @@
 //   families; the r4:: family's first run was blind and found more of the same weakness (loops whose hats put one
 //   partial into the analysis band: confident "full mix"; a kick + ride and a loop under e-piano chords: "bass"), so
 //   the rules were extended on it - it validates them now, its blind result is recorded at the round-4 checks.
+//   Round 5 added the r5:: family (after the round-4 verifier's summary: a bright picked bass called keys, a combo organ's
+//   chords and chops called guitar, tom / rim grooves and a kick under ringing hats called "full mix" or unsure, a reggae mix
+//   with a loud bass called keys), with its own synthesis again: modal strings (picked basses; guitar skank chops, strums and
+//   funk chops as guards), a PolyBLEP transistor organ and a two-rank reed organ (held chords, off-beat chops, stabs),
+//   modal membranes with falling pitch, wood rims, struck plates, and a one-drop reggae arrangement with its bass 4 .. 8 dB
+//   up. It was written after the round-5 rules, so it validates them; its first full run (generator fixes since: the guitar
+//   body resonances were 30x too strong, a mute that faded every partial alike, a rim without the stick's crack) is recorded
+//   at the round-5 checks, and the variants it found that the rules do not fix are printed with the known limits.
 // Every item has an expected class and a set of acceptable answers (e.g. a drums + bass loop may be
 // "drums" or "full mix"; an FM electric piano may be "keys" or "guitar"; an arrangement without a drum kit
 // whose voice / bass is 12 dB above the rest - 94 % of the energy - may be called that stem). Product rules:
@@ -58,7 +66,8 @@
 // sub-bass under the voice (-> full mix), a bright pick bass or a guitar lead can land on full mix, a bright
 // picked or slap bass can read as percussive keys (0.55 .. 0.6) and low piano octaves as bass (0.5 .. 0.6).
 // Printed but not scored (see "known limits"): hand percussion (full mix), an organ playing its own pedal bass,
-// a bright picked bass 6 dB over a house kit whose every hat lands on a bass note (bass, through a limiter).
+// a bright picked bass 6 dB over a house kit whose every hat lands on a bass note (bass, through a limiter); round 5:
+// a mastered tom / rim groove and hand toms (full mix), sixteenth-note funk chops (full mix).
 
 #include "Analyzer.h"
 #include "TestKit.h"
