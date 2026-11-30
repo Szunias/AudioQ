@@ -6,24 +6,18 @@ namespace
 {
     constexpr float kPi     = juce::MathConstants<float>::pi;
     constexpr float kTwoPi  = juce::MathConstants<float>::twoPi;
-    constexpr float kHalfPi = juce::MathConstants<float>::halfPi;
 
-    // geometry (design units)
+    // geometry (design units): a printed scale around an LED segment ring around a knurled cap
     constexpr float kStartAngle = -0.75f * kPi;    // 7:30, angles are clockwise from 12 o'clock
     constexpr float kSweep      = 1.5f * kPi;      // 270 degrees
-    constexpr float kTrackR     = 120.0f;          // track centre line (ring ~248 units across)
-    constexpr float kTrackW     = 8.0f;
-    constexpr float kDiscR      = 100.0f;
-    constexpr float kOrbitR     = 108.0f;          // tempo dots run between disc and track
-    constexpr float kAuraBase   = 128.5f;          // aura starts just outside the ring
-    constexpr float kAuraExtent = 36.0f;
-    constexpr float kRippleA    = 6.0f, kRippleB = 12.0f;
-    constexpr float kAuraMax    = 177.0f;
-    constexpr float kGrabRadius = kTrackR + 18.0f;
-    constexpr float kBloomTight = 3.5f, kBloomWide = 11.0f;            // blur sigmas
-    constexpr float kBloomOuter = kTrackR + 40.0f;                    // bloom plane radius
-    constexpr int   kContourStep = 2;                                    // aura contour: every 2nd bin (128 points)
-    constexpr int   kRippleStep = 4;                                     // ripples: 64 points
+    constexpr float kSegInner   = 111.0f, kSegOuter = 125.0f, kSegWidth = 4.2f;
+    constexpr float kTickInner  = 130.0f, kTickOuter = 135.0f;   // printed major ticks (every 10)
+    constexpr float kNumeralR   = 145.0f;                        // printed numerals 0..10
+    constexpr float kDiscR      = 98.0f;           // cap
+    constexpr float kFaceR      = 88.0f;           // flat top inside the knurled skirt
+    constexpr float kFocusR     = kTickOuter + 3.0f;
+    constexpr float kDirtyR     = kSegOuter + 3.0f;   // everything that moves with the value
+    constexpr float kGrabRadius = kSegOuter + 14.0f;
 
     // interaction
     constexpr float kDragPixelsFullRange = 260.0f;
@@ -32,53 +26,11 @@ namespace
     const char* const kMagicID   = "MAGIC";
     const char* const kFlavourID = "FLAVOUR";
 
-    float smoothstep (float e0, float e1, float x) noexcept
-    {
-        const float t = juce::jlimit (0.0f, 1.0f, (x - e0) / (e1 - e0));
-        return t * t * (3.0f - 2.0f * t);
-    }
-
-    float onePole (float dt, float tau) noexcept   { return 1.0f - std::exp (-dt / tau); }
-
     float wrapPi (float a) noexcept
     {
         while (a > kPi)  a -= kTwoPi;
         while (a < -kPi) a += kTwoPi;
         return a;
-    }
-
-    int colourDistance (juce::Colour a, juce::Colour b) noexcept
-    {
-        return std::abs ((int) a.getRed()   - (int) b.getRed())
-             + std::abs ((int) a.getGreen() - (int) b.getGreen())
-             + std::abs ((int) a.getBlue()  - (int) b.getBlue())
-             + std::abs ((int) a.getAlpha() - (int) b.getAlpha());
-    }
-
-    /** A light-weight face for the big number, from the first family that has one; else the default sans. */
-    juce::Font makeLightFont (float height)
-    {
-        static const std::pair<juce::String, juce::String> face = []
-        {
-            const auto families = juce::Font::findAllTypefaceNames();
-            for (const char* name : { "Inter", "Inter Display", "SF Pro Display", "Helvetica Neue", "Segoe UI",
-                                      "Avenir Next", "Roboto", "Open Sans", "Source Sans Pro", "Noto Sans" })
-            {
-                if (! families.contains (name))
-                    continue;
-
-                const auto styles = juce::Font::findAllTypefaceStyles (name);
-                for (const char* style : { "Light", "Extra Light", "ExtraLight", "Thin" })
-                    if (styles.contains (style))
-                        return std::make_pair (juce::String (name), juce::String (style));
-            }
-            return std::make_pair (juce::String(), juce::String());
-        }();
-
-        if (face.first.isEmpty())
-            return Theme::font (height);
-
-        return juce::Font (juce::FontOptions (face.first, face.second, height));
     }
 
     /** Lays out a single line centred on (cx, y): vertically on the ink centre, or on the baseline. */
@@ -167,22 +119,9 @@ namespace
             }
         }
     }
-
-    /** In-place circular binomial (1 4 6 4 1) smoothing. */
-    template <size_t N>
-    void smoothCircular (std::array<float, N>& x, std::array<float, N>& tmp) noexcept
-    {
-        constexpr int n = (int) N;
-        for (int k = 0; k < n; ++k)
-        {
-            // N (not the local n) inside the lambda: MSVC does not treat a constexpr local as capture-free here
-            const auto at = [&x] (int i) { return x[(size_t) ((i + (int) N) % (int) N)]; };
-            tmp[(size_t) k] = (at (k - 2) + 4.0f * at (k - 1) + 6.0f * at (k) + 4.0f * at (k + 1) + at (k + 2)) * (1.0f / 16.0f);
-        }
-        x = tmp;
-    }
 }
 
+//==============================================================================
 //==============================================================================
 class MagicKnob::ValueInterface : public juce::AccessibilityValueInterface
 {
@@ -213,28 +152,10 @@ MagicKnob::MagicKnob (juce::AudioProcessorValueTreeState& state)
     setTooltip ("MAGIC - turn it up for more of the selected flavour.\n"
                 "Drag up/down or around the ring. Hold Shift for fine moves, double-click to reset.");
 
-    for (int k = 0; k < kAuraPoints; ++k)
-    {
-        const float a = kTwoPi * (float) k / (float) kAuraPoints;
-        unitX[(size_t) k] = std::sin (a);
-        unitY[(size_t) k] = -std::cos (a);
-    }
-
-    // gradients are mutated in place every frame (no allocation in paint)
-    for (auto* grad : { &arcGradient, &headGlow, &trailGradient })
-    {
-        grad->addColour (0.0, juce::Colours::white);
-        grad->addColour (1.0, juce::Colours::white);
-    }
-    headGlow.isRadial = true;
-
-    numberFont  = makeLightFont (60.0f);
-    captionFont = Theme::font (9.5f, true).withExtraKerningFactor (0.32f);
+    numberFont  = Theme::font (46.0f);
+    captionFont = Theme::caps (8.5f, 0.22f);
     nameFont    = Theme::font (13.0f, true).withExtraKerningFactor (0.02f);
-    taglineFont = Theme::font (10.5f);
-
-    for (auto* p : { &auraPath, &auraFill, &rippleA, &rippleB })
-        p->preallocateSpace (kAuraPoints * 5 + 32);
+    chainFont   = Theme::caps (7.5f, 0.06f);
 
     magicParam = apvts.getParameter (kMagicID);
     flavourValue = apvts.getRawParameterValue (kFlavourID);
@@ -270,7 +191,7 @@ void MagicKnob::parameterChanged (float newValue)
 
     value = v;
     rebuildText();
-    repaintKnob (kTrackR + 40.0f);
+    repaintKnob (kDirtyR);
 
     if (auto* h = getAccessibilityHandler())
         h->notifyAccessibilityEvent (juce::AccessibilityEvent::valueChanged);
@@ -363,14 +284,22 @@ void MagicKnob::resized()
 {
     centre = getLocalBounds().toFloat().getCentre();
 
-    trackPath.clear();
-    trackPath.addCentredArc (centre.x, centre.y, kTrackR, kTrackR, 0.0f, kStartAngle, kStartAngle + kSweep, true);
+    // one rotated, rounded bar per LED segment (filled every paint, so built once here)
+    const float mid = 0.5f * (kSegInner + kSegOuter), len = kSegOuter - kSegInner;
+    for (int i = 0; i < kSegments; ++i)
+    {
+        auto& p = segments[(size_t) i];
+        p.clear();
+        p.addRoundedRectangle (-kSegWidth * 0.5f, -mid - len * 0.5f, kSegWidth, len, 1.2f);
+        p.applyTransform (juce::AffineTransform::rotation (kStartAngle + kSweep * (float) i / (float) (kSegments - 1))
+                                                .translated (centre.x, centre.y));
+    }
 
-    layoutLine (captionText, captionFont, "MAGIC", centre.x, centre.y - 43.0f, true);
+    layoutLine (captionText, captionFont, "MAGIC", centre.x, centre.y - 42.0f, true);
     shownNumber = shownFlavour = -1;
     rebuildText();
 
-    cacheScale = 0.0f;   // forces the cached layers to be rebuilt
+    cacheScale = 0.0f;   // forces the cached plate to be rebuilt
 }
 
 bool MagicKnob::hitTest (int x, int y)
@@ -480,13 +409,13 @@ bool MagicKnob::keyPressed (const juce::KeyPress& key)
 void MagicKnob::focusGained (FocusChangeType cause)
 {
     showFocusRing = (cause == focusChangedByTabKey);
-    repaintKnob (kTrackR + 14.0f);
+    repaintKnob (kFocusR + 2.0f);
 }
 
 void MagicKnob::focusLost (FocusChangeType)
 {
     showFocusRing = false;
-    repaintKnob (kTrackR + 14.0f);
+    repaintKnob (kFocusR + 2.0f);
 }
 
 std::unique_ptr<juce::AccessibilityHandler> MagicKnob::createAccessibilityHandler()
@@ -500,235 +429,22 @@ std::unique_ptr<juce::AccessibilityHandler> MagicKnob::createAccessibilityHandle
 //==============================================================================
 // feeding
 
-void MagicKnob::setAccent (juce::Colour newPrimary, juce::Colour newSecondary)
+void MagicKnob::syncFlavour()
 {
-    if (colourDistance (newPrimary, primary) + colourDistance (newSecondary, secondary) < 2)
-        return;
-
-    primary = newPrimary;
-    secondary = newSecondary;
-    repaintKnob (juce::jmax (kAuraBase + auraMaxOffset + kRippleB + 4.0f, kTrackR + 40.0f));
-}
-
-void MagicKnob::setVisuals (const charm::CharmTelemetry& t, const float* wet, const float* /*dry*/, int n)
-{
-    const double now = juce::Time::getMillisecondCounterHiRes();
-    float dt = lastFrameMs > 0.0 ? (float) ((now - lastFrameMs) * 0.001) : (1.0f / 60.0f);
-    lastFrameMs = now;
-    dt = juce::jlimit (1.0f / 240.0f, 0.1f, dt);
-
-    if (wet == nullptr)
-        n = 0;
-    n = juce::jmax (0, n);
-
     // the flavour name follows the parameter (immediate, even when audio is not running)
-    if (flavourValue != nullptr)
+    if (flavourValue == nullptr)
+        return;
+    const int f = juce::jlimit (0, (int) charm::numFlavours - 1, juce::roundToInt (flavourValue->load()));
+    if (f != shownFlavour)
     {
-        const int f = juce::jlimit (0, (int) charm::numFlavours - 1, juce::roundToInt (flavourValue->load()));
-        if (f != shownFlavour)
-        {
-            rebuildText();
-            repaintKnob (kDiscR);
-        }
+        rebuildText();
+        repaintKnob (kDiscR);
     }
-
-    // engagement: everything alive fades out towards MAGIC 0
-    const float presenceTarget = smoothstep (0.0f, 0.06f, value);
-    presence += (presenceTarget - presence) * onePole (dt, 0.12f);
-    if (presenceTarget <= 0.0f && presence < 1.0e-3f)
-        presence = 0.0f;
-
-    // wet energy (smoothed RMS, fast attack / slow release)
-    double sumSq = 0.0;
-    for (int i = 0; i < n; ++i)
-        if (std::isfinite (wet[i]))
-            sumSq += (double) wet[i] * (double) wet[i];
-    const float rms = n > 0 ? (float) std::sqrt (sumSq / (double) n) : 0.0f;
-    const float db = juce::Decibels::gainToDecibels (rms, -100.0f);
-    const float energyTarget = juce::jlimit (0.0f, 1.0f, (db + 54.0f) / 48.0f);
-    energy += (energyTarget - energy) * onePole (dt, energyTarget > energy ? 0.05f : 0.4f);
-
-    activity   += (juce::jlimit (0.0f, 1.0f, juce::jmax (t.echo, t.space)) - activity) * onePole (dt, 0.25f);
-    echoAmount += (juce::jlimit (0.0f, 1.0f, t.echo) - echoAmount) * onePole (dt, 0.25f);
-
-    const float throwTarget = juce::jlimit (0.0f, 1.0f, t.throwAmount);
-    throwLevel += (throwTarget - throwLevel) * onePole (dt, throwTarget > throwLevel ? 0.03f : 0.35f);
-    if (throwTarget <= 0.0f && throwLevel < 2.0e-3f)
-        throwLevel = 0.0f;
-
-    rotation = std::fmod (rotation + dt * 0.16f, kTwoPi);
-
-    updateAura (t, wet, n, dt);
-
-    // beat-locked orbit: unwrap the per-beat phase and follow it with a short glide
-    {
-        const float raw = juce::jlimit (0.0f, 1.0f, t.motionPhase);
-        if (! phaseInitialised)
-        {
-            lastRawPhase = raw;
-            beatsUnwrapped = beatsShown = raw;
-            phaseInitialised = true;
-        }
-        float d = raw - lastRawPhase;
-        if (d < -0.5f) d += 1.0f;
-        if (d >  0.5f) d -= 1.0f;
-        lastRawPhase = raw;
-        beatsUnwrapped += d;
-        beatsShown += (beatsUnwrapped - beatsShown) * onePole (dt, 0.025f);
-
-        if (beatsUnwrapped > 4096.0f)   // keep the floats precise
-        {
-            beatsUnwrapped -= 4096.0f;
-            beatsShown -= 4096.0f;
-        }
-    }
-
-    const float dotsTarget = smoothstep (0.02f, 0.07f, value) * (0.45f + 0.55f * juce::jlimit (0.0f, 1.0f, t.motion));
-    dotsAlpha += (dotsTarget - dotsAlpha) * onePole (dt, 0.15f);
-    if (dotsTarget <= 0.0f && dotsAlpha < 2.0e-3f)
-        dotsAlpha = 0.0f;
-
-    bloomLevel = presence * (0.38f + 0.62f * energy) * (0.6f + 0.4f * value);
-
-    // repaint only what changed
-    const bool auraVisible = presence > 0.0f && auraMaxOffset > 0.05f;
-    float radius = auraVisible ? kAuraBase + auraMaxOffset + (rippleAlphaA > 0.002f ? kRippleB : 0.0f) + 3.0f : 0.0f;
-    const float dirtyRadius = juce::jmax (radius, lastDirtyRadius);
-    lastDirtyRadius = radius;
-
-    bool needed = dirtyRadius > 0.0f;
-    needed = needed || std::abs (bloomLevel - paintedBloom) > 0.004f;
-    needed = needed || std::abs (throwLevel - paintedThrow) > 0.003f;
-    needed = needed || std::abs (dotsAlpha - paintedDots) > 0.004f;
-    needed = needed || (dotsAlpha > 0.003f && std::abs (beatsShown - paintedBeats) > 0.0015f);
-
-    if (needed)
-        repaintKnob (juce::jmax (dirtyRadius, kTrackR + 40.0f));
-}
-
-void MagicKnob::updateAura (const charm::CharmTelemetry& t, const float* wet, int n, float dt)
-{
-    // 1. peak magnitude per angular bin; the window starts on a rising zero crossing so that
-    //    periodic material draws a steady shape instead of a strobing one
-    if (n >= 2 * kAuraPoints)
-    {
-        const int skipMax = n / 4;
-        int start = 0;
-        for (int i = 1; i < skipMax; ++i)
-            if (wet[i - 1] <= 0.0f && wet[i] > 0.0f) { start = i; break; }
-
-        const int len = n - skipMax;
-        for (int k = 0; k < kAuraPoints; ++k)
-        {
-            const int a = start + (k * len) / kAuraPoints;
-            const int b = juce::jmax (a + 1, start + ((k + 1) * len) / kAuraPoints);
-            float m = 0.0f;
-            for (int i = a; i < b; ++i)
-                m = juce::jmax (m, std::abs (wet[i]));
-            auraRaw[(size_t) k] = m;
-        }
-    }
-    else if (n > 0)
-    {
-        for (int k = 0; k < kAuraPoints; ++k)
-            auraRaw[(size_t) k] = std::abs (wet[(k * n) / kAuraPoints]);
-    }
-    else
-    {
-        auraRaw.fill (0.0f);
-    }
-
-    // 2. normalise to a slowly decaying peak (shape), smooth across angle
-    float framePeak = 0.0f;
-    for (auto v : auraRaw)
-        framePeak = juce::jmax (framePeak, std::isfinite (v) ? v : 0.0f);
-    peakTrack = juce::jmax (framePeak, peakTrack * std::exp (-dt / 1.2f));
-    const float norm = 1.0f / juce::jmax (peakTrack, 1.0e-4f);
-
-    for (size_t k = 0; k < (size_t) kAuraPoints; ++k)
-        scratchA[k] = std::isfinite (auraRaw[k]) ? juce::jmin (1.0f, auraRaw[k] * norm) : 0.0f;
-
-    for (int pass = 0; pass < 3; ++pass)
-        smoothCircular (scratchA, auraRaw);
-
-    // 3. smooth over time: liquid, not jittery
-    const float a = onePole (dt, 0.09f);
-    for (size_t k = 0; k < (size_t) kAuraPoints; ++k)
-        auraShape[k] += (scratchA[k] - auraShape[k]) * a;
-
-    // 4. size: signal energy x echo/space activity x MAGIC, swelling on THROW
-    const float sizeTarget = presence * energy * (0.35f + 0.65f * activity) * (0.55f + 0.45f * value)
-                           * (1.0f + 0.6f * throwLevel);
-    auraSize += (sizeTarget - auraSize) * onePole (dt, 0.12f);
-    if (sizeTarget <= 0.0f && auraSize < 1.0e-4f)
-        auraSize = 0.0f;
-
-    const float extent = kAuraExtent * juce::jlimit (0.0f, 1.0f, auraSize);
-    float maxOffset = 0.0f;
-    for (size_t k = 0; k < (size_t) kAuraPoints; ++k)
-    {
-        auraOffsets[k] = extent * (0.15f + 0.85f * auraShape[k]);
-        maxOffset = juce::jmax (maxOffset, auraOffsets[k]);
-    }
-    auraMaxOffset = maxOffset;
-
-    // 5. history: the ripples are the aura as it was one (and two) echo repeats ago
-    auraHistory[(size_t) historyHead] = auraOffsets;
-    historyHead = (historyHead + 1) % kHistory;
-
-    const float echoSeconds = 0.001f * juce::jmax (t.echoMsL, t.echoMsR);
-    const float framesTarget = juce::jlimit (6.0f, (float) (kHistory / 2 - 1), echoSeconds > 0.0f ? echoSeconds / dt : 22.0f);
-    rippleDelayFrames += (framesTarget - rippleDelayFrames) * 0.1f;
-
-    const float rippleVisibility = presence * echoAmount * smoothstep (0.5f, 6.0f, maxOffset);
-    rippleAlphaA = 0.42f * rippleVisibility;
-    rippleAlphaB = 0.20f * rippleVisibility;
-
-    // 6. contours (design units, rotation is applied when drawing)
-    if (presence > 0.0f && maxOffset > 0.05f)
-    {
-        buildContour (auraPath, auraOffsets.data(), kAuraBase, kAuraMax, kContourStep);
-        buildContour (auraFill, auraOffsets.data(), kAuraBase, kAuraMax, kContourStep);
-        auraFill.setUsingNonZeroWinding (false);
-        auraFill.addEllipse (squareAround (kAuraBase - 0.5f));   // even-odd hole: never tint under the ring
-
-        if (rippleAlphaA > 0.002f)
-        {
-            const int dA = juce::roundToInt (rippleDelayFrames);
-            const int dB = juce::jmin (kHistory - 1, 2 * dA);
-            const auto& snapA = auraHistory[(size_t) ((historyHead - 1 - dA + 2 * kHistory) % kHistory)];
-            const auto& snapB = auraHistory[(size_t) ((historyHead - 1 - dB + 2 * kHistory) % kHistory)];
-            buildContour (rippleA, snapA.data(), kAuraBase + kRippleA, kAuraMax, kRippleStep);
-            buildContour (rippleB, snapB.data(), kAuraBase + kRippleB, kAuraMax, kRippleStep);
-        }
-    }
-}
-
-void MagicKnob::buildContour (juce::Path& path, const float* offsets, float baseRadius, float maxRadius, int step) const
-{
-    path.clear();
-    const auto pointAt = [&] (int k)
-    {
-        const auto i = (size_t) ((k + kAuraPoints) % kAuraPoints);
-        const float r = juce::jmin (baseRadius + offsets[i], maxRadius);
-        return juce::Point<float> (centre.x + unitX[i] * r, centre.y + unitY[i] * r);
-    };
-
-    // quadratic through the midpoints: a smooth closed curve with no corners
-    auto prev = pointAt (0);
-    path.startNewSubPath ((pointAt (-step) + prev) * 0.5f);
-    for (int k = 0; k < kAuraPoints; k += step)
-    {
-        const auto next = pointAt (k + step);
-        path.quadraticTo (prev, (prev + next) * 0.5f);
-        prev = next;
-    }
-    path.closeSubPath();
 }
 
 void MagicKnob::repaintKnob (float radius)
 {
-    repaint (squareAround (radius).getSmallestIntegerContainer().getIntersection (getLocalBounds()));
+    repaint (squareAround (radius + 2.0f).getSmallestIntegerContainer().getIntersection (getLocalBounds()));
 }
 
 //==============================================================================
@@ -740,7 +456,7 @@ void MagicKnob::rebuildText()
     if (number != shownNumber)
     {
         shownNumber = number;
-        layoutLine (numberText, numberFont, juce::String (number), centre.x, centre.y - 5.0f, true);
+        layoutLine (numberText, numberFont, juce::String (number), centre.x, centre.y - 3.0f, true);
     }
 
     const int f = flavourValue != nullptr
@@ -749,37 +465,31 @@ void MagicKnob::rebuildText()
     if (f != shownFlavour)
     {
         shownFlavour = f;
-        layoutLine (nameText, nameFont, charm::flavourName (f), centre.x, centre.y + 39.0f, false);
+        layoutLine (nameText, nameFont, charm::flavourName (f), centre.x, centre.y + 35.0f, false);
 
-        taglineText.clear();
-        taglineText.addFittedText (taglineFont, charm::flavourTagline (f),
-                                   centre.x - 66.0f, centre.y + 47.0f, 132.0f, 30.0f,
-                                   juce::Justification::centredTop, 2, 1.0f);
-        discImage = {};   // the static text is composed into the disc cache
+        chainText.clear();
+        chainText.addFittedText (chainFont, juce::String::fromUTF8 (charm::flavourChain (f)),
+                                 centre.x - 71.0f, centre.y + 44.0f, 142.0f, 11.0f,
+                                 juce::Justification::centredTop, 1, 0.85f);
+        plateImage = {};   // the static text is composed into the plate cache
     }
 }
 
 //==============================================================================
-// cached layers (rendered at the physical pixel scale)
+// cached plate (rendered at the physical pixel scale): printed scale, dark LED wells, the cap
 
-void MagicKnob::renderDiscBase (float scale)
+void MagicKnob::renderPlateBase (float scale)
 {
-    const float extent = kTrackR + kTrackW * 0.5f + 6.0f;
+    const float extent = kNumeralR + 12.0f;
     const int w = juce::jmax (8, (int) std::ceil (2.0f * extent * scale));
-    discArea = squareAround (extent).withSize ((float) w / scale, (float) w / scale);
-    discBase = juce::Image (juce::Image::ARGB, w, w, true);
-    discImage = {};
+    plateArea = squareAround (extent).withSize ((float) w / scale, (float) w / scale);
+    plateBase = juce::Image (juce::Image::ARGB, w, w, true);
+    plateImage = {};
 
-    juce::Graphics ig (discBase);
-    const auto toPx = juce::AffineTransform::translation (-discArea.getX(), -discArea.getY()).scaled (scale);
+    juce::Graphics ig (plateBase);
+    const auto toPx = juce::AffineTransform::translation (-plateArea.getX(), -plateArea.getY()).scaled (scale);
 
-    // a soft dark channel the track sits in
-    ig.setColour (juce::Colours::black.withAlpha (0.55f));
-    ig.strokePath (trackPath, juce::PathStrokeType (kTrackW + 3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded), toPx);
-    ig.setColour (Theme::bg3);
-    ig.strokePath (trackPath, juce::PathStrokeType (kTrackW, juce::PathStrokeType::curved, juce::PathStrokeType::rounded), toPx);
-
-    // disc drop shadow, blurred at full resolution
+    // cap drop shadow, blurred at full resolution
     juce::Path disc;
     disc.addEllipse (squareAround (kDiscR));
     {
@@ -791,420 +501,123 @@ void MagicKnob::renderDiscBase (float scale)
         }
         std::vector<float> plane;
         readPlane (shadow, plane);
-        blurPlane (plane, w, w, juce::roundToInt (6.0f * scale));
+        blurPlane (plane, w, w, juce::roundToInt (5.0f * scale));
         writePlane (plane, shadow);
-        ig.setColour (juce::Colours::black.withAlpha (0.9f));
+        ig.setColour (juce::Colours::black.withAlpha (0.85f));
         ig.drawImageAt (shadow, 0, 0, true);
     }
 
     ig.addTransform (toPx);
 
-    // matte body, lit softly from above
-    juce::ColourGradient body (juce::Colour (0xff2a2531), centre.x, centre.y - kDiscR * 0.62f,
-                               juce::Colour (0xff131116), centre.x, centre.y + kDiscR * 1.05f, true);
-    body.addColour (0.45, juce::Colour (0xff1d1a22));
-    ig.setGradientFill (body);
+    // printed scale: major ticks and numerals 0..10
+    ig.setFont (Theme::font (9.0f));
+    for (int k = 0; k <= 10; ++k)
+    {
+        const float a = kStartAngle + kSweep * (float) k / 10.0f;
+        ig.setColour (Theme::textFaint);
+        ig.drawLine (juce::Line<float> (pointOnCircle (kTickInner, a), pointOnCircle (kTickOuter, a)), 1.2f);
+        const auto p = pointOnCircle (kNumeralR, a);
+        ig.setColour (k == 0 || k == 10 ? Theme::textDim : Theme::textFaint);
+        ig.drawText (juce::String (k), juce::Rectangle<float> (20.0f, 12.0f).withCentre (p), juce::Justification::centred, false);
+    }
+
+    // LED wells: dark, with a faint tint of the lamp behind the lens
+    ig.setColour (Theme::bg0.interpolatedWith (Theme::lamp, 0.08f));
+    for (const auto& seg : segments)
+        ig.fillPath (seg);
+
+    // cap: knurled skirt around a flat matte top
+    ig.setGradientFill (juce::ColourGradient::vertical (juce::Colour (0xff2c2b29), centre.y - kDiscR,
+                                                        juce::Colour (0xff141413), centre.y + kDiscR));
     ig.fillPath (disc);
 
-    // gentle darkening towards the rim
-    juce::ColourGradient rim (juce::Colours::transparentBlack, centre.x, centre.y,
-                              juce::Colours::black.withAlpha (0.32f), centre.x + kDiscR, centre.y, true);
-    rim.addColour (0.78, juce::Colours::transparentBlack);
-    ig.setGradientFill (rim);
-    ig.fillPath (disc);
+    constexpr int ridges = 96;
+    for (int k = 0; k < ridges; ++k)
+    {
+        const float a = kTwoPi * (float) k / (float) ridges;
+        const float light = 0.5f + 0.5f * std::cos (a);   // ridges facing up catch more light
+        ig.setColour ((k % 2 == 0 ? juce::Colours::white.withAlpha (0.025f + 0.05f * light)
+                                  : juce::Colours::black.withAlpha (0.22f)));
+        ig.drawLine (juce::Line<float> (pointOnCircle (kFaceR + 1.5f, a), pointOnCircle (kDiscR - 0.8f, a)), 1.1f);
+    }
 
-    // fine bevel: a highlight along the upper rim fading out by the equator, then a crisp dark edge
-    juce::ColourGradient bevel (juce::Colours::white.withAlpha (0.20f), centre.x, centre.y - kDiscR,
-                                juce::Colours::white.withAlpha (0.0f), centre.x, centre.y + kDiscR * 0.25f, false);
+    juce::Path face;
+    face.addEllipse (squareAround (kFaceR));
+    ig.setGradientFill (juce::ColourGradient::vertical (juce::Colour (0xff252422), centre.y - kFaceR,
+                                                        juce::Colour (0xff1a1918), centre.y + kFaceR));
+    ig.fillPath (face);
+    ig.setColour (juce::Colours::black.withAlpha (0.55f));   // the step down from the face to the skirt
+    ig.drawEllipse (squareAround (kFaceR + 0.6f), 1.2f);
+    juce::ColourGradient bevel (juce::Colours::white.withAlpha (0.12f), centre.x, centre.y - kFaceR,
+                                juce::Colours::white.withAlpha (0.0f), centre.x, centre.y, false);
     ig.setGradientFill (bevel);
-    ig.drawEllipse (squareAround (kDiscR - 0.7f), 1.0f);
+    ig.drawEllipse (squareAround (kFaceR - 0.6f), 1.0f);
 
     ig.setColour (juce::Colours::black.withAlpha (0.65f));
     ig.drawEllipse (squareAround (kDiscR + 0.6f), 1.2f);
 }
 
-void MagicKnob::composeDisc (float scale)
+void MagicKnob::composePlate (float scale)
 {
-    // the base plus the static text (caption, flavour name, tagline); cheap, redone on flavour change
-    discImage = discBase.createCopy();
-    juce::Graphics ig (discImage);
-    ig.addTransform (juce::AffineTransform::translation (-discArea.getX(), -discArea.getY()).scaled (scale));
+    // the base plus the static text (caption, flavour name, signal chain); cheap, redone on flavour change
+    plateImage = plateBase.createCopy();
+    juce::Graphics ig (plateImage);
+    ig.addTransform (juce::AffineTransform::translation (-plateArea.getX(), -plateArea.getY()).scaled (scale));
     ig.setColour (Theme::textFaint);
     captionText.draw (ig);
     ig.setColour (Theme::textDim);
     nameText.draw (ig);
     ig.setColour (Theme::textFaint);
-    taglineText.draw (ig);
+    chainText.draw (ig);
 }
 
-void MagicKnob::renderBloomMask (float scale)
+void MagicKnob::drawCached (juce::Graphics& g, const juce::Image& img, juce::Rectangle<float> area) const
 {
-    // The bloom of the whole 270-degree sweep, blurred once per scale and split into angular tiles;
-    // paint() reveals the tiles up to the arc head, so dragging never re-renders anything.
-    const float extent = kBloomOuter + 2.0f;
-    const int w = juce::jmax (8, (int) std::ceil (2.0f * extent * scale));
-    bloomArea = squareAround (extent).withSize ((float) w / scale, (float) w / scale);
-    bloomSize = w;
-    const auto toPx = juce::AffineTransform::translation (-bloomArea.getX(), -bloomArea.getY()).scaled (scale);
-
-    juce::Image stroke (juce::Image::SingleChannel, w, w, true);
-    {
-        juce::Graphics sg (stroke);
-        sg.setColour (juce::Colours::white);
-        sg.strokePath (trackPath, juce::PathStrokeType (kTrackW + 2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded), toPx);
-    }
-
-    std::vector<float> tight, wide;
-    readPlane (stroke, tight);
-    wide = tight;
-    blurPlane (tight, w, w, juce::roundToInt (kBloomTight * scale));
-    blurPlane (wide, w, w, juce::roundToInt (kBloomWide * scale));
-
-    const size_t n = (size_t) w * (size_t) w;
-    bloomMask.assign (n, 0);
-    bloomPosition.assign (n, 0);
-    bloomTileIndex.assign (n, 0);
-
-    std::array<juce::Rectangle<int>, kBloomTiles> boxes {};
-    for (int y = 0; y < w; ++y)
-    {
-        const float dy = bloomArea.getY() + ((float) y + 0.5f) / scale - centre.y;
-        for (int x = 0; x < w; ++x)
-        {
-            const auto i = (size_t) y * (size_t) w + (size_t) x;
-            const float m = juce::jlimit (0.0f, 1.0f, 0.8f * tight[i] + 1.15f * wide[i]);
-            const auto a = (uint8_t) juce::roundToInt (255.0f * m);
-            if (a < 2)   // ignore the faintest fringe: tighter tiles, invisible difference
-                continue;
-
-            const float dx = bloomArea.getX() + ((float) x + 0.5f) / scale - centre.x;
-            const float t = juce::jlimit (0.0f, 1.0f, (std::atan2 (dx, -dy) - kStartAngle) / kSweep);
-            const int tile = juce::jmin (kBloomTiles - 1, (int) (t * (float) kBloomTiles));
-
-            bloomMask[i] = a;
-            bloomPosition[i] = (uint8_t) juce::roundToInt (255.0f * t);
-            bloomTileIndex[i] = (uint8_t) tile;
-
-            auto& b = boxes[(size_t) tile];
-            b = b.isEmpty() ? juce::Rectangle<int> (x, y, 1, 1) : b.getUnion ({ x, y, 1, 1 });
-        }
-    }
-
-    for (size_t k = 0; k < bloomTiles.size(); ++k)
-    {
-        auto& tile = bloomTiles[k];
-        tile.pixels = boxes[k];
-        tile.area = { bloomArea.getX() + (float) boxes[k].getX() / scale, bloomArea.getY() + (float) boxes[k].getY() / scale,
-                      (float) boxes[k].getWidth() / scale, (float) boxes[k].getHeight() / scale };
-        tile.image = boxes[k].isEmpty() ? juce::Image()
-                                        : juce::Image (juce::Image::ARGB, boxes[k].getWidth(), boxes[k].getHeight(), true);
-    }
-
-    bloomReady = true;
-    bloomTinted = false;
-}
-
-void MagicKnob::tintBloom()
-{
-    // colour along the sweep, mostly the primary accent; written premultiplied, straight into the image
-    std::array<juce::PixelARGB, 256> lut;
-    for (size_t i = 0; i < lut.size(); ++i)
-    {
-        const auto c = secondary.interpolatedWith (primary, 0.4f + 0.6f * (float) i / 255.0f);
-        lut[i] = juce::PixelARGB (255, c.getRed(), c.getGreen(), c.getBlue());
-    }
-
-    const int w = bloomSize;
-    for (size_t k = 0; k < bloomTiles.size(); ++k)
-    {
-        auto& tile = bloomTiles[k];
-        if (tile.image.isNull())
-            continue;
-
-        juce::Image::BitmapData bd (tile.image, juce::Image::BitmapData::writeOnly);
-        for (int y = 0; y < bd.height; ++y)
-        {
-            auto* line = bd.getLinePointer (y);
-            const auto row = (size_t) (y + tile.pixels.getY()) * (size_t) w;
-            for (int x = 0; x < bd.width; ++x)
-            {
-                const auto i = row + (size_t) (x + tile.pixels.getX());
-                const auto a = bloomTileIndex[i] == k ? (uint32_t) bloomMask[i] : 0u;
-                const auto& c = lut[bloomPosition[i]];
-                reinterpret_cast<juce::PixelARGB*> (line + x * bd.pixelStride)
-                    ->setARGB ((uint8_t) a,
-                               (uint8_t) ((c.getRed()   * a + 127u) / 255u),
-                               (uint8_t) ((c.getGreen() * a + 127u) / 255u),
-                               (uint8_t) ((c.getBlue()  * a + 127u) / 255u));
-            }
-        }
-    }
-
-    bloomPrimary = primary;
-    bloomSecondary = secondary;
-    bloomTinted = true;
-}
-
-void MagicKnob::drawCached (juce::Graphics& g, const juce::Image& img, juce::Rectangle<float> area, float opacity) const
-{
-    if (img.isNull() || opacity <= 0.002f)
+    if (img.isNull())
         return;
 
     // image pixels map 1:1 onto physical pixels (the transform below cancels the canvas scale)
-    g.setOpacity (juce::jmin (1.0f, opacity));
     g.drawImageTransformed (img, juce::AffineTransform::scale (area.getWidth() / (float) img.getWidth())
                                                        .translated (area.getX(), area.getY()));
-    g.setOpacity (1.0f);
 }
 
 //==============================================================================
 // painting
 
-juce::Colour MagicKnob::arcColourAt (float t) const noexcept
-{
-    return secondary.interpolatedWith (primary, juce::jlimit (0.0f, 1.0f, t))
-                    .interpolatedWith (juce::Colours::white, 0.35f * throwLevel);
-}
-
 void MagicKnob::paint (juce::Graphics& g)
 {
     const float scale = juce::jlimit (0.25f, 8.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
-    if (std::abs (scale - cacheScale) > 1.0e-3f)
+    if (std::abs (scale - cacheScale) > 1.0e-3f || plateBase.isNull())
     {
         cacheScale = scale;
-        discBase = {};
-        bloomReady = false;
+        renderPlateBase (scale);
     }
-
-    if (discBase.isNull())
-        renderDiscBase (scale);
-
-    if (discImage.isNull())
-        composeDisc (scale);
-
-    if (! bloomReady)
-        renderBloomMask (scale);
-
-    if (! bloomTinted || colourDistance (bloomPrimary, primary) > 2 || colourDistance (bloomSecondary, secondary) > 2)
-        tintBloom();
+    if (plateImage.isNull())
+        composePlate (scale);
 
     g.setImageResamplingQuality (juce::Graphics::lowResamplingQuality);
-    const auto rot = juce::AffineTransform::rotation (rotation, centre.x, centre.y);
+    drawCached (g, plateImage, plateArea);
 
-    // 1. aura (behind everything)
-    if (presence > 0.0f && auraMaxOffset > 0.05f)
+    // LED ring: segments light up to the value; the last one lights partly, so the ring moves smoothly
+    const float lit = value * (float) kSegments;
+    const auto well = Theme::bg0.interpolatedWith (Theme::lamp, 0.08f);
+    for (int i = 0; i < kSegments && (float) i < lit; ++i)
     {
-        const float vis = presence * smoothstep (0.0f, 5.0f, auraMaxOffset);
-
-        if (rippleAlphaA > 0.002f)
-        {
-            g.setColour (secondary.withAlpha (rippleAlphaB * vis));
-            g.strokePath (rippleB, juce::PathStrokeType (0.8f), rot);
-            g.setColour (secondary.interpolatedWith (primary, 0.5f).withAlpha (rippleAlphaA * vis));
-            g.strokePath (rippleA, juce::PathStrokeType (0.9f), rot);
-        }
-
-        g.setColour (primary.withAlpha ((0.075f + 0.05f * throwLevel) * vis));
-        g.fillPath (auraFill, rot);
-        g.setColour (primary.withAlpha ((0.55f + 0.3f * throwLevel) * vis));
-        g.strokePath (auraPath, juce::PathStrokeType (1.25f), rot);
+        g.setColour (well.interpolatedWith (Theme::lamp, juce::jlimit (0.0f, 1.0f, lit - (float) i)));
+        g.fillPath (segments[(size_t) i]);
     }
 
-    // 2. disc, groove and track (cached)
-    drawCached (g, discImage, discArea, 1.0f);
+    // pointer: a line across the knurled skirt
+    const float a = kStartAngle + value * kSweep;
+    g.setColour (Theme::text);
+    g.drawLine (juce::Line<float> (pointOnCircle (kFaceR - 1.0f, a), pointOnCircle (kDiscR - 0.5f, a)), 3.0f);
 
-    // 3. bloom: the cached glow of the whole sweep in angular tiles. Tiles behind the head are plain
-    //    blits; only the one or two tiles at the head go through an exact wedge clip. It breathes with
-    //    the wet signal; THROW lights the whole ring.
-    const float flash = 0.9f * throwLevel;
-    const float reveal = value > 0.002f ? bloomLevel : 0.0f;
-
-    if (flash > 0.003f)
-        for (int k = 0; k < kBloomTiles; ++k)
-            drawCached (g, bloomTiles[(size_t) k].image, bloomTiles[(size_t) k].area, flash);
-
-    if (reveal > 0.003f)
-        drawBloomReveal (g, reveal);
-
-    // 4. value arc, head, tempo dots, text
-    drawValueArc (g);
-    drawHead (g);
-    drawOrbit (g);
-    drawText (g);
+    g.setColour (Theme::text);
+    numberText.draw (g);
 
     if (showFocusRing)
     {
-        g.setColour (primary.withAlpha (0.55f));
-        g.drawEllipse (squareAround (kTrackR + 11.0f), 1.0f);
+        g.setColour (Theme::lamp.withAlpha (0.6f));
+        g.drawEllipse (squareAround (kFocusR), 1.0f);
     }
-
-    paintedBloom = bloomLevel;
-    paintedThrow = throwLevel;
-    paintedDots = dotsAlpha;
-    paintedBeats = beatsShown;
-}
-
-void MagicKnob::drawBloomReveal (juce::Graphics& g, float opacity)
-{
-    const auto drawTiles = [&] (int from, int to, float alpha)
-    {
-        for (int k = juce::jmax (0, from); k <= juce::jmin (kBloomTiles - 1, to); ++k)
-            drawCached (g, bloomTiles[(size_t) k].image, bloomTiles[(size_t) k].area, alpha);
-    };
-
-    if (value >= 0.999f)
-    {
-        drawTiles (0, kBloomTiles - 1, opacity);
-        return;
-    }
-
-    // Tiles wholly behind the feather are plain blits. The tiles under the feather are drawn through
-    // thin wedge bands whose opacity eases out across the head, so the glow fades instead of ending on
-    // a hard radial edge. The bands are small, so the clipped (slower) path stays cheap.
-    constexpr float featherFrom = -0.07f, featherTo = 0.09f;
-    constexpr int bands = 6;
-    const float head = kStartAngle + value * kSweep;
-    const auto tileAt = [] (float angle)
-    {
-        return (int) std::floor ((angle - kStartAngle) / kSweep * (float) kBloomTiles);
-    };
-
-    const int firstClipped = juce::jlimit (0, kBloomTiles, tileAt (head + featherFrom));
-    const int lastClipped = juce::jlimit (0, kBloomTiles - 1, tileAt (head + featherTo));
-    drawTiles (0, firstClipped - 1, opacity);
-
-    // confine everything below to the clipped tiles first: the wedge clips then stay tiny
-    juce::Rectangle<float> region;
-    for (int k = firstClipped; k <= lastClipped; ++k)
-        region = region.isEmpty() ? bloomTiles[(size_t) k].area : region.getUnion (bloomTiles[(size_t) k].area);
-    if (region.isEmpty())
-        return;
-
-    juce::Graphics::ScopedSaveState outer (g);
-    g.reduceClipRegion (region.getSmallestIntegerContainer());
-
-    float from = kStartAngle - 0.6f;
-    for (int band = -1; band < bands; ++band)
-    {
-        const float to = head + featherFrom + (featherTo - featherFrom) * (float) (band + 1) / (float) bands;
-        const float fade = band < 0 ? 1.0f : 1.0f - smoothstep (0.0f, 1.0f, ((float) band + 0.5f) / (float) bands);
-
-        bloomClip.clear();
-        bloomClip.addPieSegment (squareAround (kBloomOuter + 6.0f), from, to, 0.0f);
-        {
-            juce::Graphics::ScopedSaveState state (g);
-            g.reduceClipRegion (bloomClip);
-            drawTiles (firstClipped, lastClipped, opacity * fade);
-        }
-        from = to;
-    }
-}
-
-void MagicKnob::drawValueArc (juce::Graphics& g)
-{
-    if (value < 0.002f)
-        return;
-
-    const float a0 = kStartAngle;
-    const float span = value * kSweep;
-    const juce::PathStrokeType stroke (kTrackW, juce::PathStrokeType::curved, juce::PathStrokeType::butt);
-
-    if (span < 0.03f)
-    {
-        g.setColour (arcColourAt (1.0f));
-        arcPiece.clear();
-        arcPiece.addCentredArc (centre.x, centre.y, kTrackR, kTrackR, 0.0f, a0, a0 + span, true);
-        g.strokePath (arcPiece, stroke);
-    }
-    else
-    {
-        // conic gradient, approximated by up to three pieces of <= 90 degrees, each with a linear
-        // gradient along its chord (monotone along the piece, seamless at the joins)
-        const int pieces = juce::jlimit (1, 3, (int) std::ceil (span / kHalfPi - 1.0e-3f));
-        for (int i = 0; i < pieces; ++i)
-        {
-            const float t0 = (float) i / (float) pieces;
-            const float t1 = (float) (i + 1) / (float) pieces;
-            const float pa = a0 + span * t0;
-            const float pb = a0 + span * t1;
-
-            arcPiece.clear();
-            arcPiece.addCentredArc (centre.x, centre.y, kTrackR, kTrackR, 0.0f, pa, pb + (i + 1 < pieces ? 0.02f : 0.0f), true);
-            arcGradient.point1 = pointOnCircle (kTrackR, pa);
-            arcGradient.point2 = pointOnCircle (kTrackR, pb);
-            arcGradient.setColour (0, arcColourAt (t0));
-            arcGradient.setColour (1, arcColourAt (t1));
-            g.setGradientFill (arcGradient);
-            g.strokePath (arcPiece, stroke);
-        }
-    }
-
-    // rounded start cap
-    const auto s = pointOnCircle (kTrackR, a0);
-    g.setColour (arcColourAt (0.0f));
-    g.fillEllipse (s.x - kTrackW * 0.5f, s.y - kTrackW * 0.5f, kTrackW, kTrackW);
-}
-
-void MagicKnob::drawHead (juce::Graphics& g)
-{
-    const auto p = pointOnCircle (kTrackR, kStartAngle + value * kSweep);
-
-    const float glowAlpha = juce::jmin (1.0f, presence * (0.42f + 0.38f * energy) + 0.45f * throwLevel);
-    if (glowAlpha > 0.003f)
-    {
-        constexpr float r = 20.0f;
-        headGlow.point1 = p;
-        headGlow.point2 = p.translated (r, 0.0f);
-        headGlow.setColour (0, primary.withAlpha (glowAlpha));
-        headGlow.setColour (1, primary.withAlpha (0.0f));
-        g.setGradientFill (headGlow);
-        g.fillEllipse (p.x - r, p.y - r, 2.0f * r, 2.0f * r);
-    }
-
-    const auto bright = primary.interpolatedWith (juce::Colours::white, 0.72f);
-    const auto core = Theme::textFaint.interpolatedWith (bright, presence);
-
-    g.setColour (Theme::bg0.withAlpha (0.5f));
-    g.fillEllipse (p.x - 6.2f, p.y - 6.2f, 12.4f, 12.4f);
-    g.setColour (core);
-    g.fillEllipse (p.x - 4.6f, p.y - 4.6f, 9.2f, 9.2f);
-}
-
-void MagicKnob::drawOrbit (juce::Graphics& g)
-{
-    if (dotsAlpha < 0.003f)
-        return;
-
-    const float base = beatsShown * kHalfPi;                 // a quarter turn per beat, a full turn per bar
-    const float frac = beatsShown - std::floor (beatsShown);
-    const float pulse = std::exp (-frac * 6.0f);              // brief lift on every beat
-    constexpr float trail = 0.55f;
-    const auto dotColour = primary.interpolatedWith (juce::Colours::white, 0.3f);
-    const juce::PathStrokeType trailStroke (1.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
-
-    for (int k = 0; k < 4; ++k)
-    {
-        const float a = base + (float) k * kHalfPi;
-
-        trailPath.clear();
-        trailPath.addCentredArc (centre.x, centre.y, kOrbitR, kOrbitR, 0.0f, a - trail, a, true);
-        trailGradient.point1 = pointOnCircle (kOrbitR, a - trail);
-        trailGradient.point2 = pointOnCircle (kOrbitR, a);
-        trailGradient.setColour (0, primary.withAlpha (0.0f));
-        trailGradient.setColour (1, primary.withAlpha (dotsAlpha * 0.5f));
-        g.setGradientFill (trailGradient);
-        g.strokePath (trailPath, trailStroke);
-
-        const auto p = pointOnCircle (kOrbitR, a);
-        const float r = 1.8f + 0.7f * pulse;
-        g.setColour (dotColour.withAlpha (dotsAlpha * (0.75f + 0.25f * pulse)));
-        g.fillEllipse (p.x - r, p.y - r, 2.0f * r, 2.0f * r);
-    }
-}
-
-void MagicKnob::drawText (juce::Graphics& g)
-{
-    // caption, flavour name and tagline are baked into the disc cache
-    g.setColour (Theme::textDim.interpolatedWith (Theme::text, 0.35f + 0.65f * presence));
-    numberText.draw (g);
 }

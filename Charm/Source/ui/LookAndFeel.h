@@ -5,7 +5,7 @@
 /**
     Base look for stock JUCE widgets used by CHARM (popup menus, tooltips, text editors,
     plain buttons). Custom controls draw themselves; this keeps every stock surface on-brand.
-    The accent colour is stored in the ColourIds below so widgets can follow the flavour.
+    Popup menus, tooltips and text fields in the faceplate colours (the lamp colour marks focus).
     (A PopupMenu window takes its look from the menu, not from its target component: menus
     must be given this one with PopupMenu::setLookAndFeel, see HeaderBar::showMenu.)
 */
@@ -27,7 +27,7 @@ public:
         setColour (juce::TextEditor::backgroundColourId, bg2);
         setColour (juce::TextEditor::textColourId, text);
         setColour (juce::TextEditor::outlineColourId, line);
-        setColour (juce::TextEditor::focusedOutlineColourId, accent (0));
+        setColour (juce::TextEditor::focusedOutlineColourId, lamp);
         setColour (juce::TextButton::buttonColourId, bg2);
         setColour (juce::TextButton::textColourOffId, text);
         setColour (juce::TextButton::textColourOnId, bg0);

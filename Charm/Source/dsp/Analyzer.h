@@ -1712,7 +1712,7 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
     if (r.silent)
     {
         s.flavour = kTapeEcho; s.magic = 0.0f; s.tone = 0.0f; s.duck = 0.5f;
-        s.reason = "Nothing to listen to yet - play your track and press Listen again.";
+        s.reason = "No signal yet. Start playback, then press Listen again.";
         return s;
     }
     const bool steady = r.bpm > 0.0f && r.features.regularity >= 0.45f;   // a groove (octave certainty irrelevant here)
@@ -1727,17 +1727,17 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
         if (melodic && steady && r.bpmConfidence >= 0.35f)
         {
             s.flavour = kTapeEcho;
-            s.reason = g == kGuitar  ? "It sounds most like a guitar or a lead line, but not clearly enough to be sure, so this is a safe starting point: gentle Tape Echo repeats in time with the music. Turn MAGIC up to taste."
-                     : g == kKeysPad ? "It sounds most like keys or a synth line, but not clearly enough to be sure, so this is a safe starting point: gentle Tape Echo repeats in time with the music. Turn MAGIC up to taste."
-                                     : "It is hard to pin down a single source here, so this is a safe starting point: gentle Tape Echo repeats in time with the music. Turn MAGIC up to taste.";
+            s.reason = g == kGuitar  ? "Closest to a guitar or a lead line, but not a sure read. A safe starting point: gentle Tape Echo in time."
+                     : g == kKeysPad ? "Closest to keys or a synth line, but not a sure read. A safe starting point: gentle Tape Echo in time."
+                                     : "No single clear source. A safe starting point: gentle Tape Echo in time.";
         }
         else
         {
             s.flavour = kWide;
-            s.reason = g == kGuitar  ? "It sounds most like a guitar or a lead line, but not clearly enough to be sure, so this is a safe starting point: a gentle touch of Wide for space and polish. Turn MAGIC up to taste."
-                     : g == kKeysPad ? "It sounds most like keys or a synth line, but not clearly enough to be sure, so this is a safe starting point: a gentle touch of Wide for space and polish. Turn MAGIC up to taste."
-                     : g == kDrums   ? "It sounds most like drums, but not clearly enough to be sure, so this is a safe starting point: a gentle touch of Wide for space and polish. Turn MAGIC up to taste."
-                                     : "It is hard to pin down a single source here, so this is a safe starting point: a gentle touch of Wide for space and polish. Turn MAGIC up to taste.";
+            s.reason = g == kGuitar  ? "Closest to a guitar or a lead line, but not a sure read. A safe starting point: a light touch of Wide."
+                     : g == kKeysPad ? "Closest to keys or a synth line, but not a sure read. A safe starting point: a light touch of Wide."
+                     : g == kDrums   ? "Closest to drums, but not a sure read. A safe starting point: a light touch of Wide."
+                                     : "No single clear source. A safe starting point: a light touch of Wide.";
         }
         s.magic = kSafeMagic;
         s.tone = clampf (-0.6f * std::log2 (std::max (r.brightness, 20.0f) / kTypical[kFullMix]), -0.7f, 0.7f);
@@ -1754,57 +1754,57 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
             if (steady && r.onsetsPerSecond >= 4.0f)
             {
                 s.flavour = kTapeEcho; s.magic = 0.38f;
-                s.reason = probable ? "Probably a rhythmic vocal: gentle tempo-synced tape slaps - a safe starting point. Turn MAGIC up to taste."
-                                    : "Rhythmic vocal on a steady beat: a tempo-synced tape slap adds depth without blurring the words.";
+                s.reason = probable ? "Probably a rhythmic vocal: gentle tempo-synced tape slaps, a safe starting point."
+                                    : "On a steady beat: a tempo-synced tape slap adds depth without blurring the words.";
             }
             else
             {
                 s.flavour = kDream; s.magic = 0.45f;
-                s.reason = probable ? "Probably a vocal: a gentle Dream halo behind the words - a safe starting point. Turn MAGIC up to taste."
-                                    : "Vocal: Dream wraps it in a soft, ducked halo that stays behind the words.";
+                s.reason = probable ? "Probably a vocal: a gentle Dream space behind the words, a safe starting point."
+                                    : "A Dream space, ducked so it stays behind the words.";
             }
             break;
         case kDrums:
             if (steady && r.bpm < 100.0f)
             {
                 s.flavour = kDub; s.magic = 0.40f;
-                s.reason = probable ? "Probably a laid-back drum groove: gentle Dub echoes locked to the beat - a safe starting point. Turn MAGIC up to taste."
-                                    : "Laid-back drum groove: Dub throws deep, filtered echoes locked to the beat.";
+                s.reason = probable ? "Probably a laid-back drum groove: gentle Dub echoes on the beat, a safe starting point."
+                                    : "A laid-back groove: deep, filtered Dub echoes locked to the beat.";
             }
             else
             {
                 s.flavour = kGrit; s.magic = 0.42f;
-                s.reason = probable ? "Probably drums: a gentle touch of Grit for glue and punch - a safe starting point. Turn MAGIC up to taste."
-                                    : "Drums: Grit adds glue, crunch and punch; ducking keeps every hit clean.";
+                s.reason = probable ? "Probably drums: a gentle touch of Grit for glue and punch, a safe starting point."
+                                    : "Grit for glue and punch; ducking keeps every hit clean.";
             }
             break;
         case kBass:
             s.flavour = kGrit; s.magic = 0.25f;
-            s.reason = probable ? "Probably a bass: a little Grit adds harmonics that read on small speakers, kept low to protect the low end."
-                                : "Bass: a little Grit adds harmonics that read on small speakers, kept low to protect the low end.";
+            s.reason = probable ? "Probably a bass: a little Grit for harmonics on small speakers, kept low."
+                                : "A little Grit for harmonics on small speakers, kept low to protect the low end.";
             break;
         case kKeysPad:
             if (r.brightness < kTypical[kKeysPad] * 1.3f)
             {
                 s.flavour = kCrystal; s.magic = 0.55f;
-                s.reason = probable ? "Probably warm keys or a pad: a gentle Crystal shimmer on top - a safe starting point. Turn MAGIC up to taste."
-                                    : "Warm sustained keys/pad: Crystal adds shimmering octaves and air on top.";
+                s.reason = probable ? "Probably warm keys or a pad: a gentle Crystal shimmer on top, a safe starting point."
+                                    : "Warm and sustained: Crystal adds an octave shimmer and air on top.";
             }
             else
             {
                 s.flavour = kWide; s.magic = 0.50f;
-                s.reason = probable ? "Probably bright keys or a pad: a gentle touch of Wide - a safe starting point. Turn MAGIC up to taste."
-                                    : "Bright sustained keys/pad: Wide opens it into a big, polished stereo field.";
+                s.reason = probable ? "Probably bright keys or a pad: a gentle touch of Wide, a safe starting point."
+                                    : "Bright and sustained: Wide spreads it across the stereo field.";
             }
             break;
         case kGuitar:
             s.flavour = kTapeEcho; s.magic = 0.42f;
-            s.reason = probable ? "Probably guitar: gentle Tape Echo repeats in time with the music - a safe starting point. Turn MAGIC up to taste."
-                                : "Plucked / strummed guitar: Tape Echo gives warm, classic repeats in time with the music.";
+            s.reason = probable ? "Probably guitar: gentle Tape Echo repeats in time, a safe starting point."
+                                : "Tape Echo repeats in time with the song.";
             break;
         default:
             s.flavour = kWide; s.magic = 0.20f;
-            s.reason = "Full mix: a gentle touch of Wide adds space and polish without washing out the mix.";
+            s.reason = "A light touch of Wide for space without washing out the mix.";
             break;
     }
     if (s.magic > kSafeMagic) s.magic = kSafeMagic + (s.magic - kSafeMagic) * sure;

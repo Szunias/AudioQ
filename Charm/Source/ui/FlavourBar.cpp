@@ -4,101 +4,13 @@
 
 namespace
 {
-    constexpr float kPi = juce::MathConstants<float>::pi;
     const char* const kFlavourID = "FLAVOUR";
 
     constexpr float kChipH = 30.0f;
     constexpr float kChipGap = 6.0f;
-    constexpr float kGlyphW = 12.0f;
-    constexpr float kGlyphGap = 6.0f;
-    constexpr float kGlyphStroke = 1.2f;
+    constexpr float kLedD = 6.0f;      // LED diameter
+    constexpr float kLedGap = 7.0f;    // LED to legend
     constexpr int kRadioGroup = 0x43484d52;
-
-    /** Line glyphs, drawn in a 12 x 12 box centred on the origin, all with the same stroke weight. */
-    juce::Path makeGlyph (int flavour)
-    {
-        juce::Path p;
-
-        switch (flavour)
-        {
-            case charm::tapeEcho:   // two reels joined by the tape
-                p.addEllipse (-5.6f, -3.4f, 5.0f, 5.0f);
-                p.addEllipse ( 0.6f, -3.4f, 5.0f, 5.0f);
-                p.addEllipse (-3.55f, -1.35f, 0.9f, 0.9f);
-                p.addEllipse ( 2.65f, -1.35f, 0.9f, 0.9f);
-                p.startNewSubPath (-3.1f, 1.6f);
-                p.lineTo (3.1f, 1.6f);
-                break;
-
-            case charm::dream:      // a soft cloud
-                p.startNewSubPath (-3.6f, 3.0f);
-                p.cubicTo (-6.1f, 3.0f, -6.3f, -0.6f, -3.7f, -0.6f);
-                p.cubicTo (-3.4f, -3.6f, 0.6f, -4.6f, 1.9f, -1.7f);
-                p.cubicTo (4.0f, -2.6f, 6.3f, -0.6f, 5.4f, 1.5f);
-                p.cubicTo (5.0f, 2.5f, 4.4f, 3.0f, 3.6f, 3.0f);
-                p.closeSubPath();
-                break;
-
-            case charm::crystal:    // a four-point sparkle with a small companion
-                p.startNewSubPath (-0.8f, -5.6f);
-                p.quadraticTo (-0.2f, -1.0f, 4.0f, -0.2f);
-                p.quadraticTo (-0.2f, 0.6f, -0.8f, 5.2f);
-                p.quadraticTo (-1.4f, 0.6f, -5.6f, -0.2f);
-                p.quadraticTo (-1.4f, -1.0f, -0.8f, -5.6f);
-                p.closeSubPath();
-                p.startNewSubPath (4.3f, -5.4f);
-                p.lineTo (4.3f, -2.6f);
-                p.startNewSubPath (2.9f, -4.0f);
-                p.lineTo (5.7f, -4.0f);
-                break;
-
-            case charm::grit:       // a flame with an inner lick
-                p.startNewSubPath (0.0f, 5.6f);
-                p.cubicTo (-3.3f, 5.6f, -4.7f, 2.7f, -3.4f, 0.1f);
-                p.cubicTo (-2.6f, -1.5f, -0.9f, -2.5f, -0.5f, -5.6f);
-                p.cubicTo (1.9f, -4.0f, 4.5f, -1.2f, 3.9f, 2.0f);
-                p.cubicTo (3.6f, 4.3f, 2.0f, 5.6f, 0.0f, 5.6f);
-                p.closeSubPath();
-                p.startNewSubPath (0.0f, 3.6f);
-                p.cubicTo (-1.2f, 3.6f, -1.6f, 2.3f, -0.9f, 1.3f);
-                p.cubicTo (-0.4f, 0.6f, 0.3f, 0.1f, 0.4f, -0.9f);
-                p.cubicTo (1.4f, 0.2f, 1.8f, 1.6f, 1.3f, 2.6f);
-                break;
-
-            case charm::wide:       // outward double arrow
-                p.startNewSubPath (-5.4f, 0.0f);
-                p.lineTo (5.4f, 0.0f);
-                p.startNewSubPath (-2.8f, -2.7f);
-                p.lineTo (-5.5f, 0.0f);
-                p.lineTo (-2.8f, 2.7f);
-                p.startNewSubPath (2.8f, -2.7f);
-                p.lineTo (5.5f, 0.0f);
-                p.lineTo (2.8f, 2.7f);
-                break;
-
-            case charm::dub:        // speaker with echo arcs
-                p.startNewSubPath (-5.6f, -1.5f);
-                p.lineTo (-3.7f, -1.5f);
-                p.lineTo (-1.2f, -3.9f);
-                p.lineTo (-1.2f, 3.9f);
-                p.lineTo (-3.7f, 1.5f);
-                p.lineTo (-5.6f, 1.5f);
-                p.closeSubPath();
-                p.addCentredArc (-0.6f, 0.0f, 2.6f, 2.6f, 0.0f, kPi * 0.3f, kPi * 0.7f, true);
-                p.addCentredArc (-0.6f, 0.0f, 5.2f, 5.2f, 0.0f, kPi * 0.3f, kPi * 0.7f, true);
-                break;
-
-            case charm::numFlavours:
-            default:
-                p.addEllipse (-3.0f, -3.0f, 6.0f, 6.0f);
-                break;
-        }
-
-        // optically centre the glyph in its box
-        const auto b = p.getBounds();
-        p.applyTransform (juce::AffineTransform::translation (-b.getCentreX(), -b.getCentreY()));
-        return p;
-    }
 
     /** Ink width of a line of text (kerning-exact), laid out at the origin. */
     float layoutLabel (juce::GlyphArrangement& ga, const juce::Font& font, const juce::String& text)
@@ -130,7 +42,7 @@ public:
         onClick = [this] { owner.select (index); };
     }
 
-    void paintButton (juce::Graphics&, bool, bool) override {}   // the bar draws the chips (glows spill outside)
+    void paintButton (juce::Graphics&, bool, bool) override {}   // the bar draws the keys (one pass, shared layout)
 
 protected:
     void buttonStateChanged() override   { owner.chipStateChanged(); }
@@ -153,7 +65,6 @@ FlavourBar::FlavourBar (juce::AudioProcessorValueTreeState& state)
     {
         chips[(size_t) i] = std::make_unique<Chip> (*this, i);
         addAndMakeVisible (*chips[(size_t) i]);
-        glyphs[(size_t) i] = makeGlyph (i);
     }
 
     param = state.getParameter (kFlavourID);
@@ -272,7 +183,7 @@ void FlavourBar::resized()
         for (int i = 0; i < kNumChips; ++i)
         {
             inkW[(size_t) i] = layoutLabel (labels[(size_t) i], font, Theme::flavourShort (i));
-            total += inkW[(size_t) i] + kGlyphW + kGlyphGap;
+            total += inkW[(size_t) i] + kLedD + kLedGap;
         }
         pad = ((float) getWidth() - total - kChipGap * (float) (kNumChips - 1)) / (float) (2 * kNumChips);
         if (pad >= 8.0f)
@@ -285,18 +196,15 @@ void FlavourBar::resized()
     for (int i = 0; i < kNumChips; ++i)
     {
         const auto idx = (size_t) i;
-        const float w = inkW[idx] + kGlyphW + kGlyphGap + 2.0f * pad;
+        const float w = inkW[idx] + kLedD + kLedGap + 2.0f * pad;
         chipBounds[idx] = { x, y, w, kChipH };
-
-        chipShapes[idx].clear();
-        chipShapes[idx].addRoundedRectangle (chipBounds[idx].reduced (0.5f), kChipH * 0.5f - 0.5f);
 
         const float contentX = x + pad;
         const float cy = y + kChipH * 0.5f;
-        glyphPlacement[idx] = juce::AffineTransform::translation (contentX + kGlyphW * 0.5f, cy);
+        ledCentres[idx] = { contentX + kLedD * 0.5f, cy };
 
         layoutLabel (labels[idx], font, Theme::flavourShort (i));
-        labels[idx].moveRangeOfGlyphs (0, -1, contentX + kGlyphW + kGlyphGap, cy);
+        labels[idx].moveRangeOfGlyphs (0, -1, contentX + kLedD + kLedGap, cy);
 
         chips[idx]->setBounds (chipBounds[idx].getSmallestIntegerContainer());
         x += w + kChipGap;
@@ -305,53 +213,27 @@ void FlavourBar::resized()
 
 void FlavourBar::paint (juce::Graphics& g)
 {
-    const juce::PathStrokeType glyphStroke (kGlyphStroke, juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
-    const juce::PathStrokeType outline (1.0f);
-
+    // Mode keys: the selected one is latched in and its LED is lit in that flavour's colour.
     for (int i = 0; i < kNumChips; ++i)
     {
         const auto idx = (size_t) i;
         const float sel = selectAmount[idx];
-        const float hov = hoverAmount[idx] * (1.0f - sel);
-        const bool down = chips[idx]->isDown();
-        const auto c = Theme::accent (i);
-        const auto& shape = chipShapes[idx];
-        const auto lift = juce::AffineTransform::translation (0.0f, down ? 0.0f : -1.0f * hov);
+        const auto& chip = *chips[idx];
+        const bool latched = i == selected;
+        const auto face = Theme::key (g, chipBounds[idx], chip.isOver(), chip.isDown(), latched);
+        const float dy = face.getY() - (chipBounds[idx].getY() + 0.5f);   // a pressed key moves its legend too
 
-        if (hov > 0.01f)   // soft contact shadow under a lifted chip
-        {
-            g.setColour (juce::Colours::black.withAlpha (0.35f * hov));
-            g.fillPath (shape, juce::AffineTransform::translation (0.0f, 1.5f));
-        }
+        Theme::led (g, ledCentres[idx].translated (0.0f, dy), kLedD, Theme::flavourLed (i), sel);
 
-        if (sel > 0.01f)
-            Theme::glow (g, shape, c, 1.0f, 0.55f * sel);
-
-        g.setColour (Theme::bg2.interpolatedWith (Theme::bg3, hov));
-        g.fillPath (shape, lift);
-
-        if (sel > 0.01f)
-        {
-            g.setColour (c.withAlpha (0.15f * sel));
-            g.fillPath (shape, lift);
-        }
-
-        g.setColour (Theme::line.interpolatedWith (c.withAlpha (0.9f), sel));
-        g.strokePath (shape, outline, lift);
-
-        // glyph carries a hint of its flavour colour even when not selected
-        g.setColour (Theme::textFaint.interpolatedWith (c, 0.35f + 0.65f * juce::jmax (sel, 0.5f * hov)));
-        g.strokePath (glyphs[idx], glyphStroke, glyphPlacement[idx].followedBy (lift));
-
-        g.setColour (Theme::textDim.interpolatedWith (Theme::text, juce::jmax (sel, 0.6f * hov)));
-        labels[idx].draw (g, lift);
+        g.setColour (Theme::textDim.interpolatedWith (Theme::text, juce::jmax (sel, chip.isOver() ? 0.6f : 0.0f)));
+        labels[idx].draw (g, juce::AffineTransform::translation (0.0f, dy));
     }
 
     if (showFocusRing)
     {
         const auto r = chipBounds[(size_t) selected].expanded (3.0f);
         g.setColour (accent.withAlpha (0.7f));
-        g.drawRoundedRectangle (r, r.getHeight() * 0.5f, 1.0f);
+        g.drawRoundedRectangle (r, Theme::keyRadius + 2.0f, 1.0f);
     }
 }
 

@@ -58,13 +58,11 @@ namespace
                 e->setAttribute ("value", 0.0);
     }
 
-    juce::String describeResult (const charm::Analyzer::Report& r, const charm::Analyzer::Suggestion& s)
+    /** The explanation shown under the Listen result (the source, tempo and settings are shown as a readout
+        above it, so the text only says why). */
+    juce::String describeResult (const charm::Analyzer::Report&, const charm::Analyzer::Suggestion& s)
     {
-        juce::String msg;
-        msg << "Heard " << juce::String (charm::Analyzer::className (r.sourceClass)).toLowerCase();
-        if (r.bpmConfidence >= 0.35f) msg << " at " << juce::String (juce::roundToInt (r.bpm)) << " BPM";   // (String (x, 0) would print full precision)
-        msg << ". " << s.reason;
-        return msg;
+        return juce::String (s.reason);
     }
 }
 
@@ -110,7 +108,7 @@ public:
             else if (have >= needed * 2.0)
             {
                 if (publish (request, ListenState::failed,
-                             "I could not hear anything yet. Play the part you want to treat, then press Listen again.", nullptr, nullptr))
+                             "Start playback of the part you want to treat, then press Listen again.", nullptr, nullptr))
                     owner.triggerAsyncUpdate();
                 attemptsOnHistory = 0;
             }
@@ -131,6 +129,7 @@ private:
         if (r != nullptr && s != nullptr)
         {
             owner.lastReport = *r;
+            owner.lastSuggestion = *s;
             owner.pendingSuggestion = *s;
             owner.suggestionPending = true;
             owner.pendingRequest = request;
@@ -408,6 +407,12 @@ charm::Analyzer::Report CharmAudioProcessor::getLastReport() const
 {
     const juce::SpinLock::ScopedLockType sl (resultLock);
     return lastReport;
+}
+
+charm::Analyzer::Suggestion CharmAudioProcessor::getLastSuggestion() const
+{
+    const juce::SpinLock::ScopedLockType sl (resultLock);
+    return lastSuggestion;
 }
 
 void CharmAudioProcessor::handleAsyncUpdate()

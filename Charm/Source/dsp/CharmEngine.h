@@ -111,7 +111,6 @@ public:
         }
     }
 
-    const VisTap& getVisTap() const noexcept { return vis; }
     /** UI thread: copies the newest telemetry frame into t; returns false if nothing new arrived. */
     bool pullTelemetry (CharmTelemetry& t) noexcept
     {
@@ -384,7 +383,6 @@ private:
             bR[i] = safety (bR[i] * g, std::abs (dR[i] * gr), fixedHere);
             inE += (double) dL[i] * dL[i] + (double) dR[i] * dR[i];
             outE += (double) L[i] * L[i] + (double) bR[i] * bR[i];
-            vis.push (0.5f * (dL[i] + dR[i]), 0.5f * (wL[i] + wR[i]));
         }
         if (fixedHere != 0) repaired.fetch_add (fixedHere, std::memory_order_relaxed);   // one lock-free add per chunk
         if (mono) { /* mono hosts: fold the stereo result */ for (int i = 0; i < n; ++i) L[i] = 0.5f * (L[i] + bR[i]); }
@@ -459,7 +457,6 @@ private:
     double freeBeats = 0;
 
     ResolvedParams current;
-    VisTap vis;
     TripleBuffer<CharmTelemetry> telemetry;
     uint32_t serial = 0;
     static_assert (std::atomic<uint32_t>::is_always_lock_free, "the repair counter is updated on the audio thread");

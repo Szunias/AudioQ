@@ -67,7 +67,7 @@ namespace
 //======================================================================================================
 BottomStrip::BottomStrip()
 {
-    setTitle ("What MAGIC is doing");
+    setTitle ("Engine");
     setDescription ("Activity of drive, echo, space, motion and width, input and output levels and loudness.");
     setInterceptsMouseClicks (true, false);   // only for the tooltips
     lastTime = juce::Time::getMillisecondCounterHiRes();
@@ -88,7 +88,7 @@ void BottomStrip::resized()
     {
         const float x = x0 + (float) i * (bw + gap);
         barHead[(size_t) i]  = { x, 26.0f, bw, 11.0f };
-        barTrack[(size_t) i] = { x, 41.0f, bw, 4.0f };
+        barTrack[(size_t) i] = { x, 40.0f, bw, 5.0f };
     }
 
     // meters: [IN] [=====-----] [-18.2 LUFS]   [AUTO chip]
@@ -206,10 +206,10 @@ void BottomStrip::paint (juce::Graphics& g)
     const auto b = getLocalBounds().toFloat();
     drawPanel (g, b);
 
-    // ---- left: what MAGIC is doing
+    // ---- left: engine activity
     g.setFont (Theme::label());
     g.setColour (Theme::textDim);
-    g.drawText ("WHAT MAGIC IS DOING", juce::Rectangle<float> (16.0f, 8.0f, 220.0f, 13.0f), juce::Justification::centredLeft, false);
+    g.drawText ("ENGINE", juce::Rectangle<float> (16.0f, 8.0f, 220.0f, 13.0f), juce::Justification::centredLeft, false);
 
     const auto nameFont = caps (9.5f, 0.1f);
     const auto smallFont = Theme::font (9.5f);
@@ -230,17 +230,7 @@ void BottomStrip::paint (juce::Graphics& g)
             g.drawText (echoText, head, juce::Justification::centredRight, false);
         }
 
-        g.setColour (Theme::bg3);
-        g.fillRoundedRectangle (track, 2.0f);
-        if (v > 0.004f)
-        {
-            const auto lit = track.withWidth (juce::jmax (track.getHeight(), track.getWidth() * v));
-            g.setColour (accent.withAlpha (0.16f));
-            g.fillRoundedRectangle (lit.expanded (0.0f, 2.0f), 4.0f);
-            g.setGradientFill (juce::ColourGradient (accent.withAlpha (0.55f), lit.getX(), 0.0f,
-                                                     accent, lit.getRight(), 0.0f, false));
-            g.fillRoundedRectangle (lit, 2.0f);
-        }
+        Theme::segmentRow (g, track, kSegments, v * (float) kSegments, accent, 1.5f);
     }
 
     // divider
@@ -270,16 +260,16 @@ void BottomStrip::paint (juce::Graphics& g)
         g.drawText ("LUFS", r.withLeft (r.getRight() - unitW).translated (0.0f, 0.5f), juce::Justification::centredRight, false);
     }
 
-    // auto-gain chip
+    // auto-gain readout
     if (autoText.isNotEmpty())
     {
         const auto chip = chipArea.reduced (0.5f);
-        g.setColour (accent.withAlpha (0.10f));
-        g.fillRoundedRectangle (chip, 7.0f);
-        g.setColour (accent.withAlpha (0.45f));
-        g.drawRoundedRectangle (chip, 7.0f, 1.0f);
-        g.setFont (caps (8.5f, 0.14f));
-        g.setColour (accent);
+        g.setColour (Theme::bg0.withAlpha (0.55f));
+        g.fillRoundedRectangle (chip, 4.0f);
+        g.setColour (Theme::line);
+        g.drawRoundedRectangle (chip, 4.0f, 1.0f);
+        g.setFont (caps (8.5f, 0.08f));
+        g.setColour (Theme::textFaint);
         g.drawText ("AUTO", chip.withHeight (15.0f).translated (0.0f, 2.0f), juce::Justification::centred, false);
         g.setFont (Theme::font (11.0f));
         g.setColour (Theme::text);
@@ -289,8 +279,8 @@ void BottomStrip::paint (juce::Graphics& g)
 
 void BottomStrip::drawMeter (juce::Graphics& g, const Meter& m, juce::Rectangle<float> track, bool isOut)
 {
-    g.setColour (Theme::bg3);
-    g.fillRoundedRectangle (track, 2.5f);
+    g.setColour (Theme::bg0.withAlpha (0.85f));
+    g.fillRect (track);
 
     // faint scale ticks at -48 / -36 / -24 / -12 / -6 dB
     g.setColour (Theme::bg1.withAlpha (0.9f));
@@ -300,23 +290,22 @@ void BottomStrip::drawMeter (juce::Graphics& g, const Meter& m, juce::Rectangle<
     const float u = dbToUnit (m.drawn);
     if (u > 0.002f)
     {
-        const auto lit = track.withWidth (juce::jmax (track.getHeight(), track.getWidth() * u));
-        const auto base = isOut ? accent : Theme::textDim;
-        g.setGradientFill (juce::ColourGradient (base.withAlpha (0.45f), track.getX(), 0.0f, base.withAlpha (0.95f), track.getRight(), 0.0f, false));
-        g.fillRoundedRectangle (lit, 2.5f);
+        const auto lit = track.withWidth (track.getWidth() * u);
+        g.setColour (isOut ? Theme::text.withAlpha (0.78f) : Theme::textDim);
+        g.fillRect (lit);
 
-        // the top of the scale warms up: -6 .. -1 dB amber, above -1 dB red
+        // the top of the scale: -6 .. -1 dB in the lamp colour, above -1 dB red
         const float warnX = track.getX() + track.getWidth() * dbToUnit (-6.0f);
         const float hotX  = track.getX() + track.getWidth() * dbToUnit (-1.0f);
         if (lit.getRight() > warnX)
         {
-            g.setColour (Theme::warn.withAlpha (0.9f));
+            g.setColour (Theme::lamp);
             g.fillRect (juce::Rectangle<float> (warnX, track.getY(), juce::jmin (lit.getRight(), hotX) - warnX, track.getHeight()));
         }
         if (lit.getRight() > hotX)
         {
             g.setColour (Theme::hot);
-            g.fillRoundedRectangle (juce::Rectangle<float> (hotX, track.getY(), lit.getRight() - hotX, track.getHeight()), 1.5f);
+            g.fillRect (juce::Rectangle<float> (hotX, track.getY(), lit.getRight() - hotX, track.getHeight()));
         }
     }
 
@@ -340,5 +329,5 @@ juce::String BottomStrip::getTooltip()
     if (rightArea.contains (p))
         return "Input and output levels (bars, dBFS) and short-term loudness (LUFS). With Auto Gain on, "
                "OUT stays close to IN while you turn MAGIC.";
-    return "What MAGIC is doing right now: each bar shows how hard that part of CHARM is working.";
+    return "Engine activity: each meter shows how hard that stage of CHARM is working right now.";
 }

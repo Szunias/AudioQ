@@ -9,34 +9,6 @@
 
 namespace charm
 {
-/** Wait-free visualisation tap: the audio thread writes, the UI reads the most recent samples (torn reads are harmless). */
-struct VisTap
-{
-    static constexpr int kSize = 4096;
-    std::array<std::atomic<float>, kSize> dry {}, wet {};
-    std::atomic<int> write { 0 };
-
-    void push (float d, float w) noexcept
-    {
-        const int i = write.load (std::memory_order_relaxed);
-        dry[(size_t) i].store (d, std::memory_order_relaxed);
-        wet[(size_t) i].store (w, std::memory_order_relaxed);
-        write.store ((i + 1) & (kSize - 1), std::memory_order_release);
-    }
-    /** Copies the latest n samples (oldest first). */
-    void read (float* d, float* w, int n) const noexcept
-    {
-        n = std::min (n, kSize);
-        const int end = write.load (std::memory_order_acquire);
-        for (int k = 0; k < n; ++k)
-        {
-            const int i = (end - n + k) & (kSize - 1);
-            if (d) d[k] = dry[(size_t) i].load (std::memory_order_relaxed);
-            if (w) w[k] = wet[(size_t) i].load (std::memory_order_relaxed);
-        }
-    }
-};
-
 struct CharmTelemetry
 {
     float inDb = -100, outDb = -100, wetDb = -100;   // block RMS (dBFS)

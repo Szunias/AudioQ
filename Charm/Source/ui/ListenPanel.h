@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../PluginProcessor.h"
+#include <array>
 #include <memory>
 
 /**
@@ -47,7 +48,9 @@ private:
     void paintResult (juce::Graphics&, juce::Rectangle<float>);
     void paintFailed (juce::Graphics&, juce::Rectangle<float>);
 
-    static constexpr float kResultTextTop = 76.0f;   // explanation text offset inside the result card
+    static constexpr const char* kRows[] = { "FLAVOUR", "MAGIC", "TONE", "MIX-READY", "TEMPO" };   // guide + result readout
+    static constexpr float kRowH = 18.0f;                                    // result readout row height
+    static constexpr float kResultTextTop = 28.0f + 5.0f * kRowH + 8.0f;     // explanation text offset inside the result card
 
     CharmAudioProcessor& proc;
     std::unique_ptr<ListenButton> listenButton;
@@ -55,13 +58,14 @@ private:
 
     State state = State::idle;
     charm::Analyzer::Report report {};
-    juce::String message, classText, tempoText, brightnessText, confidenceText, hintText;
+    juce::String message, classText, confidenceText, hintText;
+    std::array<juce::String, 5> rowValues;   // what the last Listen set, in kRows order
     juce::TextLayout messageLayout;
     juce::Rectangle<float> cardArea, hintArea;
     float inputShown = -100.0f, inputDrawn = -100.0f;
     juce::Rectangle<float> inputMeterArea() const;
     void drawInputMeter (juce::Graphics&, juce::Rectangle<float>);
-    juce::Colour accent { 0xffffb547 };
+    juce::Colour accent { 0xffe9a93b };
     bool undoShowsRedo = false;
     bool pillUndid = false;      // the pill itself undid the Listen step shown on the card
     int serialAfterPill = 0;     // ParamUndo history serial right after that undo

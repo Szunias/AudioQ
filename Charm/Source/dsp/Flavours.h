@@ -25,15 +25,30 @@ inline const char* flavourName (int f)
     return names[std::clamp (f, 0, (int) numFlavours - 1)];
 }
 
+/** What the flavour does, in one plain sentence (tooltips, screen readers). */
 inline const char* flavourTagline (int f)
 {
     static const char* lines[] = {
-        "Warm tape slap that blooms into singing echoes",
-        "Lush, floating space for vocals and leads",
-        "Shimmering octave cascades and sparkle",
-        "Drive, crunch and attitude",
-        "Width, depth and polish without the mud",
-        "Deep ping-pong echoes and filter throws",
+        "Tape delay (dotted 1/8 and 1/4) with wow and tape saturation; the repeats get darker as MAGIC rises.",
+        "Large diffuse hall (2 to 6 s decay) with chorus and soft, diffused echoes; a touch of shimmer at the top.",
+        "Octave-up shimmer into a long, bright hall (3 to 10 s decay) with ping-pong echoes.",
+        "Saturation that gets harder as MAGIC rises, short 1/16 and 1/8 slaps and a moving filter.",
+        "Mid/side widening, short 11 / 17 ms side delays, chorus and a small room.",
+        "Dark ping-pong echoes (dotted 1/8) with high feedback, a moving filter and tape age.",
+    };
+    return lines[std::clamp (f, 0, (int) numFlavours - 1)];
+}
+
+/** The flavour's signal chain as a short panel legend. */
+inline const char* flavourChain (int f)
+{
+    static const char* lines[] = {
+        "TAPE DELAY \xc2\xb7 WOW \xc2\xb7 SATURATION",
+        "HALL \xc2\xb7 CHORUS \xc2\xb7 DIFFUSE ECHO",
+        "SHIMMER +12 \xc2\xb7 LONG HALL",
+        "DRIVE \xc2\xb7 SLAP \xc2\xb7 FILTER",
+        "M/S WIDTH \xc2\xb7 HAAS \xc2\xb7 CHORUS",
+        "PING-PONG \xc2\xb7 FILTER \xc2\xb7 TAPE",
     };
     return lines[std::clamp (f, 0, (int) numFlavours - 1)];
 }

@@ -5,12 +5,10 @@
 #include <memory>
 
 /**
-    Flavour selector (428 x 50 design units): six pill chips bound to the "FLAVOUR" choice parameter.
+    Flavour selector (428 x 50 design units): six mode keys bound to the "FLAVOUR" choice parameter.
 
-    Each chip carries a small line glyph (tape reels, cloud, sparkle, flame, double arrow,
-    speaker with echo arcs) and its short name. The selected chip is tinted with its own flavour
-    colour, outlined and softly glowing; the others sit back in bg2 with dim text and lift a
-    little on hover. Selection and hover changes ease in over ~150 ms.
+    Each key is a hardware-style key with a small LED and the flavour's name. The selected key is latched
+    in and its LED is lit in that flavour's colour; the LED fades over ~70 ms when the selection moves.
 
     Click selects (one undoable gesture). With keyboard focus: Left/Right (and Home/End) move the
     selection. Each chip is an accessible radio button with the flavour tagline as its tooltip.
@@ -51,14 +49,13 @@ private:
 
     std::array<std::unique_ptr<Chip>, kNumChips> chips;
     std::array<juce::Rectangle<float>, kNumChips> chipBounds;
-    std::array<juce::Path, kNumChips> chipShapes, glyphs;
-    std::array<juce::AffineTransform, kNumChips> glyphPlacement;
+    std::array<juce::Point<float>, kNumChips> ledCentres;
     std::array<juce::GlyphArrangement, kNumChips> labels;
     std::array<float, kNumChips> hoverAmount {}, selectAmount {};
 
     int selected = 0;
     bool showFocusRing = false;
-    juce::Colour accent { 0xffffb547 };
+    juce::Colour accent { 0xffe9a93b };   // focus ring (the lamp colour)
     double lastTickMs = 0.0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (FlavourBar)

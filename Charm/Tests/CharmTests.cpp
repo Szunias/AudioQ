@@ -734,15 +734,18 @@ void p15Editor()
             rig.run (Vec (in.begin() + (long) pos, in.begin() + (long) pos + chunk), Vec (in.begin() + (long) pos, in.begin() + (long) pos + chunk));
             if (ce != nullptr) ce->refreshFromProcessor();
         }
+        auto file = save (*ed, "charm_" + juce::String (charm::flavourName (f)).removeCharacters (" ").toLowerCase() + ".png");
+        report ("P15", juce::String ("editor renders: ") + charm::flavourName (f), file.existsAsFile(), file.getFullPathName());
         if (f == 0)
         {
+            // the Listen result card (Listen sets the flavour, so this comes after the Tape Echo snapshot)
             rig.p->startListening();
             waitFor ([&] { return rig.p->getListenState() == CharmAudioProcessor::ListenState::done; }, 3.0);
             waitFor ([] { return false; }, 0.1);
             if (ce != nullptr) for (int k = 0; k < 30; ++k) ce->refreshFromProcessor();
+            auto done = save (*ed, "charm_listen_done.png", 2.0f);
+            report ("P15", "Listen result renders", done.existsAsFile(), done.getFullPathName());
         }
-        auto file = save (*ed, "charm_" + juce::String (charm::flavourName (f)).removeCharacters (" ").toLowerCase() + ".png");
-        report ("P15", juce::String ("editor renders: ") + charm::flavourName (f), file.existsAsFile(), file.getFullPathName());
 
         if (f == 1)
         {

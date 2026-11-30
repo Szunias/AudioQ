@@ -8,7 +8,7 @@
 /**
     The header (880 x 48 design units).
 
-    Left: the CHARM wordmark (vector, wide-kerned, with an accent spark) and "by Szunio".
+    Left: the CHARM wordmark (monoline vector letters, a sibling of GOBO's) and "by Szunio".
     Centre: preset browser  < [CATEGORY  Name *  v] >  (menu grouped by category, factory then User,
             "Save preset..." and "Open preset folder"; "*" when the sound differs from the preset).
     Right: SURPRISE (click = new variation, Shift-click / right-click = different flavour too),
@@ -76,13 +76,11 @@ private:
 
     std::vector<juce::RangedAudioParameter*> soundParams;   // what a preset stores (session params excluded)
 
-    juce::Path wordmark, spark;
+    juce::Path wordmark;
     juce::Rectangle<float> wordmarkBounds;
-    juce::Point<float> sparkCentre;
-    juce::Colour accent { 0xffffb547 };
+    juce::Colour accent { 0xffe9a93b };
     juce::String undoTip, redoTip;
     int slowCounter = 0, attachPoll = 0;
-    bool bypassedShown = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (HeaderBar)
 };

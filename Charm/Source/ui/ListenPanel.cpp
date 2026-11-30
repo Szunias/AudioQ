@@ -44,13 +44,6 @@ namespace
                 return;
         }
     }
-
-    const char* brightnessName (float centroidHz) noexcept
-    {
-        if (centroidHz < 1500.0f) return "Dark";
-        if (centroidHz > 3500.0f) return "Bright";
-        return "Balanced";
-    }
 }
 
 //======================================================================================================
@@ -105,46 +98,18 @@ public:
 
     void paintButton (juce::Graphics& g, bool over, bool down) override
     {
-        auto r = getLocalBounds().toFloat().reduced (0.5f);
-        if (down) r.translate (0.0f, 1.0f);
         const bool listening = mode == State::listening;
-        constexpr float corner = 6.0f;
-
-        // key body: flat, slightly raised, with a hairline highlight on the top edge
-        g.setGradientFill (juce::ColourGradient::vertical (Theme::bg3.brighter (down ? 0.0f : 0.07f), r.getY(),
-                                                           Theme::bg2.darker (0.05f), r.getBottom()));
-        g.fillRoundedRectangle (r, corner);
-        g.setColour (juce::Colours::white.withAlpha (down ? 0.02f : 0.07f));
-        g.fillRect (r.reduced (corner, 0.0f).withHeight (1.0f).translated (0.0f, 1.0f));
-        g.setColour (Theme::line.brighter (over ? 0.55f : 0.2f));
-        g.drawRoundedRectangle (r, corner, 1.0f);
+        const auto r = Theme::key (g, getLocalBounds().toFloat(), over, down, false, 6.0f);
 
         // status LED
         const auto ledC = juce::Point<float> (r.getX() + 17.0f, listening ? r.getY() + 17.0f : r.getCentreY());
-        const auto led = juce::Rectangle<float> (8.0f, 8.0f).withCentre (ledC);
-        const auto lit = mode == State::failed ? Theme::warn : accent;
         const bool isLit = mode == State::done || mode == State::failed || (listening && ledOn);
-        if (isLit)
-        {
-            g.setColour (lit.withAlpha (0.16f));
-            g.fillEllipse (led.expanded (3.0f));
-            g.setColour (lit);
-            g.fillEllipse (led);
-            g.setColour (juce::Colours::white.withAlpha (0.35f));
-            g.fillEllipse (led.reduced (2.5f).translated (-0.8f, -0.8f));
-        }
-        else
-        {
-            g.setColour (Theme::bg0);
-            g.fillEllipse (led);
-            g.setColour (lit.withAlpha (listening ? 0.45f : 0.3f));
-            g.drawEllipse (led.reduced (0.5f), 1.0f);
-        }
+        Theme::led (g, ledC, 8.0f, mode == State::failed ? Theme::warn : accent, isLit ? 1.0f : 0.0f);
 
         // caption (left) and state (right)
         const float textX = r.getX() + 31.0f;
         const auto textRow = juce::Rectangle<float> (textX, ledC.y - 8.0f, r.getRight() - 12.0f - textX, 16.0f);
-        g.setFont (caps (12.5f, 0.24f));
+        g.setFont (caps (12.5f, 0.2f));
         g.setColour (over || listening ? Theme::text : Theme::text.withAlpha (0.9f));
         g.drawText (listening ? "LISTENING" : "LISTEN", textRow, juce::Justification::centredLeft, false);
 
@@ -164,25 +129,20 @@ public:
         if (listening)
         {
             const auto meter = juce::Rectangle<float> (r.getX() + 12.0f, r.getBottom() - 15.0f, r.getWidth() - 24.0f, 5.0f);
-            const float gap = 2.0f, segW = (meter.getWidth() - gap * (float) (kSegments - 1)) / (float) kSegments;
-            for (int i = 0; i < kSegments; ++i)
-            {
-                g.setColour (i < litSegments ? accent : Theme::bg0.withAlpha (0.8f));
-                g.fillRect (juce::Rectangle<float> (meter.getX() + (float) i * (segW + gap), meter.getY(), segW, meter.getHeight()));
-            }
+            Theme::segmentRow (g, meter, kSegments, (float) litSegments, accent);
         }
     }
 
 private:
     static constexpr int kSegments = 20;
     State mode = State::idle;
-    juce::Colour accent { 0xffffb547 };
+    juce::Colour accent { 0xffe9a93b };
     bool ledOn = false;
     int litSegments = 0;
 };
 
 //======================================================================================================
-/** Small rounded text button ("Listen again", "Undo"). */
+/** Small text key ("Listen again", "Cancel", "Undo"). */
 class ListenPanel::TextPill : public juce::Button
 {
 public:
@@ -196,30 +156,16 @@ public:
 
     void paintButton (juce::Graphics& g, bool over, bool down) override
     {
-        const auto r = getLocalBounds().toFloat().reduced (0.5f);
-        const float rad = r.getHeight() * 0.5f;
         const bool enabled = isEnabled();
-        const float a = enabled ? 1.0f : 0.35f;
-
-        g.setColour ((primary ? accent.withAlpha (over && enabled ? 0.16f : 0.10f) : (over && enabled ? Theme::bg3 : Theme::bg2)).withMultipliedAlpha (a));
-        g.fillRoundedRectangle (r, rad);
-        g.setColour ((primary ? accent.withAlpha (0.55f) : Theme::line.brighter (over && enabled ? 0.4f : 0.12f)).withMultipliedAlpha (a));
-        g.drawRoundedRectangle (r, rad, 1.0f);
-
-        g.setFont (Theme::font (11.5f, true));
-        g.setColour ((primary ? Theme::text : (over && enabled ? Theme::text : Theme::textDim)).withMultipliedAlpha (a));
+        const auto r = Theme::key (g, getLocalBounds().toFloat(), over, down, false, Theme::keyRadius, enabled);
+        g.setFont (Theme::font (11.5f, primary));
+        g.setColour (! enabled ? Theme::textFaint : (primary || over ? Theme::text : Theme::textDim));
         g.drawText (getButtonText(), r, juce::Justification::centred, false);
-
-        if (down && enabled)
-        {
-            g.setColour (juce::Colours::black.withAlpha (0.15f));
-            g.fillRoundedRectangle (r, rad);
-        }
     }
 
 private:
     const bool primary;
-    juce::Colour accent { 0xffffb547 };
+    juce::Colour accent { 0xffe9a93b };
 };
 
 //======================================================================================================
@@ -383,11 +329,19 @@ void ListenPanel::stateChanged()
         {
             pillUndid = false;   // a new result: the pill starts by offering to undo it
             report = proc.getLastReport();
-            classText = charm::Analyzer::className (report.sourceClass);
-            tempoText = report.bpmConfidence >= 0.35f ? juce::String (juce::roundToInt (report.bpm)) + " BPM" : juce::String();
-            brightnessText = brightnessName (report.brightness);
-            confidenceText = juce::String (juce::roundToInt (juce::jlimit (0.0f, 1.0f, report.classConfidence) * 100.0f)) + " % SURE";
-            hintText = "Done. Here is what I heard.";
+            const auto sug = proc.getLastSuggestion();
+            const float conf = juce::jlimit (0.0f, 1.0f, report.classConfidence);
+            const bool sure = conf >= charm::Analyzer::kSureEnough;
+            classText = sure ? juce::String (charm::Analyzer::className (report.sourceClass)) : juce::String ("Unclear");
+            confidenceText = sure ? juce::String (juce::roundToInt (conf * 100.0f)) + " % MATCH" : juce::String ("LOW MATCH");
+            const int tone = juce::roundToInt (sug.tone * 100.0f);
+            rowValues = { charm::flavourName (sug.flavour),
+                          juce::String (juce::roundToInt (sug.magic * 100.0f)),
+                          tone == 0 ? juce::String ("Neutral") : (tone < 0 ? "Dark " + juce::String (-tone) : "Bright " + juce::String (tone)),
+                          juce::String (juce::roundToInt (sug.duck * 100.0f)) + " %",
+                          report.bpmConfidence >= 0.35f ? juce::String (juce::roundToInt (report.bpm)) + " BPM"
+                                                        : juce::String (juce::CharPointer_UTF8 ("\xe2\x80\x94")) };
+            hintText = "Settings applied. Undo reverts.";
             againButton->setButtonText ("Listen again");
             againButton->setTitle ("Listen again");
             againButton->setTooltip ("Listen again to the part that is playing now and set CHARM up for it.");
@@ -401,7 +355,7 @@ void ListenPanel::stateChanged()
         }
 
         case State::failed:
-            hintText = "Nothing reached CHARM yet";
+            hintText = "Check that the track is playing";
             againButton->setButtonText ("Listen again");
             againButton->setTitle ("Listen again");
             againButton->setTooltip ("Start your track, then listen again.");
@@ -419,7 +373,14 @@ void ListenPanel::pollMessage()
     auto m = proc.getListenMessage().trim();
     if (m == message) return;
     message = m;
-    setDescription (hintText + " " + message);   // screen readers get the explanation too
+    juce::String readout;   // screen readers get the readout and the explanation too
+    if (state == State::done)
+    {
+        readout << "Source: " << classText << ", " << confidenceText.toLowerCase() << ".";
+        for (size_t i = 0; i < rowValues.size(); ++i)
+            readout << " " << juce::String (kRows[i]).toLowerCase() << " " << rowValues[i] << ".";
+    }
+    setDescription (hintText + " " + readout + " " + message);
     rebuildMessageLayout();
     repaint (cardArea.getSmallestIntegerContainer());
 }
@@ -515,9 +476,8 @@ void ListenPanel::paintGuide (juce::Graphics& g, juce::Rectangle<float> card)
     g.setColour (Theme::textFaint);
     g.drawText ("SETS UP", inner.withHeight (12.0f), juce::Justification::centredLeft, false);
 
-    static const char* const rows[] = { "FLAVOUR", "MAGIC", "TONE", "MIX-READY", "TEMPO" };
     float y = inner.getY() + 22.0f;
-    for (const auto* name : rows)
+    for (const auto* name : kRows)
     {
         const auto row = juce::Rectangle<float> (inner.getX(), y, inner.getWidth(), 26.0f);
         g.setColour (Theme::line);
@@ -535,7 +495,7 @@ void ListenPanel::paintGuide (juce::Graphics& g, juce::Rectangle<float> card)
 
     g.setFont (Theme::font (10.5f));
     g.setColour (Theme::textFaint);
-    g.drawFittedText ("Works on vocals, drums, bass, keys, guitars and full mixes. One click undoes it.",
+    g.drawFittedText ("Reads vocals, drums, bass, keys and pads, guitars and full mixes. Undo reverts the set-up.",
                       juce::Rectangle<float> (inner.getX(), y + 10.0f, inner.getWidth(), 58.0f).toNearestInt(),
                       juce::Justification::topLeft, 4, 1.0f);
 }
@@ -568,44 +528,38 @@ void ListenPanel::paintResult (juce::Graphics& g, juce::Rectangle<float> card)
 {
     const auto inner = card.reduced (12.0f, 11.0f);
 
-    // Vocal ............ 84 % SURE
-    //                    [=====---]
+    // Vocal ........ 84 % MATCH
+    //                [=====-----]
     const float conf = juce::jlimit (0.0f, 1.0f, report.classConfidence);
-    const auto row = inner.withHeight (24.0f);
-    const auto bar = juce::Rectangle<float> (row.getRight() - 46.0f, row.getBottom() - 6.0f, 46.0f, 4.0f);
-    g.setFont (Theme::font (17.0f, true));
+    const auto row = inner.withHeight (22.0f);
+    const auto bar = juce::Rectangle<float> (row.getRight() - 50.0f, row.getBottom() - 5.0f, 50.0f, 4.0f);
+    g.setFont (Theme::font (15.0f, true));
     g.setColour (Theme::text);
     g.drawFittedText (classText, row.withRight (bar.getX() - 6.0f).toNearestInt(), juce::Justification::centredLeft, 1, 0.8f);
-    g.setFont (caps (8.5f, 0.1f));
+    g.setFont (caps (8.0f, 0.08f));
     g.setColour (Theme::textFaint);
-    g.drawText (confidenceText,
-                juce::Rectangle<float> (bar.getX() - 30.0f, row.getY() + 1.0f, bar.getWidth() + 30.0f, 10.0f), juce::Justification::centredRight, false);
-    g.setColour (Theme::bg3);
-    g.fillRoundedRectangle (bar, 2.0f);
-    g.setColour (accent);
-    g.fillRoundedRectangle (bar.withWidth (juce::jmax (4.0f, bar.getWidth() * conf)), 2.0f);
+    g.drawText (confidenceText, juce::Rectangle<float> (bar.getX() - 30.0f, row.getY() + 1.0f, bar.getWidth() + 30.0f, 10.0f),
+                juce::Justification::centredRight, false);
+    Theme::segmentRow (g, bar, 10, conf * 10.0f, conf >= charm::Analyzer::kSureEnough ? accent : Theme::textFaint, 1.0f);
 
-    // stats
-    const float statY = row.getBottom() + 9.0f;
-    const float colW = inner.getWidth() * 0.5f;
-    int col = 0;
-    auto stat = [&] (const char* name, const juce::String& value)
+    // what Listen set: the guide's rows, filled in
+    float y = inner.getY() + 28.0f;
+    for (size_t i = 0; i < rowValues.size(); ++i)
     {
-        const float x = inner.getX() + colW * (float) col++;
-        g.setFont (caps (8.5f));
-        g.setColour (Theme::textFaint);
-        g.drawText (name, juce::Rectangle<float> (x, statY, colW, 11.0f), juce::Justification::centredLeft, false);
-        g.setFont (Theme::font (13.0f));
+        const auto r = juce::Rectangle<float> (inner.getX(), y, inner.getWidth(), kRowH);
+        g.setColour (Theme::line);
+        g.fillRect (r.withHeight (1.0f));
+        g.setFont (caps (8.5f, 0.08f));
+        g.setColour (Theme::textDim);
+        g.drawText (kRows[i], r.translated (0.0f, 1.0f), juce::Justification::centredLeft, false);
+        g.setFont (Theme::font (11.5f));
         g.setColour (Theme::text);
-        g.drawText (value, juce::Rectangle<float> (x, statY + 12.0f, colW, 16.0f), juce::Justification::centredLeft, false);
-    };
-    if (tempoText.isNotEmpty()) stat ("TEMPO", tempoText);
-    stat ("BRIGHTNESS", brightnessText);
-
-    // divider + plain-language explanation
-    const float divY = inner.getY() + kResultTextTop - 7.0f;
+        g.drawText (rowValues[i], r.translated (0.0f, 1.0f), juce::Justification::centredRight, false);
+        y += kRowH;
+    }
     g.setColour (Theme::line);
-    g.fillRect (juce::Rectangle<float> (inner.getX(), divY, inner.getWidth(), 1.0f));
+    g.fillRect (juce::Rectangle<float> (inner.getX(), y, inner.getWidth(), 1.0f));
+
     if (message.isNotEmpty())
         messageLayout.draw (g, inner.withTrimmedTop (kResultTextTop));
 }
@@ -615,7 +569,7 @@ void ListenPanel::paintFailed (juce::Graphics& g, juce::Rectangle<float> card)
     const auto inner = card.reduced (12.0f, 11.0f);
     g.setFont (caps (9.0f));
     g.setColour (Theme::warn);
-    g.drawText ("NOTHING HEARD YET", inner.withHeight (12.0f), juce::Justification::centredLeft, false);
+    g.drawText ("NO SIGNAL", inner.withHeight (12.0f), juce::Justification::centredLeft, false);
     if (message.isNotEmpty())
         messageLayout.draw (g, inner.withTrimmedTop (22.0f));
     drawInputMeter (g, inputMeterArea());   // shows at once whether audio reaches CHARM at all

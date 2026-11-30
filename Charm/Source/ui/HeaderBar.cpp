@@ -50,6 +50,71 @@ namespace
     }
 }
 
+namespace
+{
+    /** The CHARM wordmark as monoline geometric letters (a sibling of GOBO's): cap height H, stroke w, origin at the
+        top left of the cap height. Round letters overshoot a little, straight ones end flat on the cap lines. */
+    juce::Path makeWordmark (float H, float w, float& advanceOut)
+    {
+        using MC = juce::MathConstants<float>;
+        const float half = w * 0.5f, over = H * 0.015f;
+        const float gapRound = H * 0.13f, gapStraight = H * 0.17f;
+        juce::Path lines;
+        float x = 0.0f;
+
+        // C: a circle open towards 3 o'clock
+        {
+            const float D = H + 2.0f * over, r = (D - w) * 0.5f, g = MC::pi * 0.23f;
+            lines.addCentredArc (x + D * 0.5f, H * 0.5f, r, r, 0.0f, MC::halfPi + g, MC::halfPi + MC::twoPi - g, true);
+            x += D - gapRound * 0.3f;   // the open side already carries its own space
+        }
+        // H
+        {
+            const float W = H * 0.70f;
+            lines.startNewSubPath (x + half, 0.0f);      lines.lineTo (x + half, H);
+            lines.startNewSubPath (x + W - half, 0.0f);  lines.lineTo (x + W - half, H);
+            lines.startNewSubPath (x + half, H * 0.5f);  lines.lineTo (x + W - half, H * 0.5f);
+            x += W + gapStraight;
+        }
+        // A: an arch with a crossbar
+        {
+            const float W = H * 0.74f, r = (W - w) * 0.5f, top = half + r;
+            lines.startNewSubPath (x + half, H);
+            lines.lineTo (x + half, top);
+            lines.addCentredArc (x + W * 0.5f, top, r, r, 0.0f, -MC::halfPi, MC::halfPi, false);
+            lines.lineTo (x + W - half, H);
+            lines.startNewSubPath (x + half, H * 0.6f);  lines.lineTo (x + W - half, H * 0.6f);
+            x += W + gapStraight;
+        }
+        // R: stem, a bowl down to just below the middle, and a straight leg
+        {
+            const float W = H * 0.64f, yM = H * 0.54f, rt = (yM - half) * 0.5f, bx = x + W - half - rt;
+            lines.startNewSubPath (x + half, H);
+            lines.lineTo (x + half, half);
+            lines.lineTo (bx, half);
+            lines.addCentredArc (bx, half + rt, rt, rt, 0.0f, 0.0f, MC::pi, false);
+            lines.lineTo (x + half, yM);
+            lines.startNewSubPath (x + W * 0.42f, yM);   lines.lineTo (x + W - half, H);
+            x += W + gapStraight;
+        }
+        // M: two stems and a V
+        {
+            const float W = H * 0.90f, yV = H * 0.66f;
+            lines.startNewSubPath (x + half, H);         lines.lineTo (x + half, 0.0f);
+            lines.startNewSubPath (x + W - half, H);     lines.lineTo (x + W - half, 0.0f);
+            lines.startNewSubPath (x + half, w * 0.55f);
+            lines.lineTo (x + W * 0.5f, yV);
+            lines.lineTo (x + W - half, w * 0.55f);
+            x += W;
+        }
+
+        juce::Path filled;
+        juce::PathStrokeType (w, juce::PathStrokeType::mitered, juce::PathStrokeType::butt).createStrokedPath (filled, lines);
+        advanceOut = x;
+        return filled;
+    }
+}
+
 //======================================================================================================
 /** Small square icon button (chevrons, undo / redo, power, menu dots). */
 class HeaderBar::IconButton : public juce::Button
@@ -76,7 +141,7 @@ public:
         if (enabled && (over || down))
         {
             g.setColour (down ? Theme::bg3 : Theme::bg2);
-            g.fillRoundedRectangle (r, 7.0f);
+            g.fillRoundedRectangle (r, Theme::keyRadius);
         }
 
         auto ink = ! enabled ? Theme::textFaint.withAlpha (0.45f) : (over ? Theme::text : Theme::textDim);
@@ -84,8 +149,6 @@ public:
         {
             const bool bypassed = getToggleState();
             ink = bypassed ? (over ? Theme::textDim : Theme::textFaint) : accent;
-            if (! bypassed)
-                Theme::glow (g, path, accent, 1.0f, over ? 0.6f : 0.35f);
         }
 
         g.setColour (ink);
@@ -141,7 +204,7 @@ private:
     }
 
     const Glyph glyph;
-    juce::Colour accent { 0xffffb547 };
+    juce::Colour accent { 0xffe9a93b };
     juce::Path path;
 };
 
@@ -173,9 +236,9 @@ public:
     {
         const auto r = getLocalBounds().toFloat().reduced (0.5f);
         g.setColour (Theme::bg0.withAlpha (down ? 0.75f : 0.5f));
-        g.fillRoundedRectangle (r, 7.0f);
+        g.fillRoundedRectangle (r, Theme::keyRadius);
         g.setColour (Theme::line.brighter (over ? 0.45f : 0.12f));
-        g.drawRoundedRectangle (r, 7.0f, 1.0f);
+        g.drawRoundedRectangle (r, Theme::keyRadius, 1.0f);
 
         // category (left)
         const auto catFont = caps (8.5f, 0.14f);
@@ -213,7 +276,7 @@ public:
 private:
     juce::String category, name;
     bool modified = false;
-    juce::Colour accent { 0xffffb547 };
+    juce::Colour accent { 0xffe9a93b };
     juce::Path chevron;
 };
 
@@ -238,43 +301,28 @@ public:
     {
         if (rollStart < 0.0) return;
         const double age = nowSeconds - rollStart;
-        if (age > 0.5) { rollStart = -1.0; spin = 0.0f; repaint(); return; }
-        const float p = (float) (age / 0.5);
-        spin = (1.0f - p) * (1.0f - p) * 1.6f * kPi;
-        const int f = 1 + (int) ((nowSeconds * 14.0)) % 6;
-        if (f != face || p > 0.95f) face = p > 0.95f ? finalFace : f;
-        repaint();
+        const int f = age > 0.3 ? finalFace : 1 + (int) (nowSeconds * 14.0) % 6;   // a short roll, then the new face
+        if (age > 0.3) rollStart = -1.0;
+        if (f != face) { face = f; repaint(); }
     }
 
     void paintButton (juce::Graphics& g, bool over, bool down) override
     {
-        const auto r = getLocalBounds().toFloat().reduced (0.5f);
-        const float rad = r.getHeight() * 0.5f;
-        g.setColour (down ? Theme::bg3 : (over ? Theme::bg3.withAlpha (0.8f) : Theme::bg2));
-        g.fillRoundedRectangle (r, rad);
-        g.setColour (over ? accent.withAlpha (0.55f) : Theme::line.brighter (0.15f));
-        g.drawRoundedRectangle (r, rad, 1.0f);
+        const auto r = Theme::key (g, getLocalBounds().toFloat(), over, down);
 
         // die
-        const juce::Point<float> dc { r.getX() + 19.0f, r.getCentreY() };
-        const auto rot = juce::AffineTransform::rotation (spin, dc.x, dc.y);
-        die.clear();
-        die.addRoundedRectangle (juce::Rectangle<float> (13.0f, 13.0f).withCentre (dc), 3.2f);
-        die.applyTransform (rot);
-        g.setColour (accent);
-        g.strokePath (die, juce::PathStrokeType (1.4f));
-
+        const juce::Point<float> dc { r.getX() + 18.0f, r.getCentreY() };
+        const auto ink = over ? Theme::text : Theme::textDim;
+        g.setColour (ink);
+        g.drawRoundedRectangle (juce::Rectangle<float> (13.0f, 13.0f).withCentre (dc), 2.5f, 1.3f);
         juce::Point<int> pips[6];
         const int n = diePips (face, pips);
-        pipPath.clear();
         for (int i = 0; i < n; ++i)
-            pipPath.addEllipse (juce::Rectangle<float> (2.4f, 2.4f).withCentre ({ dc.x + 3.4f * (float) pips[i].x, dc.y + 3.4f * (float) pips[i].y }));
-        pipPath.applyTransform (rot);
-        g.fillPath (pipPath);
+            g.fillEllipse (juce::Rectangle<float> (2.3f, 2.3f).withCentre ({ dc.x + 3.3f * (float) pips[i].x, dc.y + 3.3f * (float) pips[i].y }));
 
-        g.setFont (caps (10.5f, 0.16f));
+        g.setFont (Theme::caps (10.5f, 0.1f));
         g.setColour (over ? Theme::text : Theme::text.withAlpha (0.9f));
-        g.drawText ("SURPRISE", r.withTrimmedLeft (33.0f).withTrimmedRight (10.0f), juce::Justification::centredLeft, false);
+        g.drawText ("SURPRISE", r.withTrimmedLeft (32.0f).withTrimmedRight (8.0f), juce::Justification::centredLeft, false);
     }
 
 private:
@@ -286,10 +334,8 @@ private:
         if (onSurprise) onSurprise (mods.isShiftDown() || mods.isPopupMenu());
     }
 
-    juce::Colour accent { 0xffffb547 };
-    juce::Path die, pipPath;
+    juce::Colour accent { 0xffe9a93b };
     double rollStart = -1.0;
-    float spin = 0.0f;
     int face = 5, finalFace = 5;
 };
 
@@ -460,7 +506,7 @@ HeaderBar::HeaderBar (CharmAudioProcessor& p) : proc (p)
                 soundParams.push_back (ranged);
 
     buildWordmark();
-    setAccent (Theme::accent (0));
+    setAccent (Theme::lamp);
     refresh();
     updatePresetDisplay();
 }
@@ -478,25 +524,11 @@ HeaderBar::~HeaderBar()
 
 void HeaderBar::buildWordmark()
 {
-    juce::GlyphArrangement ga;
-    ga.addLineOfText (Theme::font (20.0f, true).withExtraKerningFactor (0.24f), "CHARM", 0.0f, 0.0f);
-    wordmark.clear();
-    ga.createPath (wordmark);
-    const auto b = wordmark.getBounds();
-    wordmark.applyTransform (juce::AffineTransform::translation (20.0f - b.getX(), 24.0f - b.getCentreY()));
+    constexpr float capH = 15.0f;
+    float advance = 0.0f;
+    wordmark = makeWordmark (capH, 2.5f, advance);
+    wordmark.applyTransform (juce::AffineTransform::translation (20.0f, 24.0f - capH * 0.5f));
     wordmarkBounds = wordmark.getBounds();
-
-    // four-point spark, tucked at the top right of the wordmark
-    sparkCentre = { wordmarkBounds.getRight() + 8.0f, wordmarkBounds.getY() - 0.5f };
-    spark.clear();
-    for (int i = 0; i < 8; ++i)
-    {
-        const float a = (float) i * kPi * 0.25f;
-        const float rr = (i % 2 == 0) ? 4.6f : 1.15f;
-        const juce::Point<float> pt { sparkCentre.x + rr * std::sin (a), sparkCentre.y - rr * std::cos (a) };
-        if (i == 0) spark.startNewSubPath (pt); else spark.lineTo (pt);
-    }
-    spark.closeSubPath();
 }
 
 void HeaderBar::resized()
@@ -521,22 +553,12 @@ void HeaderBar::paint (juce::Graphics& g)
     g.setColour (Theme::line);
     g.fillRect (juce::Rectangle<float> (0.0f, b.getBottom() - 1.0f, b.getWidth(), 1.0f));
 
-    // wordmark: warm off-white, very slightly deeper at the base
-    g.setGradientFill (juce::ColourGradient::vertical (Theme::text, wordmarkBounds.getY(),
-                                                       Theme::text.interpolatedWith (Theme::textDim, 0.35f), wordmarkBounds.getBottom()));
+    // wordmark (flat off-white) and byline on its baseline
+    g.setColour (Theme::text);
     g.fillPath (wordmark);
-
-    // spark (dims while bypassed)
-    const auto sparkColour = bypassedShown ? Theme::textFaint : accent;
-    g.setGradientFill (juce::ColourGradient (sparkColour.withAlpha (bypassedShown ? 0.0f : 0.35f), sparkCentre.x, sparkCentre.y,
-                                             sparkColour.withAlpha (0.0f), sparkCentre.x + 9.0f, sparkCentre.y, true));
-    g.fillEllipse (juce::Rectangle<float> (18.0f, 18.0f).withCentre (sparkCentre));
-    g.setColour (sparkColour);
-    g.fillPath (spark);
-
     g.setFont (Theme::font (10.5f));
     g.setColour (Theme::textFaint);
-    g.drawSingleLineText ("by Szunio", juce::roundToInt (sparkCentre.x + 9.0f), juce::roundToInt (wordmarkBounds.getBottom()));
+    g.drawSingleLineText ("by Szunio", juce::roundToInt (wordmarkBounds.getRight() + 9.0f), juce::roundToInt (wordmarkBounds.getBottom()));
 
     // hairline between history and bypass / menu
     g.setColour (Theme::line);
@@ -550,7 +572,7 @@ void HeaderBar::setAccent (juce::Colour c)
     bypassButton->setAccent (c);
     presetButton->setAccent (c);
     surpriseButton->setAccent (c);
-    repaint (wordmarkBounds.getUnion (juce::Rectangle<float> (18.0f, 18.0f).withCentre (sparkCentre)).getSmallestIntegerContainer().expanded (2));
+    repaint();
 }
 
 //======================================================================================================
@@ -560,13 +582,6 @@ void HeaderBar::refresh()
     const bool canUndo = um.canUndo(), canRedo = um.canRedo();
     if (canUndo != undoButton->isEnabled()) undoButton->setEnabled (canUndo);
     if (canRedo != redoButton->isEnabled()) redoButton->setEnabled (canRedo);
-
-    const bool bypassed = bypassButton->getToggleState();
-    if (bypassed != bypassedShown)
-    {
-        bypassedShown = bypassed;
-        repaint (juce::Rectangle<float> (18.0f, 18.0f).withCentre (sparkCentre).getSmallestIntegerContainer().expanded (2));
-    }
 
     surpriseButton->tick (juce::Time::getMillisecondCounterHiRes() * 0.001);
 

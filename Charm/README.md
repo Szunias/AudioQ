@@ -7,8 +7,8 @@ analog-style drive, tape echo, a lush reverb with shimmer, tempo-locked motion a
 the *flavour*. Three things make it more than a macro knob:
 
 1. **Listen.** Press it while your track plays. CHARM analyses the audio (what the source is, its tempo, brightness and
-   density) and sets itself up: flavour, MAGIC amount, tone and ducking, with one sentence explaining why. One undo step
-   takes you back.
+   density) and sets itself up: flavour, MAGIC amount, tone and ducking. The panel shows what it heard and what it set
+   as a readout, with one sentence on why. One undo step takes you back.
 2. **Mix-ready by design.** The effect is ducked out of the way of the dry signal: a six-band, zero-latency spectral
    ducker keeps echoes and reverb out of the frequencies the source is using right now, and they bloom in the gaps.
    The **Mix-Ready** control sets how polite it is.
@@ -21,27 +21,28 @@ Zero latency. All six flavours are transparent at MAGIC 0.
 
 | Flavour | What MAGIC does |
 |---|---|
-| **Tape Echo** | Warm tape slap that blooms into singing, darkening echoes with wow and saturation |
-| **Dream** | Lush floating space for vocals and leads: diffuse echoes into a long modulated hall, a touch of shimmer at the top |
-| **Crystal** | Octave shimmer cascades and sparkle for keys, pads and plucks |
-| **Grit** | Drive from tape warmth to tube bite to fuzz, with a short slap and a small room |
-| **Wide** | Width, depth and polish: ensemble, Haas taps and a short room, low end kept mono |
-| **Dub** | Deep ping-pong echoes with filter throws and a dark spring of space |
+| **Tape Echo** | Tape delay (dotted 1/8 and 1/4) with wow and saturation; the repeats get darker as MAGIC rises |
+| **Dream** | Diffuse echoes into a large modulated hall (2 to 6 s), chorus, a touch of shimmer at the top |
+| **Crystal** | Octave-up shimmer into a long, bright hall (3 to 10 s) with ping-pong echoes; for keys, pads and plucks |
+| **Grit** | Saturation from tape warmth to tube bite to fuzz, short 1/16 and 1/8 slaps and a small room |
+| **Wide** | Mid/side width, Haas taps (11 / 17 ms), ensemble chorus and a short room; the low end stays mono |
+| **Dub** | Dark ping-pong echoes (dotted 1/8) with high feedback, a moving filter and a dark room |
 
 Echo times follow the host tempo (or the tempo Listen detected when there is no host clock: standalone, Sync off, or a
 host that sends no tempo).
 
 ## Controls
 
-- **MAGIC**: the amount, along the flavour's path. Double-click resets.
-- **Flavour chips**: pick the character. The whole interface takes on the flavour's colour.
+- **MAGIC**: the amount, along the flavour's path. Its LED ring shows the value; the cap shows the flavour and its
+  signal chain. Double-click resets.
+- **Flavour keys**: pick the character. The selected key's LED lights in that flavour's colour.
 - **Tone**: dark to bright on the effect (and the drive's tone).
 - **Mix**: scales the whole effect; the dry signal is never blended against a phase-shifted copy.
 - **Mix-Ready**: how strongly the effect gets out of the source's way (50 % is the flavour's default, 0 is off).
 - **Output** and **Auto Gain**.
-- **Tempo**: host tempo when available, otherwise a manual BPM.
-- **THROW**: hold to throw the current phrase into the echoes (dub style); release and the tail rings out, while
-  the next phrase stays at the flavour's normal level. In Wide (Haas delays) the throw goes into the space. A
+- **Tempo**: host tempo when available, otherwise a manual BPM. The LED in the field flashes on every beat.
+- **THROW**: hold to throw the current phrase into the echoes (dub style; the key's meter shows the send); release
+  and the tail rings out, while the next phrase stays at the flavour's normal level. In Wide (Haas delays) the throw goes into the space. A
   performance control: sessions and presets never store it held.
 - **Surprise**: a new, reproducible variation of the current flavour (echo divisions, shimmer interval, motion rate);
   Shift-click also picks a different flavour.

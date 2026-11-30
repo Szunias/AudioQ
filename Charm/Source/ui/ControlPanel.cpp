@@ -48,7 +48,6 @@ namespace
         g.drawRoundedRectangle (r.reduced (0.5f), corner, 1.0f);
     }
 
-    juce::Font caps (float size, float kerning = 0.12f) { return Theme::font (size, true).withExtraKerningFactor (kerning); }
 
     bool isFine (const juce::ModifierKeys& m) noexcept { return m.isShiftDown() || m.isCtrlDown() || m.isCommandDown(); }
 
@@ -143,7 +142,6 @@ public:
         {
             fill.clear();
             fill.addCentredArc (c.x, c.y, kArcR, kArcR, 0.0f, juce::jmin (from, angle), juce::jmax (from, angle), true);
-            Theme::glow (g, fill, accent, kArcW * 0.6f, hot ? 0.55f : 0.3f);
             g.setColour (accent);
             g.strokePath (fill, juce::PathStrokeType (kArcW, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         }
@@ -312,7 +310,7 @@ private:
     juce::RangedAudioParameter& prm;
     const juce::String labelText;
     const bool bipolar;
-    juce::Colour accent { 0xffffb547 };
+    juce::Colour accent { 0xffe9a93b };
     juce::String valueText;
     float norm = 0.0f, dragNorm = 0.0f, wheelNorm = 0.0f, meter = 0.0f;
     juce::Point<float> lastPos;
@@ -324,7 +322,7 @@ private:
 };
 
 //======================================================================================================
-/** Rounded toggle pill with a status LED (bound with a ButtonParameterAttachment). */
+/** Latching key with a status LED (bound with a ButtonParameterAttachment). */
 class ControlPanel::Pill : public juce::Button
 {
 public:
@@ -341,38 +339,18 @@ public:
 
     void paintButton (juce::Graphics& g, bool over, bool down) override
     {
-        const auto r = getLocalBounds().toFloat().reduced (0.5f);
-        const float rad = r.getHeight() * 0.5f;
         const bool on = getToggleState();
+        const auto r = Theme::key (g, getLocalBounds().toFloat(), over, down);
 
-        g.setColour (on ? accent.withAlpha (over ? 0.17f : 0.12f) : (over ? Theme::bg3 : Theme::bg2));
-        g.fillRoundedRectangle (r, rad);
-        g.setColour (on ? accent.withAlpha (0.55f) : Theme::line.brighter (over ? 0.35f : 0.1f));
-        g.drawRoundedRectangle (r, rad, 1.0f);
+        Theme::led (g, { r.getX() + 11.0f, r.getCentreY() }, 6.0f, accent, on ? 1.0f : 0.0f);
 
-        const juce::Point<float> led { r.getX() + rad + 0.5f, r.getCentreY() };
-        if (on)
-        {
-            g.setColour (accent.withAlpha (0.22f));
-            g.fillEllipse (juce::Rectangle<float> (11.0f, 11.0f).withCentre (led));
-        }
-        g.setColour (on ? accent : Theme::textFaint);
-        g.fillEllipse (juce::Rectangle<float> (5.0f, 5.0f).withCentre (led));
-
-        g.setColour (on ? Theme::text : (over ? Theme::textDim.brighter (0.2f) : Theme::textDim));
-        g.setFont (caps (10.0f, 0.1f));
-        g.drawText (getButtonText(), r.withTrimmedLeft (rad + 7.5f).withTrimmedRight (4.0f),
-                    juce::Justification::centredLeft, false);
-
-        if (down)
-        {
-            g.setColour (juce::Colours::black.withAlpha (0.15f));
-            g.fillRoundedRectangle (r, rad);
-        }
+        g.setColour (on || over ? Theme::text : Theme::textDim);
+        g.setFont (Theme::caps (10.0f, 0.08f));
+        g.drawText (getButtonText(), r.withTrimmedLeft (21.0f).withTrimmedRight (4.0f), juce::Justification::centredLeft, false);
     }
 
 private:
-    juce::Colour accent { 0xffffb547 };
+    juce::Colour accent { 0xffe9a93b };
 };
 
 //======================================================================================================
@@ -426,6 +404,18 @@ public:
             h->notifyAccessibilityEvent (juce::AccessibilityEvent::valueChanged);
     }
 
+    /** Beat LED: lit for the first ~70 ms of every beat of the tempo the echoes use. */
+    void setBeatPhase (float phase, float bpm)
+    {
+        const float beatSeconds = 60.0f / juce::jlimit (20.0f, 999.0f, bpm);
+        const bool on = phase >= 0.0f && phase * beatSeconds < 0.07f;
+        if (on != beatOn)
+        {
+            beatOn = on;
+            repaint (beatLedArea().expanded (3.0f).getSmallestIntegerContainer());
+        }
+    }
+
     void resized() override { editor.setBounds (getLocalBounds()); }
 
     void paint (juce::Graphics& g) override
@@ -434,31 +424,31 @@ public:
         const bool hot = ! host && (isMouseOverOrDragging() || gestureActive || wheelGesture);
 
         g.setColour (Theme::bg0.withAlpha (0.55f));
-        g.fillRoundedRectangle (r, 6.0f);
+        g.fillRoundedRectangle (r, Theme::keyRadius);
         g.setColour (gestureActive || wheelGesture || showFocusRing ? accent.withAlpha (0.6f) : Theme::line.brighter (hot ? 0.35f : 0.0f));
-        g.drawRoundedRectangle (r, 6.0f, 1.0f);
+        g.drawRoundedRectangle (r, Theme::keyRadius, 1.0f);
+
+        Theme::led (g, beatLedArea().getCentre(), 5.0f, accent, beatOn ? 1.0f : 0.0f);
 
         const auto numberFont = Theme::font (host ? 12.5f : 13.0f);
-        const auto unitFont = caps (9.0f, 0.1f);
-        const auto chipFont = caps (8.5f, 0.1f);
+        const auto unitFont = Theme::caps (9.0f, 0.08f);
+        const auto hostFont = Theme::caps (8.5f, 0.08f);
         const auto& number = host ? hostText : valueText;
+        const auto content = r.withTrimmedLeft (17.0f);
         const float wNum = juce::GlyphArrangement::getStringWidth (numberFont, number);
         const float wUnit = juce::GlyphArrangement::getStringWidth (unitFont, "BPM");
-        const float wChip = host ? juce::GlyphArrangement::getStringWidth (chipFont, "HOST") + 9.0f : 0.0f;
-        float total = (host ? wChip + 5.0f : 0.0f) + wNum + 4.0f + wUnit;
-        const bool showUnit = total <= r.getWidth() - 6.0f;
+        const float wHost = host ? juce::GlyphArrangement::getStringWidth (hostFont, "HOST") + 1.0f : 0.0f;
+        float total = (host ? wHost + 5.0f : 0.0f) + wNum + 4.0f + wUnit;
+        const bool showUnit = total <= content.getWidth() - 4.0f;
         if (! showUnit) total -= 4.0f + wUnit;
-        float x = r.getCentreX() - total * 0.5f;
+        float x = content.getCentreX() - total * 0.5f;
 
         if (host)
         {
-            const auto chip = juce::Rectangle<float> (x, r.getCentreY() - 7.5f, wChip, 15.0f);
-            g.setColour (accent.withAlpha (0.14f));
-            g.fillRoundedRectangle (chip, 7.5f);
-            g.setColour (accent);
-            g.setFont (chipFont);
-            g.drawText ("HOST", chip.translated (0.5f, 0.0f), juce::Justification::centred, false);
-            x = chip.getRight() + 5.0f;
+            g.setColour (Theme::textFaint);
+            g.setFont (hostFont);
+            g.drawText ("HOST", juce::Rectangle<float> (x, r.getY() + 0.5f, wHost + 1.0f, r.getHeight()), juce::Justification::centredLeft, false);
+            x += wHost + 5.0f;
         }
 
         g.setFont (numberFont);
@@ -471,6 +461,8 @@ public:
             g.drawText ("BPM", juce::Rectangle<float> (x + wNum + 4.0f, r.getY() + 0.5f, wUnit + 2.0f, r.getHeight()), juce::Justification::centredLeft, false);
         }
     }
+
+    juce::Rectangle<float> beatLedArea() const { return juce::Rectangle<float> (5.0f, 5.0f).withCentre ({ 10.0f, (float) getHeight() * 0.5f }); }
 
     void mouseDown (const juce::MouseEvent& e) override
     {
@@ -629,7 +621,8 @@ private:
 
     juce::RangedAudioParameter& prm;
     juce::TextEditor editor;
-    juce::Colour accent { 0xffffb547 };
+    bool beatOn = false;
+    juce::Colour accent { 0xffe9a93b };
     juce::String valueText, hostText;
     float dragPlain = 0.0f, wheelPlain = 0.0f;
     juce::Point<float> lastPos;
@@ -677,64 +670,33 @@ public:
 
     void paint (juce::Graphics& g) override
     {
-        const auto r = padArea();
-        const float lit = juce::jmax (level, pressed || held ? 0.45f : 0.0f);
-        const bool over = isMouseOver();
+        const bool active = pressed || held;
+        const auto r = Theme::key (g, padArea(), isMouseOver(), active, false, 6.0f);
 
-        outline.clear();
-        outline.addRoundedRectangle (r, 10.0f);
-
-        if (lit > 0.01f)
-            Theme::glow (g, outline, accent, 2.0f, lit);
-
-        g.setColour (Theme::bg2);
-        g.fillPath (outline);
-        if (lit > 0.0f)
+        if (showFocusRing)
         {
-            g.setGradientFill (juce::ColourGradient::vertical (accent.withAlpha (0.16f + 0.42f * lit), r.getY(),
-                                                               accent.darker (0.3f).withAlpha (0.08f + 0.30f * lit), r.getBottom()));
-            g.fillPath (outline);
-        }
-        {
-            juce::Graphics::ScopedSaveState save (g);
-            g.reduceClipRegion (r.withHeight (24.0f).getSmallestIntegerContainer());
-            g.setGradientFill (juce::ColourGradient::vertical (juce::Colours::white.withAlpha (0.05f), r.getY(),
-                                                               juce::Colours::white.withAlpha (0.0f), r.getY() + 24.0f));
-            g.fillPath (outline);
+            g.setColour (accent.withAlpha (0.7f));
+            g.drawRoundedRectangle (r.expanded (3.0f), 8.0f, 1.0f);
         }
 
-        g.setColour (lit > 0.0f || showFocusRing ? accent.withAlpha (0.45f + 0.5f * lit) : Theme::line.brighter (over ? 0.45f : 0.15f));
-        g.strokePath (outline, juce::PathStrokeType (1.0f));
+        // LED (lit while THROW is on, then following the send as the tail rings out), legend and state
+        const juce::Point<float> ledC { r.getX() + 17.0f, r.getY() + 21.0f };
+        Theme::led (g, ledC, 8.0f, accent, juce::jmax (active ? 1.0f : 0.0f, level));
 
-        // label + echo ripples
-        const auto ink = Theme::text.interpolatedWith (juce::Colours::white, lit);
-        const auto titleFont = caps (15.0f, 0.32f);
-        const float wTitle = juce::GlyphArrangement::getStringWidth (titleFont, "THROW");
-        const float ripW = 16.0f;
-        const float x0 = r.getCentreX() - (wTitle + 8.0f + ripW) * 0.5f;
-        const float cy = r.getCentreY() - 5.0f;
+        const auto textRow = juce::Rectangle<float> (r.getX() + 31.0f, ledC.y - 8.0f, r.getWidth() - 43.0f, 16.0f);
+        g.setFont (Theme::caps (13.0f, 0.2f));
+        g.setColour (active || isMouseOver() ? Theme::text : Theme::text.withAlpha (0.9f));
+        g.drawText ("THROW", textRow, juce::Justification::centredLeft, false);
+        g.setFont (Theme::caps (8.5f, 0.1f));
+        g.setColour (active ? accent : Theme::textFaint);
+        g.drawText (active ? "THROWING" : "HOLD", textRow, juce::Justification::centredRight, false);
 
-        g.setFont (titleFont);
-        g.setColour (ink);
-        g.drawText ("THROW", juce::Rectangle<float> (x0, cy - 10.0f, wTitle + 4.0f, 20.0f), juce::Justification::centredLeft, false);
-
-        for (int i = 0; i < 3; ++i)
-        {
-            const float rad = 4.0f + 4.5f * (float) i;
-            ripple.clear();
-            ripple.addCentredArc (x0 + wTitle + 4.0f, cy, rad, rad, 0.0f, 0.22f * kPi, 0.78f * kPi, true);
-            const float a = (0.75f - 0.2f * (float) i) * (0.45f + 0.55f * juce::jlimit (0.0f, 1.0f, lit * 1.4f - 0.2f * (float) i));
-            g.setColour (ink.withAlpha (a));
-            g.strokePath (ripple, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        }
-
-        g.setFont (caps (9.0f, 0.16f));
-        g.setColour (lit > 0.2f ? ink.withAlpha (0.8f) : Theme::textFaint);
-        g.drawText (pressed || held ? "THROWING" : "HOLD", juce::Rectangle<float> (r.getX(), cy + 11.0f, r.getWidth(), 12.0f),
-                    juce::Justification::centred, false);
+        // send level as a segment meter: shows the throw and its tail
+        const auto meter = juce::Rectangle<float> (r.getX() + 12.0f, r.getBottom() - 18.0f, r.getWidth() - 24.0f, 5.0f);
+        Theme::segmentRow (g, meter, kSegments, level * (float) kSegments, accent);
     }
 
-    /** The component is larger than the pad so its glow is not clipped; only the pad is clickable. */
+    /** The component is larger than the pad so its focus ring is not clipped; only the pad is clickable. */
     static constexpr float kGlowMargin = 8.0f;
     juce::Rectangle<float> padArea() const { return getLocalBounds().toFloat().reduced (kGlowMargin + 0.5f); }
     bool hitTest (int x, int y) override { return padArea().contains ((float) x, (float) y); }
@@ -799,8 +761,8 @@ private:
 
     void timerCallback() override { release(); }
 
-    juce::Colour accent { 0xffffb547 };
-    juce::Path outline, ripple;
+    static constexpr int kSegments = 16;
+    juce::Colour accent { 0xffe9a93b };
     float level = 0.0f;
     bool pressed = false, held = false, byKey = false, showFocusRing = false;
     juce::ParameterAttachment attachment;   // last: its callback touches the members above
@@ -843,7 +805,7 @@ ControlPanel::ControlPanel (juce::AudioProcessorValueTreeState& s) : apvts (s)
                                                                         autoGainPill.get(), syncPill.get(), tempoField.get(), throwPad.get() })
         addAndMakeVisible (c);
 
-    setAccent (Theme::accent (0));
+    setAccent (Theme::lamp);
 }
 
 ControlPanel::~ControlPanel()
@@ -867,7 +829,7 @@ void ControlPanel::resized()
     tempoField->setBounds (16, 294, 104, 26);
     syncPill->setBounds (124, 295, 60, 24);
     const int m = (int) ThrowPad::kGlowMargin;
-    throwPad->setBounds (16 - m, 336 - m, 168 + 2 * m, 68 + 2 * m);   // pad 168 x 68, glow margin around it
+    throwPad->setBounds (16 - m, 336 - m, 168 + 2 * m, 68 + 2 * m);   // pad 168 x 68, focus-ring margin around it
 }
 
 void ControlPanel::paint (juce::Graphics& g)
@@ -919,6 +881,7 @@ void ControlPanel::setTelemetry (const charm::CharmTelemetry& t)
     }
 
     tempoField->setHost (t.hostTempo, t.bpm);
+    tempoField->setBeatPhase (t.motionPhase, t.bpm);
     throwPad->setLevel (t.throwAmount);
 }
 

@@ -80,7 +80,6 @@ public:
     /** Output samples the engine's safety stage replaced because they were not finite (see
         CharmEngine::repairedSamples): 0 unless the input carried NaN / inf or a module diverged. */
     uint32_t getRepairedSampleCount() const noexcept { return engine.repairedSamples(); }
-    const charm::VisTap& getVisTap() const noexcept { return engine.getVisTap(); }
 
     // Listen assistant
     enum class ListenState { idle, listening, done, failed };
@@ -92,6 +91,8 @@ public:
     juce::String getListenMessage() const;
     /** The last analysis (valid when state == done). */
     charm::Analyzer::Report getLastReport() const;
+    /** What the last Listen result suggested (and applied): flavour, MAGIC, tone, Mix-Ready. */
+    charm::Analyzer::Suggestion getLastSuggestion() const;
     /** "Surprise me": a reproducible new variation (and, optionally, a different flavour), one undo step. */
     void surprise (bool changeFlavour);
 
@@ -152,6 +153,7 @@ private:
     std::atomic<uint32_t> listenRequest { 0 };
     mutable juce::SpinLock resultLock;
     charm::Analyzer::Report lastReport {};
+    charm::Analyzer::Suggestion lastSuggestion {};
     charm::Analyzer::Suggestion pendingSuggestion {};
     juce::String listenMessage;
     bool suggestionPending = false;
