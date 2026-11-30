@@ -13,8 +13,8 @@
 // - Control rate. LFO maths (trig, tanh, tan, exp2) runs every `ctl` samples (~3 kHz control rate,
 //   16 samples at 48 kHz, scaled with the sample rate); every derived quantity (pan gains, tremolo gain,
 //   SVF g/k, filter blend, chorus delay times, chorus gains) is then linearly ramped per sample. A 3 kHz
-//   control rate is >200x faster than the fastest LFO (1/16 note at 190 BPM = 12.7 Hz), so the ramps
-//   reproduce the waveform exactly for practical purposes while costing a fraction of per-sample trig.
+//   control rate is >200x faster than the fastest musical LFO (1/16 note at 190 BPM = 12.7 Hz), so the
+//   ramps reproduce the waveform exactly for practical purposes at a fraction of per-sample trig cost.
 // - De-clicking. The shaped LFO values go through a critically damped 2-pole smoother (two 1.5 ms
 //   one-poles) before use. That bounds slew AND slope of every modulator (soft-square edges, transport
 //   jumps on loop points, rate changes while synced): the trajectory is C1-continuous, so not even a
@@ -27,10 +27,12 @@
 //   rate change while synced, or a host tempo that disagrees with `bpm` only moves the offset target;
 //   the phase then bends there C1-continuously (~50 ms), so the modulators never step or kink (a phase
 //   jump through even the 2-pole modulator smoother would leave a curvature step = an HF tick).
+//   Exception: the first transport message after reset() snaps exactly (no audio history to protect),
+//   so an offline bounce is on the grid from sample 0.
 // - Depths/shape/phase are smoothed with a 40 ms one-pole at control rate (snapped when within 1e-6).
 // - Waveform. shape morphs sine -> soft square with  y = tanh(k sin x) / tanh(k),  k = 9 shape^1.5.
 //   k -> 0 is exactly the sine, so the morph is continuous; at k = 9 the edges still take ~8 % of the
-//   period (plus the 2 ms slew), i.e. a rounded "chop", never a hard gate.
+//   period (plus the 2-pole smoothing), i.e. a rounded "chop", never a hard gate.
 // - Reference phase: tremolo and filter use cos (loud/bright ON the beat, dip on the off-beat); pan uses
 //   sin (centre on the beat, hard right a quarter period later). Pan extremes therefore coincide with
 //   the tremolo mid-point on both sides, so the combined motion is L/R symmetric.
@@ -60,7 +62,7 @@ public:
     struct Params
     {
         float bpm = 120;
-        float rateBeats = 1;    // LFO period in beats (1/16 .. 8 bars = 32 beats)
+        float rateBeats = 1;    // LFO period in beats, clamped to 1/16 .. 32 (0.25 = a 1/16 note, 32 = 8 bars)
         float pan = 0;          // 0..1 auto-pan depth
         float tremolo = 0;      // 0..1 amplitude modulation depth
         float filter = 0;       // 0..1 tempo-synced filter sweep depth (SVF, resonant but tame)
@@ -102,20 +104,11 @@ public:
         offTarget = offS1 = offS = 0.0;
         for (int v = 0; v < 3; ++v) { cPh[v] = kTapPhase0[v]; sPh[v] = kSlowPhase0[v]; }
 
-        // Initialise the de-click smoothers on the waveform itself so playback starts on the curve.
-        leadPhase = modLeadSamples * increment();
-        const double ph = lfoPhase + leadPhase;
-        const float s = (float) std::sin (2.0 * kPiD * (ph + phaseOff));
-        const float c = (float) std::cos (2.0 * kPiD * (ph + phaseOff));
-        const float k = shapeK (shapeS);
-        uPan = uPan1 = shaped (s, k); uCos = uCos1 = shaped (c, k);
-
-        computeTargets (cur);
-        next = cur;
-        step = zeroValues();
         ctlCounter = 0;
+        primeModulators();
         startDepths();
         fActive = cActive = gActive = false;
+        freshAfterReset = true;
     }
 
     /** Thread-safe-from-audio-thread setter (no allocation); everything is smoothed internally. */
@@ -152,7 +145,9 @@ public:
             double err = ph - (lfoPhase + offTarget);
             err -= std::round (err);
             offTarget += err;
+            if (freshAfterReset) { offS1 = offS = offTarget; primeModulators(); }   // nothing played yet: snap
         }
+        freshAfterReset = false;
 
         int i = 0;
         while (i < numSamples)
@@ -165,7 +160,7 @@ public:
         }
     }
 
-    /** Current raw LFO phase in [0, 1) (for UI pulsing; audio-thread value, not synchronised). */
+    /** LFO phase in [0, 1) without the phase offset (UI pulsing; audio-thread value, not synchronised). */
     double getPhase() const noexcept { const double p = lfoPhase + offS; return p - std::floor (p); }
 
 private:
@@ -196,6 +191,21 @@ private:
     }
 
     static float sanitizeParam (float v, float fallback) noexcept { return std::isfinite (v) ? v : fallback; }
+
+    /** Puts the de-click smoothers and all ramps exactly on the waveform at the current phase (only valid
+        at a control tick boundary, i.e. right after reset()). */
+    void primeModulators() noexcept
+    {
+        leadPhase = modLeadSamples * increment();
+        const double ph = lfoPhase + offS + leadPhase + (double) phaseOff;
+        const double w = 2.0 * kPiD * (ph - std::floor (ph));
+        const float k = shapeK (shapeS);
+        uPan = uPan1 = shaped ((float) std::sin (w), k);
+        uCos = uCos1 = shaped ((float) std::cos (w), k);
+        computeTargets (cur);
+        next = cur;
+        step = zeroValues();
+    }
 
     static float shapeK (float shape) noexcept { return 9.0f * shape * std::sqrt (shape); }
     static float shaped (float x, float k) noexcept
@@ -436,7 +446,7 @@ private:
 
     double lfoPhase = 0.0;          // free-running base phase at the next control tick
     double transportBeats = 0.0;
-    bool transportPending = false;
+    bool transportPending = false, freshAfterReset = true;
     float uPan = 0.0f, uCos = 1.0f; // de-click-smoothed shaped LFO (sin / cos references), 2nd stage
     float uPan1 = 0.0f, uCos1 = 1.0f; // ... first stage
     float cPh[3] = {}, sPh[3] = {}; // chorus LFO phases

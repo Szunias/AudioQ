@@ -802,8 +802,67 @@ inline void Analyzer::classify (Report& r) const noexcept
 
 inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
 {
+    // Mapping (flavour, MAGIC) per detected source:
+    //   vocal     Dream 0.45 (halo behind the words) | Tape Echo 0.38 when rhythmic (>= 4 onsets/s at a steady tempo)
+    //   drums     Grit 0.42 (glue, crunch)           | Dub 0.40 for steady grooves below 100 BPM
+    //   bass      Grit 0.25 (harmonics, low end kept intact)
+    //   keys/pad  Crystal 0.55 when warm/dark        | Wide 0.50 when already bright
+    //   guitar    Tape Echo 0.42
+    //   full mix  Wide 0.20
+    // MAGIC is scaled by 0.75 + 0.25 * classConfidence (an unsure guess starts gentler).
+    // tone (-1..1) counteracts brightness relative to what is typical for that source:
+    //   tone = clamp (-0.6 * log2 (centroid / typicalCentroid), -0.7, 0.7)   (typical values in kTypical)
+    // duck (0..1, 0.5 = flavour default) grows with onset density, plus a per-source offset:
+    //   duck = clamp (0.30 + 0.07 * onsetsPerSecond + offset, 0.15, 0.90)  (vocal +0.15, mix +0.10,
+    //   drums +0.05, guitar +0.05, bass 0, pad -0.05)
+    static constexpr float kTypical[kNumClasses] = { 700.0f, 600.0f, 200.0f, 500.0f, 1100.0f, 550.0f };   // Hz, 0..6 kHz band
+    static constexpr float kDuckOffset[kNumClasses] = { 0.15f, 0.05f, 0.0f, -0.05f, 0.05f, 0.10f };
+
     Suggestion s;
-    (void) r;
+    if (r.silent)
+    {
+        s.flavour = kTapeEcho; s.magic = 0.0f; s.tone = 0.0f; s.duck = 0.5f;
+        s.reason = "Nothing to listen to yet - play your track and press Listen again.";
+        return s;
+    }
+    const int c = (r.sourceClass >= 0 && r.sourceClass < kNumClasses) ? r.sourceClass : (int) kFullMix;
+    const bool steady = r.bpm > 0.0f && r.bpmConfidence >= 0.45f;
+    switch (c)
+    {
+        case kVocal:
+            if (steady && r.onsetsPerSecond >= 4.0f)
+            { s.flavour = kTapeEcho; s.magic = 0.38f; s.reason = "Rhythmic vocal on a steady beat: a tempo-synced tape slap adds depth without blurring the words."; }
+            else
+            { s.flavour = kDream; s.magic = 0.45f; s.reason = "Vocal: Dream wraps it in a soft, ducked halo that stays behind the words."; }
+            break;
+        case kDrums:
+            if (steady && r.bpm < 100.0f)
+            { s.flavour = kDub; s.magic = 0.40f; s.reason = "Laid-back drum groove: Dub throws deep, filtered echoes locked to the beat."; }
+            else
+            { s.flavour = kGrit; s.magic = 0.42f; s.reason = "Drums: Grit adds glue, crunch and punch; ducking keeps every hit clean."; }
+            break;
+        case kBass:
+            s.flavour = kGrit; s.magic = 0.25f;
+            s.reason = "Bass: a little Grit adds harmonics that read on small speakers, kept low to protect the low end.";
+            break;
+        case kKeysPad:
+            if (r.brightness < kTypical[kKeysPad] * 1.3f)
+            { s.flavour = kCrystal; s.magic = 0.55f; s.reason = "Warm sustained keys/pad: Crystal adds shimmering octaves and air on top."; }
+            else
+            { s.flavour = kWide; s.magic = 0.50f; s.reason = "Bright sustained keys/pad: Wide opens it into a big, polished stereo field."; }
+            break;
+        case kGuitar:
+            s.flavour = kTapeEcho; s.magic = 0.42f;
+            s.reason = "Plucked / strummed guitar: Tape Echo gives warm, classic repeats in time with the music.";
+            break;
+        default:
+            s.flavour = kWide; s.magic = 0.20f;
+            s.reason = "Full mix: a gentle touch of Wide adds space and polish without washing out the mix.";
+            break;
+    }
+    s.magic *= 0.75f + 0.25f * clampf (r.classConfidence, 0.0f, 1.0f);
+    s.tone = clampf (-0.6f * std::log2 (std::max (r.brightness, 20.0f) / kTypical[c]), -0.7f, 0.7f);
+    s.duck = clampf (0.30f + 0.07f * r.onsetsPerSecond + kDuckOffset[c], 0.15f, 0.90f);
     return s;
 }
 

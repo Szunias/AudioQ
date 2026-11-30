@@ -681,5 +681,198 @@ int main (int argc, char** argv)
         testkit::check (correct == total, "every synthetic item classified correctly", "%d / %d (%.1f %%)", correct, total, 100.0 * correct / total);
     }
 
+    // -------------------------------------------------------------- held-out material (seeds/conditions not used in design)
+    std::printf ("  held-out set (new seeds, harsher conditions):\n");
+    {
+        const char* cond[] = { "noise-24", "big room", "0.25x@44k1", "4x@96k", "room+noise-24@44k1" };
+        int correct = 0, total = 0;
+        int confusion[Analyzer::kNumClasses][Analyzer::kNumClasses] = {};
+        for (int cls = 0; cls < Analyzer::kNumClasses; ++cls)
+            for (int v = 0; v < 5; ++v)
+            {
+                const unsigned seed = 5000u + (unsigned) (cls * 37 + v * 101);
+                const double sr = (v == 2 || v == 4) ? 44100.0 : v == 3 ? 96000.0 : 48000.0;
+                Vec x = synth::make (cls, sr, 9.0, seed);
+                if (v == 1) synth::addRoom (x, sr, 1.6f, -5.0f);
+                if (v == 4) synth::addRoom (x, sr, 1.0f, -8.0f);
+                if (v == 0 || v == 4) synth::addNoise (x, -24.0f, seed + 1);
+                if (v == 2) synth::scale (x, 0.25f);
+                if (v == 3) synth::scale (x, 4.0f);
+                const auto r = analyseSignal (x, sr);
+                confusion[cls][r.sourceClass]++;
+                correct += r.sourceClass == cls; ++total;
+                char name[64];
+                std::snprintf (name, sizeof (name), "%s/%s", Analyzer::className (cls), cond[v]);
+                if (gDump) dumpRow (name, r);
+                else if (r.sourceClass != cls) std::printf ("    miss: %-24s -> %s (%.2f)\n", name, Analyzer::className (r.sourceClass), r.classConfidence);
+            }
+        std::printf ("    held-out confusion:\n");
+        for (int t = 0; t < Analyzer::kNumClasses; ++t)
+        {
+            std::printf ("    %-12.12s", Analyzer::className (t));
+            for (int c = 0; c < Analyzer::kNumClasses; ++c) std::printf (" %9d", confusion[t][c]);
+            std::printf ("\n");
+        }
+        testkit::check (correct >= total - 1, "held-out accuracy (at most one miss)", "%d / %d (%.1f %%)", correct, total, 100.0 * correct / total);
+    }
+
+    // -------------------------------------------------------------- tempo beyond the four reference loops (informational + octave rule)
+    std::printf ("  tempo, other material:\n");
+    {
+        int exact = 0, octaveLowConf = 0, total = 0, bad = 0;
+        const double extra[] = { 72, 87, 100, 110, 128, 150, 165 };
+        for (int i = 0; i < 7; ++i)
+        {
+            const Vec x = synth::drums (48000.0, extra[i], 10.0, 900u + (unsigned) i, i % 4);
+            const auto r = analyseSignal (x, 48000.0);
+            const bool ok = std::abs (r.bpm - extra[i]) <= 1.0;
+            const bool oct = std::abs (r.bpm - 2 * extra[i]) <= 2.0 || std::abs (r.bpm - 0.5 * extra[i]) <= 1.0;
+            exact += ok; octaveLowConf += (! ok && oct && r.bpmConfidence < 0.5f); bad += ! ok && ! (oct && r.bpmConfidence < 0.5f); ++total;
+            std::printf ("    drums %5.1f BPM (style %d) -> %6.2f  conf %.2f  alt %.1f\n", extra[i], i % 4, r.bpm, r.bpmConfidence, r.bpmAlternative);
+        }
+        for (unsigned seed : { 11u, 12u, 13u, 14u })
+        {
+            synth::Rand rr (seed);
+            const double bpm = rr.uni (86.0f, 128.0f);   // same draw as synth::fullMix
+            const auto r = analyseSignal (synth::fullMix (48000.0, 10.0, seed), 48000.0);
+            const bool ok = std::abs (r.bpm - bpm) <= 1.0;
+            const bool oct = std::abs (r.bpm - 2 * bpm) <= 2.0 || std::abs (r.bpm - 0.5 * bpm) <= 1.0;
+            exact += ok; octaveLowConf += (! ok && oct && r.bpmConfidence < 0.5f); bad += ! ok && ! (oct && r.bpmConfidence < 0.5f); ++total;
+            std::printf ("    full mix %5.1f BPM -> %6.2f  conf %.2f  alt %.1f\n", bpm, r.bpm, r.bpmConfidence, r.bpmAlternative);
+        }
+        testkit::check (bad == 0, "other tempi: exact, or octave flagged by low confidence", "%d exact, %d octave (low conf), %d wrong of %d", exact,
+                        octaveLowConf, bad, total);
+    }
+
+    // -------------------------------------------------------------- suggestions
+    std::printf ("  suggestions:\n");
+    {
+        Analyzer::Suggestion sug[Analyzer::kNumClasses];
+        Analyzer::Report rep[Analyzer::kNumClasses];
+        for (int cls = 0; cls < Analyzer::kNumClasses; ++cls)
+        {
+            rep[cls] = analyseSignal (synth::make (cls, 48000.0, 10.0, 1u + (unsigned) cls * 1000u), 48000.0);
+            sug[cls] = charm::suggest (rep[cls]);
+            std::printf ("    %-10s -> %-9s magic %.2f tone %+.2f duck %.2f  \"%s\"\n", Analyzer::className (cls),
+                         Analyzer::flavourName (sug[cls].flavour), sug[cls].magic, sug[cls].tone, sug[cls].duck, sug[cls].reason);
+        }
+        using A = Analyzer;
+        auto is = [&] (int cls, int f1, int f2) { return sug[cls].flavour == f1 || sug[cls].flavour == f2; };
+        testkit::check (is (A::kVocal, A::kDream, A::kTapeEcho) && sug[A::kVocal].magic > 0.3f && sug[A::kVocal].magic < 0.55f,
+                        "vocal -> Dream (~0.45) or Tape Echo", "%s %.2f", A::flavourName (sug[A::kVocal].flavour), sug[A::kVocal].magic);
+        testkit::check (is (A::kDrums, A::kGrit, A::kDub), "drums -> Grit or Dub", "%s", A::flavourName (sug[A::kDrums].flavour));
+        testkit::check (is (A::kKeysPad, A::kCrystal, A::kWide), "pad -> Crystal or Wide", "%s", A::flavourName (sug[A::kKeysPad].flavour));
+        testkit::check (is (A::kGuitar, A::kTapeEcho, A::kTapeEcho), "guitar -> Tape Echo", "%s", A::flavourName (sug[A::kGuitar].flavour));
+        testkit::check (is (A::kBass, A::kGrit, A::kGrit) && sug[A::kBass].magic <= 0.3f, "bass -> Grit, low MAGIC", "%s %.2f",
+                        A::flavourName (sug[A::kBass].flavour), sug[A::kBass].magic);
+        testkit::check (is (A::kFullMix, A::kWide, A::kWide) && sug[A::kFullMix].magic <= 0.3f, "full mix -> Wide, low MAGIC", "%s %.2f",
+                        A::flavourName (sug[A::kFullMix].flavour), sug[A::kFullMix].magic);
+        testkit::check (sug[A::kDrums].duck > sug[A::kKeysPad].duck + 0.15f && sug[A::kFullMix].duck > sug[A::kKeysPad].duck + 0.15f,
+                        "duck higher for onset-rich material", "drums %.2f mix %.2f vs pad %.2f", sug[A::kDrums].duck, sug[A::kFullMix].duck,
+                        sug[A::kKeysPad].duck);
+        bool reasons = true;
+        for (const auto& sg : sug) reasons = reasons && sg.reason != nullptr && std::strlen (sg.reason) > 10;
+        testkit::check (reasons, "every suggestion explains itself", "");
+
+        // tone counteracts brightness: the same guitar, darkened and brightened
+        Vec g = synth::make (A::kGuitar, 48000.0, 10.0, 77u);
+        Vec dark = g, bright = g;
+        charm::Biquad lp, hs;
+        lp.set (charm::Biquad::Type::lowpass, 900.0f, 0.7f, 0.0f, 48000.0f);
+        hs.set (charm::Biquad::Type::highShelf, 1500.0f, 0.7f, 9.0f, 48000.0f);
+        for (auto& v : dark) v = lp.process (v);
+        for (auto& v : bright) v = hs.process (v);
+        const auto rd = analyseSignal (dark, 48000.0), rb = analyseSignal (bright, 48000.0);
+        const auto sd = charm::suggest (rd), sb = charm::suggest (rb);
+        testkit::check (sb.tone < 0.0f && sd.tone > 0.0f && sb.tone < sd.tone, "tone counteracts brightness", "bright (%.0f Hz) %+.2f, dark (%.0f Hz) %+.2f",
+                        rb.brightness, sb.tone, rd.brightness, sd.tone);
+        Analyzer::Report silentRep;
+        const auto ss = charm::suggest (silentRep);
+        testkit::check (ss.magic == 0.0f, "silence -> no effect suggested", "\"%s\"", ss.reason);
+    }
+
+    // -------------------------------------------------------------- real-time safety and cost
+    std::printf ("  real-time:\n");
+    {
+        const double sr = 48000.0;
+        Analyzer a;
+        a.prepare (sr, 256);
+        const Vec x = synth::drums (sr, 120.0, 10.0, 3u, 2);
+        Vec r (x.size());
+        for (size_t i = 0; i < x.size(); ++i) r[i] = x[(i + 7) % x.size()];
+        gAllocs = 0;
+        gCountAllocs = true;
+        const double t = testkit::timeIt ([&]
+        {
+            for (int rep = 0; rep < 3; ++rep)
+                for (size_t off = 0; off + 256 <= x.size(); off += 256)
+                {
+                    a.push (x.data() + off, 256);
+                    a.push (x.data() + off, r.data() + off, 256);   // stereo overload
+                }
+        });
+        gCountAllocs = false;
+        const long pushAllocs = gAllocs.load();
+        testkit::check (pushAllocs == 0, "push() performs no allocation", "%ld allocations in %d calls", pushAllocs, (int) (6 * x.size() / 256));
+        const double cpu = t / 60.0 * 100.0;   // 60 s of audio pushed
+        testkit::check (cpu < 0.5, "push() cost at 48 kHz", "%.3f %% of one core", cpu);
+
+        Analyzer::Report rep;
+        gAllocs = 0;
+        gCountAllocs = true;
+        bool ok = false;
+        const double ta = testkit::timeIt ([&] { ok = a.analyse (rep); });
+        gCountAllocs = false;
+        testkit::check (ok && gAllocs.load() == 0, "analyse() performs no allocation (workspace from prepare)", "%ld allocations, %.1f ms",
+                        gAllocs.load(), ta * 1000.0);
+        testkit::check (ta < 0.25, "analyse() of 8 s runs well under real time", "%.1f ms", ta * 1000.0);
+
+        // NaN / inf input must not poison the analysis
+        Vec bad = x;
+        for (size_t i = 0; i < bad.size(); i += 997) bad[i] = (i % 2) ? std::numeric_limits<float>::infinity() : std::numeric_limits<float>::quiet_NaN();
+        const auto rb = analyseSignal (bad, sr);
+        testkit::check (std::isfinite (rb.bpm) && std::isfinite (rb.levelDb) && std::abs (rb.bpm - 120.0f) <= 1.0f, "NaN / inf samples are ignored",
+                        "%.2f BPM, %.1f dBFS", rb.bpm, rb.levelDb);
+    }
+
+    // -------------------------------------------------------------- concurrent producer / consumer
+    {
+        const double sr = 48000.0;
+        Analyzer a;
+        a.prepare (sr, 512);
+        const Vec loop = synth::drums (sr, 120.0, 10.0, 21u, 0);
+        std::atomic<bool> stop { false };
+        std::atomic<long> pushed { 0 };
+        std::thread producer ([&]
+        {
+            size_t pos = 0;
+            float blockBuf[512];
+            while (! stop.load (std::memory_order_relaxed))
+            {
+                for (int i = 0; i < 512; ++i) { blockBuf[i] = loop[pos]; pos = (pos + 1) % loop.size(); }
+                a.push (blockBuf, 512);
+                pushed.fetch_add (512, std::memory_order_relaxed);
+                if ((pushed.load (std::memory_order_relaxed) / 512) % 4 == 0) std::this_thread::sleep_for (std::chrono::microseconds (500));
+            }
+        });
+        int analyses = 0, good = 0, valid = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds (1500))
+        {
+            Analyzer::Report rep;
+            const bool okA = a.analyse (rep);
+            ++analyses;
+            if (okA && a.secondsBuffered() >= 8.5)
+            {
+                ++valid;
+                good += std::abs (rep.bpm - 120.0f) <= 1.0f && rep.sourceClass == Analyzer::kDrums;
+            }
+        }
+        stop = true;
+        producer.join();
+        testkit::check (valid > 5 && good == valid, "concurrent push/analyse: consistent reports", "%d/%d good (%d analyses, %.1f s of audio pushed)",
+                        good, valid, analyses, (double) pushed.load() / sr);
+    }
+
     return testkit::summary();
 }

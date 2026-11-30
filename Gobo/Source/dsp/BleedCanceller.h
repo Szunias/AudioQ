@@ -512,10 +512,11 @@ private:
             dg.modelPowE[(size_t) k] = 0.5f * dg.modelPowE[(size_t) k] + 0.5f * y2;
         }
 
-        if (! s.adapt || ! s.refActive)
+        if (! s.refActive)
             return;
 
-        // 2. error spectrum
+        // 2. error spectrum (also while holding: the local-source / bleed estimates that gate the
+        //    residual stage, the meters and the confidence must keep tracking when W and P are frozen)
         std::fill (w, w + B, 0.0f);
         std::copy (eOut, eOut + B, w + B);
         std::fill (w + M, w + 2 * M, 0.0f);
@@ -557,6 +558,9 @@ private:
             const float local = pe[k] - 0.5f * Ssum[(size_t) k];
             ps[k] = juce::jmax (local, juce::jmax (absFloor, 1.0e-4f * meanE)) * s.psiInflate;
         }
+
+        if (! s.adapt)
+            return;
 
         // 4. update every filter of this channel
         const float a2 = s.forgetting2;

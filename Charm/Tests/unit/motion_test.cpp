@@ -252,6 +252,54 @@ int main()
                    "worst %.3f ms over %zu crossings", worst * 1e3, up.size());
         }
 
+        // host loop: beats 0..2.6 then jump back to 0.4; the PLL must re-lock smoothly within ~100 ms
+        {
+            Motion m; m.prepare (sr, 512);
+            m.setParams (depths (1, 0, 0, 0, 0, 1, 120));
+            m.reset();
+            Stereo o { Vec (n, 0.5f), Vec (n, 0.5f) };
+            const size_t jumpAt = (size_t) (1.3 * sr);
+            auto beatAt = [&] (size_t i) { return i < jumpAt ? (double) i * 2.0 / sr : 0.4 + (double) (i - jumpAt) * 2.0 / sr; };
+            for (size_t i = 0; i < n; i += 256)
+            {
+                m.setTransportBeats (beatAt (i));
+                m.process (o.L.data() + i, o.R.data() + i, (int) std::min<size_t> (256, n - i));
+            }
+            Vec diff (n);
+            for (size_t i = 0; i < n; ++i) diff[i] = o.R[i] - o.L[i];
+            const auto up = crossings (diff, 0.0, true, jumpAt + (size_t) (0.1 * sr));
+            double worst = 0;
+            for (double c : up)
+            {
+                double e = beatAt ((size_t) c) + ((c - std::floor (c)) * 2.0 / sr);
+                e -= std::round (e);
+                worst = std::max (worst, std::abs (e) * 0.5);
+            }
+            const double hf = hfPeak (o.L, sr, 6000, (size_t) (0.05 * sr));
+            CHECK (up.size() >= 4 && worst < 0.0005 && hf < 1e-4, "loop jump: PLL re-locks within 100 ms, click free",
+                   "worst %.3f ms, HF peak %.1e", worst * 1e3, hf);
+        }
+
+        // first transport message after reset() snaps: on the grid from the first beat of a bounce
+        {
+            Motion m; m.prepare (sr, 512);
+            m.setParams (depths (1, 0, 0, 0, 0, 1, 120));
+            m.reset();
+            const double b0 = 13.37;
+            Stereo o { Vec (n / 4, 0.5f), Vec (n / 4, 0.5f) };
+            for (size_t i = 0; i < o.L.size(); i += 512)
+            {
+                m.setTransportBeats (b0 + (double) i * 2.0 / sr);
+                m.process (o.L.data() + i, o.R.data() + i, (int) std::min<size_t> (512, o.L.size() - i));
+            }
+            Vec diff (o.L.size());
+            for (size_t i = 0; i < diff.size(); ++i) diff[i] = o.R[i] - o.L[i];
+            const auto up = crossings (diff, 0.0, true, 1);
+            double e = up.empty() ? 1.0 : b0 + up[0] * 2.0 / sr;
+            e -= std::round (e);
+            CHECK (! up.empty() && std::abs (e) * 0.5 < 0.0005, "bounce after reset(): first beat already on the grid", "first crossing err %.3f ms", std::abs (e) * 500.0);
+        }
+
         // tremolo peaks (loudest) on the beat under transport lock
         Motion m; m.prepare (sr, 512);
         m.setParams (depths (0, 1, 0, 0, 0, 1, 120));

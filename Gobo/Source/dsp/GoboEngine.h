@@ -137,11 +137,22 @@ public:
                     f.Wre.assign (coeffs, 0.0f);
                     f.Wim.assign (coeffs, 0.0f);
                 }
-        for (int i = 0; i < 3; ++i)
         {
-            auto& m = modelOut.slot (i);
-            for (auto& row : m.re) for (auto& v : row) v.assign (coeffs, 0.0f);
-            for (auto& row : m.im) for (auto& v : row) v.assign (coeffs, 0.0f);
+            // Consumers (saveModel / copyLatestImpulseResponse) must never see a snapshot published
+            // at the previous rate against vectors sized for the new one.
+            const juce::ScopedLock sl (consumerLock);
+            for (int i = 0; i < 3; ++i)
+            {
+                auto& m = modelOut.slot (i);
+                for (auto& row : m.re) for (auto& v : row) v.assign (coeffs, 0.0f);
+                for (auto& row : m.im) for (auto& v : row) v.assign (coeffs, 0.0f);
+                m.serial = 0;
+                m.B = 0;
+                m.P = 0;
+                m.epoch = 0;
+                for (auto& row : m.used) row.fill (false);
+            }
+            modelEpoch.fetch_add (1);
         }
         shiftTemp.assign ((size_t) maxPartitions * (size_t) B, 0.0f);
         cancFftObj = std::make_unique<RealFFT> (juce::roundToInt (std::log2 (2.0 * B)));
@@ -255,7 +266,7 @@ public:
         lastMode = -1;
         convergedSec = 0.0f;
         guardCount = 0;
-        realignRemaining = 0;
+        clearRealign();
         autoDual = false;
         autoTimer = autoDwell = 0.0f;
     }
@@ -266,9 +277,19 @@ public:
     void requestResetPath() noexcept { resetRequest.store (true); }
 
     /** Any thread: start a fresh Learn pass (applied at the next hop). */
-    void requestLearn() noexcept { learnRequest.store (true); }
+    void requestLearn() noexcept
+    {
+        learnRequestedGen.fetch_add (1);
+        learnRequest.store (true);
+    }
 
-    bool isLearnComplete() const noexcept { return learnComplete.load(); }
+    /** True once the Learn pass that was requested last has locked. A pass that finished
+        before the latest requestLearn() does not count (the audio thread may not have seen
+        the new request yet). */
+    bool isLearnComplete() const noexcept
+    {
+        return learnComplete.load() && learnCompletedGen.load() == learnRequestedGen.load();
+    }
 
     /** Coarse health readout for message-thread automation (any thread). */
     float getErleEstimate() const noexcept    { return erleShared.load(); }
@@ -370,10 +391,15 @@ public:
         const juce::ScopedLock sl (consumerLock);
         modelOut.acquire();
         const auto& m = modelOut.front();
-        if (m.serial == 0 || m.B <= 0 || m.epoch != modelEpoch.load())
+        if (m.serial == 0 || m.B <= 0 || m.B != B || m.epoch != modelEpoch.load())
             return false;
 
         const size_t n = (size_t) m.P * (size_t) (m.B + 1);
+        for (int c = 0; c < 2; ++c)
+            for (int f = 0; f < 2; ++f)
+                if (m.used[(size_t) c][(size_t) f]
+                    && (n > m.re[(size_t) c][(size_t) f].size() || n > m.im[(size_t) c][(size_t) f].size()))
+                    return false;
         out.writeInt (kModelMagic);
         out.writeInt (2);
         out.writeInt (m.B);
@@ -415,7 +441,9 @@ public:
         const juce::ScopedLock sl (consumerLock);
         modelOut.acquire();
         const auto& m = modelOut.front();
-        if (m.serial == 0 || ! m.used[(size_t) c][(size_t) f] || m.epoch != modelEpoch.load())
+        if (m.serial == 0 || m.B <= 0 || m.B != B || ! m.used[(size_t) c][(size_t) f] || m.epoch != modelEpoch.load())
+            return false;
+        if ((size_t) m.P * (size_t) (m.B + 1) > m.re[(size_t) c][(size_t) f].size())
             return false;
 
         const int M = 2 * m.B, Kc = m.B + 1;
@@ -550,7 +578,9 @@ private:
             appliedLa = la;
             if (delta != 0)
             {
-                realignDelta += delta;
+                // Each filter carries its own pending shift: a change that arrives while a sweep is
+                // running adds only the new delta to filters that were already moved.
+                for (auto& sh : pendingShift) sh += delta;
                 realignRemaining = 4;   // one filter per hop
                 snapshotValid = false;
             }
@@ -600,6 +630,7 @@ private:
             return;
 
         canceller.reset();
+        clearRealign();   // the restored filters are aligned to the blob's own lookahead / offset
         applyTopology (key);
         appliedTopologyKey = key;
         autoDual = key == 2;   // Auto mode resumes in the topology the path was learned in
@@ -715,6 +746,7 @@ private:
                 plateauChecks = 0;
                 learnComplete.store (false);
                 learnRefValid = false;
+                learnGen = learnRequestedGen.load();
             }
             if (params.mode == GoboParams::hold)
                 canceller.constrainAll();   // canonical coefficients for an exact recall
@@ -731,15 +763,20 @@ private:
         {
             const int idx = 4 - realignRemaining;
             const int c = idx / 2, f = idx % 2;
-            if (c < numMain && f < canceller.numFiltersFor (c))
-                shiftFilter (c, f, realignDelta);
+            const int shift = pendingShift[(size_t) idx];
+            pendingShift[(size_t) idx] = 0;
+            if (shift != 0 && c < numMain && f < canceller.numFiltersFor (c))
+            {
+                shiftFilter (c, f, shift);
+                largestShift = juce::jmax (largestShift, std::abs (shift));
+            }
             if (--realignRemaining == 0)
             {
                 // a large shift moves (part of) the path out of the window: re-open the
                 // uncertainty so the model re-settles quickly around its new alignment
-                if (std::abs (realignDelta) > B)
+                if (largestShift > B)
                     canceller.reopenUncertainty();
-                realignDelta = 0;
+                largestShift = 0;
                 modelEpoch.fetch_add (1);
             }
         }
@@ -890,6 +927,7 @@ private:
     void lockLearn() noexcept
     {
         canceller.constrainAll();
+        learnCompletedGen.store (learnGen);
         learnComplete.store (true);
     }
 
@@ -1464,7 +1502,15 @@ private:
     int hopsSincePublish = 0, hopsSincePath = 0, plateauChecks = 0;
     std::array<float, 3> erleHistory {};
     int lastMode = -1, appliedLookaheadIdx = -1, appliedRefOffset = -1, appliedLa = 0, appliedTopologyKey = -1;
-    int realignRemaining = 0, realignDelta = 0;
+    int realignRemaining = 0, largestShift = 0;
+    std::array<int, 4> pendingShift {};   // per filter (c * 2 + f), samples still to apply
+
+    void clearRealign() noexcept
+    {
+        realignRemaining = 0;
+        largestShift = 0;
+        pendingShift.fill (0);
+    }
     float lastFocusLo = -1.0f, lastFocusHi = -1.0f;
     bool refConnected = false, lastRefActive = false;
     double cohLL = 0, cohRR = 0, cohLR_re = 0, cohLR_im = 0;
@@ -1473,6 +1519,8 @@ private:
     unsigned frameCounter = 0;
 
     std::atomic<bool> resetRequest { false }, learnRequest { false }, learnComplete { false };
+    std::atomic<uint32_t> learnRequestedGen { 0 }, learnCompletedGen { 0 };
+    uint32_t learnGen = 0;   // audio thread: the request generation of the pass in progress
     std::atomic<float> erleShared { 0.0f };
     std::atomic<bool> refActiveShared { false };
 
