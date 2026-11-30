@@ -97,7 +97,7 @@ From the test suites (48 kHz stereo unless noted; Linux, Release build):
 | Transparency at MAGIC 0, every flavour (incl. 0 dBFS and +3 dBFS sines) | bit exact |
 | Auto gain at MAGIC 1, every flavour (dry vocal, Mix-Ready off: the effect alone adds up to +4 LU) | within 0.25 LU |
 | Echo on the host beat (dotted 1/8 at 90 / 120 / 140 BPM; 44.1-192 kHz) | within 0.3 ms |
-| Sample rates 8 / 11.025 / 22.05-192 kHz, every flavour at MAGIC 0.4 and 1 | finite, <= 0 dBFS |
+| Sample rates 8, 11.025, 22.05, 44.1, 88.2, 96 and 192 kHz, every flavour at MAGIC 0.35-0.4 and 1 (full mix) | finite, <= 0 dBFS, no sample repaired, level within 0.35 dB of the input |
 | Bypass after the 20 ms crossfade | bit exact |
 | CPU at MAGIC 1, every flavour | 2.1-2.8 % of one core |
 | Heap allocations on the audio thread (flavour changes, bypass, THROW) | 0 |
@@ -106,7 +106,7 @@ From the test suites (48 kHz stereo unless noted; Linux, Release build):
 | Changes at 32-sample buffers (OUTPUT, MIX, flavour) vs. 1024 | same smoothness (20 ms ramps) |
 | Bypass engage at 192 kHz | delay memory (6.5 MB) cleared in 45 slices of <= 144 KB, never in one callback |
 | Full editor repaint, software renderer, 1x | about 5.5 ms |
-| VST3 host validator | 300 / 300 checks |
+| VST3 host validator (incl. 8 and 11.025 kHz) | 332 / 332 checks |
 
 CI (`.github/workflows/charm.yml`) builds on Linux and Windows on every push (macOS with AU on manual dispatch),
 runs all of the above and pluginval at strictness 10.

@@ -137,7 +137,7 @@ clamp ±12 dB, frozen when the input is below -50 LUFS).
 `Flavours.h` holds keyframes at MAGIC 0 / 0.25 / 0.5 / 0.75 / 1 for every module parameter, interpolated
 with monotone cubic curves. *Variation* perturbs them reproducibly ("Surprise me").
 
-Engine rules (each one is covered by a regression test in `CharmTests` P16):
+Engine rules (each one is covered by a regression test in `CharmTests` P16 unless noted):
 
 - **Safety knee relative to the dry signal.** The output soft knee only limits what the effect adds on top
   of the dry sample (knee at max(-1 dBFS, |dry|)), so MAGIC 0 is an identity at any level, including hot
@@ -145,7 +145,11 @@ Engine rules (each one is covered by a regression test in `CharmTests` P16):
 - **Fixed-time smoothing.** Every engine gain, width and send moves over 20 ms (or the block, if longer),
   whatever the host buffer size. Tone glides (τ = 20 ms, shelf coefficients every 16 samples). The first block
   after prepare / reset starts the Output trim, auto gain and dry width at their targets (no glide from unity).
-- **Finite output.** The output stage maps a non-finite sample to 0 (last line of defence downstream).
+- **Finite output.** The output stage maps a non-finite sample to 0 (last line of defence downstream) and
+  counts it (`CharmEngine::repairedSamples()`, `CharmAudioProcessor::getRepairedSampleCount()`). A NaN / inf
+  burst at the input leaves as silence and poisons no module. Since the repair (and the knee) would also keep a
+  diverging module "finite and <= 0 dBFS", the suites require the count to stay 0 (P2, P13, P14,
+  `charm_engine_test`), and the low-rate sweeps also require the output level to stay within 1.5 dB of the input.
 - **Echo folding.** Beat-synced echoes longer than 2 s fold down by octaves, both sides by the same factor
   (the L/R rhythm is kept), with hysteresis (unfold below 1.8 s).
 - **THROW.** The send is pushed while held; the return and extra feedback stay open so the phrase rings out,
@@ -163,3 +167,4 @@ Engine rules (each one is covered by a regression test in `CharmTests` P16):
   restores on another thread).
 - **Listen** adopts the tempo it detected only when the host delivered none in the last block (no playhead,
   no BPM, Sync off, standalone); a Cancel (or a new Listen) during an analysis drops that analysis' result.
+  (Covered in `CharmTests` P12.)

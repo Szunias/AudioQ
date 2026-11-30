@@ -128,41 +128,106 @@ int main()
         check (worst < 0.1, "Output -24 / -12 / +12 dB, auto gain off / on, after prepare and reset", "worst first-ms error %.3f dB", worst);
     }
 
-    std::printf ("\nsample rates 8 .. 192 kHz: every flavour finite and bounded (default MAGIC and MAGIC 1)\n");
+    // The dry width snaps too. At MAGIC 0 the width is 1 (= its reset value), so this needs MAGIC 1 in the flavours
+    // that widen the body, and an input with a side signal above the 180 Hz mono split. Reference: the same block
+    // after the engine has idled at these settings (every ramp settled; the silent pre-roll leaves no wet tail).
+    std::printf ("\nthe first block after prepare() / reset() starts the dry width at its target (MAGIC 1, side / mid of the first ms)\n");
+    {
+        const size_t len = 512, win = 48;   // the first 1 ms
+        Vec inL (len), inR (len);
+        for (size_t i = 0; i < len; ++i)
+        {
+            const double t = (double) i / sr;
+            const float mid = 0.25f * (float) std::sin (2.0 * charm::kPi * 440.0 * t + 0.7);
+            const float side = 0.15f * (float) std::sin (2.0 * charm::kPi * 2500.0 * t + 0.3);
+            inL[i] = mid + side; inR[i] = mid - side;
+        }
+        auto sideToMidDb = [win] (const Vec& L, const Vec& R)
+        {
+            double m = 0, d = 0;
+            for (size_t i = 0; i < win; ++i) { const double a = 0.5 * (L[i] + R[i]), b = 0.5 * (L[i] - R[i]); m += a * a; d += b * b; }
+            return 10.0 * std::log10 ((d + 1e-30) / (m + 1e-30));
+        };
+        auto render = [&] (charm::CharmEngine& e, const charm::CharmEngine::Settings& s)
+        {
+            Vec L (inL), R (inR);
+            e.process (L.data(), R.data(), (int) len, s);
+            return sideToMidDb (L, R);
+        };
+        double worst = 0, leastWidening = 1e9;
+        int flavours = 0;
+        for (int f = 0; f < charm::numFlavours; ++f)
+        {
+            if (charm::resolve (f, 1.0f, 0.0f, 0.5f, 0.0f).bodyWidth < 1.05f) continue;
+            ++flavours;
+            charm::CharmEngine::Settings s; s.flavour = f; s.magic = 1.0f;
+            charm::CharmEngine ref; ref.prepare (sr, 512);
+            runEngine (ref, Vec ((size_t) (0.5 * sr), 0.0f), s);
+            const double want = render (ref, s);
+            leastWidening = std::min (leastWidening, want - sideToMidDb (inL, inR));
+
+            charm::CharmEngine fresh; fresh.prepare (sr, 512);
+            charm::CharmEngine used; used.prepare (sr, 512);
+            charm::CharmEngine::Settings before = s; before.magic = 0.0f;   // width 1 until the host's reset
+            runEngine (used, Vec (mix.begin(), mix.begin() + (long) (sr / 2)), before);
+            used.reset();
+            for (double got : { render (fresh, s), render (used, s) })
+                worst = std::isfinite (got) ? std::max (worst, std::abs (got - want)) : INFINITY;
+        }
+        check (worst < 0.05 && flavours >= 3 && leastWidening > 0.3, "Tape Echo / Dream / Crystal / Wide, after prepare and reset",
+               "worst first-ms side/mid error %.3f dB (%d flavours; the settled width adds >= %.2f dB)", worst, flavours, leastWidening);
+    }
+
+    // "Finite and <= 0 dBFS" alone cannot fail any more: the output stage turns NaN / inf into 0 and the knee holds a
+    // runaway under 0 dBFS. So every run must also need no repair, drop no sample to 0 and keep the full mix's level
+    // (auto gain on: a diverging Mix-Ready at 8 kHz played +15 dB with thousands of samples zeroed).
+    std::printf ("\nsample rates 8 .. 192 kHz: every flavour finite, bounded, nothing repaired, level kept (default MAGIC and MAGIC 1)\n");
     for (double rate : { 8000.0, 11025.0, 22050.0, 44100.0, 96000.0, 192000.0 })
     {
         const auto in = sig::fullMix (rate, 3.0);
         int bad = 0;
-        size_t firstBad = 0;
+        size_t zeroed = 0;
+        uint32_t repaired = 0;
+        double worstLevel = 0;
         for (int f = 0; f < charm::numFlavours; ++f)
             for (float m : { 0.35f, 1.0f })
             {
                 charm::CharmEngine e; e.prepare (rate, 512);
                 charm::CharmEngine::Settings s; s.flavour = f; s.magic = m;
                 const auto o = runEngine (e, in, s);
+                bool runBad = ! finite (o[0]) || ! finite (o[1]) || peak (o[0]) > 1.0 || peak (o[1]) > 1.0;
                 for (size_t i = 0; i < o[0].size(); ++i)
-                    if (! std::isfinite (o[0][i]) || ! std::isfinite (o[1][i]) || std::abs (o[0][i]) > 1.0f || std::abs (o[1][i]) > 1.0f)
-                    {
-                        if (bad++ == 0) firstBad = i;
-                        break;
-                    }
+                    if (in[i] != 0.0f) zeroed += (o[0][i] == 0.0f ? 1 : 0) + (o[1][i] == 0.0f ? 1 : 0);
+                const double level = std::max (std::abs (db (rms (o[0]) / rms (in))), std::abs (db (rms (o[1]) / rms (in))));
+                worstLevel = std::isfinite (level) ? std::max (worstLevel, level) : INFINITY;
+                repaired += e.repairedSamples();
+                if (runBad || e.repairedSamples() != 0 || ! (level < 1.5)) runBad = true;
+                bad += runBad ? 1 : 0;
             }
-        char what[96], detail[96];
-        std::snprintf (what, sizeof what, "%.3f kHz: all output finite, <= 0 dBFS", rate / 1000.0);
-        if (bad == 0) std::snprintf (detail, sizeof detail, "12 runs");
-        else          std::snprintf (detail, sizeof detail, "%d of 12 runs bad (first at %.1f ms)", bad, 1e3 * (double) firstBad / rate);
-        check (bad == 0, what, "%s", detail);
+        char what[112];
+        std::snprintf (what, sizeof what, "%.3f kHz: finite, <= 0 dBFS, 0 repaired / zeroed, out/in level within 1.5 dB", rate / 1000.0);
+        check (bad == 0 && zeroed == 0, what, "%d of 12 runs bad; %u repaired, %zu zeroed, worst level %.2f dB", bad, repaired, zeroed, worstLevel);
     }
 
-    std::printf ("\nnon-finite input never leaves as NaN / inf (the output stage maps it to silence)\n");
+    std::printf ("\nnon-finite input never leaves as NaN / inf: the output stage maps it to silence (counted) and the engine recovers\n");
     for (int f = 0; f < charm::numFlavours; ++f)
     {
-        Vec in (mix.begin(), mix.begin() + (long) sr);
-        for (size_t i = 12000; i < 12064; ++i) in[i] = (i & 1) ? NAN : INFINITY;
-        charm::CharmEngine e; e.prepare (sr, 512);
+        const Vec clean (mix.begin(), mix.begin() + (long) (2 * sr));
+        Vec in (clean);
+        const size_t burst = 64;
+        for (size_t i = 12000; i < 12000 + burst; ++i) in[i] = (i & 1) ? NAN : INFINITY;
         charm::CharmEngine::Settings s; s.flavour = f; s.magic = 0.6f;
+        charm::CharmEngine e; e.prepare (sr, 512);
         const auto o = runEngine (e, in, s);
-        check (finite (o[0]) && finite (o[1]), charm::flavourName (f), "");
+        charm::CharmEngine c; c.prepare (sr, 512);
+        const auto r = runEngine (c, clean, s);
+        // the burst itself (both channels, plus a sample of filter memory) is repaired, nothing after it: no module
+        // is left poisoned, the last second plays at the clean render's level
+        const uint32_t fixedCount = e.repairedSamples();
+        const size_t from = (size_t) sr;
+        const double tail = db (rms (o[0], from) / rms (r[0], from));
+        check (finite (o[0]) && finite (o[1]) && fixedCount >= burst && fixedCount <= 4 * burst && c.repairedSamples() == 0 && std::abs (tail) < 0.5,
+               charm::flavourName (f), "%u samples repaired (burst %zu x 2 channels), last second %+.2f dB vs clean", fixedCount, burst, tail);
     }
 
     std::printf ("\nCPU (MAGIC 1, 48 kHz stereo, 512 blocks)\n");

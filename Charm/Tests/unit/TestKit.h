@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <random>
 #include <vector>
 
@@ -187,11 +188,23 @@ inline double dominantFrequency (const Vec& v, double sr, size_t a, size_t b, do
     return bestHz;
 }
 
-/** Wall-clock seconds spent in f(). */
+/** Seconds of CPU time the calling thread has used (wall time on Windows, whose thread clock ticks in 15.6 ms
+    steps). A CPU gate must not count the time the thread spent waiting for a core behind other jobs. */
+inline double threadSeconds()
+{
+#if defined (CLOCK_THREAD_CPUTIME_ID)
+    timespec ts {};
+    if (clock_gettime (CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+        return (double) ts.tv_sec + (double) ts.tv_nsec * 1.0e-9;
+#endif
+    return std::chrono::duration<double> (std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+/** CPU seconds spent in f() (see threadSeconds). */
 template <typename F> double timeIt (F&& f)
 {
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = threadSeconds();
     f();
-    return std::chrono::duration<double> (std::chrono::steady_clock::now() - t0).count();
+    return threadSeconds() - t0;
 }
 } // namespace testkit

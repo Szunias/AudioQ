@@ -3,7 +3,7 @@
 
     Modelled on the checks pluginval performs, plus a few stricter ones:
       1. scan + instantiate, report metadata, bus layouts, latency
-      2. every sample rate x block size combination: output finite and bounded
+      2. every sample rate x block size combination: output finite (no sample dropped to 0) and bounded
       3. randomly varying block sizes (incl. 1 sample and 0 samples)
       4. parameter fuzzing every block + automation from a second thread
       5. state round trip: identical parameters AND bit-identical audio
@@ -58,6 +58,19 @@ BufferStats stats (const juce::AudioBuffer<float>& b, int numCh, int n)
         }
     }
     return s;
+}
+
+/** Output samples that are exactly 0 where the input was not, from block offset `from` on. CHARM's output stage
+    turns a NaN / inf into 0, so "finite" alone cannot see a module that diverged; with noise in, a 0 out happens
+    only through that repair once the oversampler's few samples of group delay have filled (the first output
+    sample after prepare can be an exact 0 by design, so callers skip the first 10 ms). */
+int zeroedSamples (const juce::AudioBuffer<float>& in, const juce::AudioBuffer<float>& out, int numCh, int from, int n)
+{
+    int z = 0;
+    for (int ch = 0; ch < juce::jmin (numCh, in.getNumChannels(), out.getNumChannels()); ++ch)
+        for (int i = juce::jmax (0, from); i < n; ++i)
+            z += (out.getSample (ch, i) == 0.0f && in.getSample (ch, i) != 0.0f) ? 1 : 0;
+    return z;
 }
 
 void fillNoise (juce::AudioBuffer<float>& b, juce::Random& r, float level, int n)
@@ -238,26 +251,30 @@ int main (int argc, char** argv)
         section ("sample rates x block sizes");
         juce::Random r (42);
         int combos = 0;
-        for (double sr : { 44100.0, 48000.0, 88200.0, 96000.0, 192000.0 })
+        for (double sr : { 8000.0, 11025.0, 44100.0, 48000.0, 88200.0, 96000.0, 192000.0 })   // (8 / 11.025 kHz: voice, games)
             for (int bs : { 1, 16, 64, 100, 256, 512, 1024, 4096 })
             {
                 plugin->setRateAndBufferSizeDetails (sr, bs);
                 plugin->prepareToPlay (sr, bs);
-                juce::AudioBuffer<float> io (totalChannels (*plugin), bs);
+                juce::AudioBuffer<float> io (totalChannels (*plugin), bs), in (totalChannels (*plugin), bs);
                 juce::MidiBuffer midi;
                 bool finite = true;
                 float peak = 0.0f;
+                int zeroed = 0;
+                const int settle = (int) (0.01 * sr);
                 const int blocks = juce::jmax (4, (int) (sr * 0.25 / bs));
                 for (int b = 0; b < blocks; ++b)
                 {
                     fillNoise (io, r, 0.5f, bs);
+                    in.makeCopyOf (io, true);
                     plugin->processBlock (io, midi);
                     auto s = stats (io, plugin->getTotalNumOutputChannels(), bs);
                     finite &= s.finite;
                     peak = juce::jmax (peak, s.peak);
+                    zeroed += zeroedSamples (in, io, plugin->getTotalNumOutputChannels(), settle - b * bs, bs);
                 }
                 plugin->releaseResources();
-                expect (finite, "finite output at " + juce::String (sr) + " Hz / " + juce::String (bs));
+                expect (finite && zeroed == 0, "finite output (" + juce::String (zeroed) + " samples zeroed) at " + juce::String (sr) + " Hz / " + juce::String (bs));
                 expect (peak < 8.0f, "bounded output at " + juce::String (sr) + " Hz / " + juce::String (bs) + " peak " + juce::String (peak));
                 ++combos;
             }
@@ -270,19 +287,23 @@ int main (int argc, char** argv)
         const int maxBs = 1024;
         plugin->setRateAndBufferSizeDetails (48000.0, maxBs);
         plugin->prepareToPlay (48000.0, maxBs);
-        juce::AudioBuffer<float> io (totalChannels (*plugin), maxBs);
+        juce::AudioBuffer<float> io (totalChannels (*plugin), maxBs), in (totalChannels (*plugin), maxBs);
         juce::MidiBuffer midi;
         bool finite = true;
+        int zeroed = 0, pos = 0;
         for (int b = 0; b < 2000; ++b)
         {
             const int n = r.nextInt (6) == 0 ? r.nextInt (3) : 1 + r.nextInt (maxBs);  // includes 0 and 1
             io.setSize (io.getNumChannels(), n, false, false, true);
             fillNoise (io, r, 0.5f, n);
+            in.makeCopyOf (io, true);
             plugin->processBlock (io, midi);
             finite &= stats (io, plugin->getTotalNumOutputChannels(), n).finite;
+            zeroed += zeroedSamples (in, io, plugin->getTotalNumOutputChannels(), 480 - pos, n);   // (after 10 ms)
+            pos = juce::jmin (pos + n, 1 << 20);
         }
         plugin->releaseResources();
-        expect (finite, "finite output with random block sizes");
+        expect (finite && zeroed == 0, "finite output with random block sizes (" + juce::String (zeroed) + " samples zeroed)");
     }
 
     {

@@ -49,8 +49,27 @@ void PresetManager::addFactoryPresets()
     numFactory = (int) presets.size();
 }
 
+namespace
+{
+    // (function-local: no static initialisation order to worry about; read from any thread, set by tests only)
+    struct FolderOverride { juce::SpinLock lock; juce::File folder; };
+    FolderOverride& folderOverride() { static FolderOverride o; return o; }
+}
+
+void PresetManager::setUserPresetFolderForTests (const juce::File& folder)
+{
+    auto& o = folderOverride();
+    const juce::SpinLock::ScopedLockType sl (o.lock);
+    o.folder = folder;
+}
+
 juce::File PresetManager::getUserPresetFolder()
 {
+    {
+        auto& o = folderOverride();
+        const juce::SpinLock::ScopedLockType sl (o.lock);
+        if (o.folder != juce::File()) return o.folder;
+    }
     return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
                .getChildFile ("Szunio").getChildFile ("CHARM").getChildFile ("Presets");
 }

@@ -11,6 +11,7 @@
 #include "TripleBuffer.h"
 #include "Telemetry.h"
 #include <atomic>
+#include <cstdint>
 #include <limits>
 
 /**
@@ -121,6 +122,12 @@ public:
 
     /** The resolved parameter set last used (for the UI / tests). */
     ResolvedParams lastResolved() const noexcept { return current; }
+
+    /** Output samples the safety stage replaced with 0 because they were not finite, since construction (any
+        thread). It stays 0 unless the input carried NaN / inf or a module diverged. Tests assert it: the repair
+        itself keeps a diverging module's output finite and the knee keeps it under 0 dBFS, so a "finite,
+        bounded" check on the output alone can no longer see one. */
+    uint32_t repairedSamples() const noexcept { return repaired.load (std::memory_order_relaxed); }
 
 private:
     static constexpr int kTiltStep = 16;          // Tone shelf coefficients are recomputed every 16 samples while gliding
@@ -368,16 +375,18 @@ private:
         if (firstChunk) { outGain.reset (ag * trim); userGain.reset (trim); }
         else            { outGain.glideTo (ag * trim, ramp); userGain.glideTo (trim, ramp); }
         double inE = 0, outE = 0;
+        uint32_t fixedHere = 0;
         for (int i = 0; i < n; ++i)
         {
             const float g = outGain.next();
             const float gr = std::min (g, userGain.next());
-            L[i] = safety (L[i] * g, std::abs (dL[i] * gr));
-            bR[i] = safety (bR[i] * g, std::abs (dR[i] * gr));
+            L[i] = safety (L[i] * g, std::abs (dL[i] * gr), fixedHere);
+            bR[i] = safety (bR[i] * g, std::abs (dR[i] * gr), fixedHere);
             inE += (double) dL[i] * dL[i] + (double) dR[i] * dR[i];
             outE += (double) L[i] * L[i] + (double) bR[i] * bR[i];
             vis.push (0.5f * (dL[i] + dR[i]), 0.5f * (wL[i] + wR[i]));
         }
+        if (fixedHere != 0) repaired.fetch_add (fixedHere, std::memory_order_relaxed);   // one lock-free add per chunk
         if (mono) { /* mono hosts: fold the stereo result */ for (int i = 0; i < n; ++i) L[i] = 0.5f * (L[i] + bR[i]); }
 
         // ---------------------------------------------------------------- telemetry
@@ -409,10 +418,11 @@ private:
         identity at any level, hot float signals pass), only what the effect adds on top of it is limited.
         With the (Output-scaled) dry below -1 dBFS the result stays <= 0 dBFS.
         Last line of defence: a non-finite sample (from a module fault or a NaN/inf the host fed in) leaves as
-        silence, never as NaN/inf, which would poison every plugin and bus downstream. */
-    static float safety (float x, float dryAbs) noexcept
+        silence, never as NaN/inf, which would poison every plugin and bus downstream. Each one is counted
+        (repairedSamples()), so the repair never hides a fault from the tests. */
+    static float safety (float x, float dryAbs, uint32_t& fixedCount) noexcept
     {
-        if (! std::isfinite (x)) return 0.0f;
+        if (! std::isfinite (x)) { ++fixedCount; return 0.0f; }
         const float knee = std::max (0.891f, dryAbs);           // -1 dBFS, or the dry sample itself if hotter
         const float ceil = std::max (1.0f, dryAbs + 0.109f);
         const float a = std::abs (x);
@@ -452,5 +462,7 @@ private:
     VisTap vis;
     TripleBuffer<CharmTelemetry> telemetry;
     uint32_t serial = 0;
+    static_assert (std::atomic<uint32_t>::is_always_lock_free, "the repair counter is updated on the audio thread");
+    std::atomic<uint32_t> repaired { 0 };   // see repairedSamples()
 };
 } // namespace charm

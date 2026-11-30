@@ -43,6 +43,11 @@ public:
         detached under its name; a detached session whose preset has appeared is attached to it again. */
     void rescanUserPresets();
     static juce::File getUserPresetFolder();
+    /** Test hook: relocates the user preset folder for the whole process (an empty File restores the real one).
+        The test suite points it at a scratch folder before it creates any processor, so it never writes into
+        the library a CHARM open in a DAW on the same machine reads, and a developer's own presets never change
+        what it measures. */
+    static void setUserPresetFolderForTests (const juce::File& folder);
 
     std::function<void()> onChange;
     /** Called around load() so the owner can record the whole load as one undo step. */

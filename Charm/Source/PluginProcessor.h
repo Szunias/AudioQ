@@ -77,6 +77,9 @@ public:
     PresetManager& getPresets() noexcept { return *presets; }
 
     bool pullTelemetry (charm::CharmTelemetry& t) noexcept { return engine.pullTelemetry (t); }
+    /** Output samples the engine's safety stage replaced because they were not finite (see
+        CharmEngine::repairedSamples): 0 unless the input carried NaN / inf or a module diverged. */
+    uint32_t getRepairedSampleCount() const noexcept { return engine.repairedSamples(); }
     const charm::VisTap& getVisTap() const noexcept { return engine.getVisTap(); }
 
     // Listen assistant
