@@ -1324,8 +1324,8 @@ inline void Analyzer::classify (Report& r) const noexcept
     // confidence falls where the evidence says the nearest prototype stops being trustworthy (on the unit, held-out
     // and stress material, the best guess at atypicality < 1.75 is acceptable for 660 of 666 items, at 2.0 .. 2.6
     // for only 8 of 13).
-    const float kUnknownD2 = 2.6f * nEff;
-    float sum = std::exp (-0.5f * (kUnknownD2 - best) / kTemperature);
+    const float unknownD2 = 2.6f * nEff;
+    float sum = std::exp (-0.5f * (unknownD2 - best) / kTemperature);
     for (int c = 0; c < kNumClasses; ++c) sum += p[c];
 
     // 2) Layering: physical evidence of a second, independent source. A prototype describes one source; an
@@ -1392,7 +1392,8 @@ inline void Analyzer::classify (Report& r) const noexcept
     //                     >= 0.6 sustain or >= -2 dB (a voice-forward mix with pauses), and noise, reverb or a limiter only
     //                     raise the sustain, so they can only keep the rule from firing.
     //      full mix       no register above the bass at all: less than -27 .. -20 dB of the energy between 300 Hz and
-    //                     2.4 kHz (mixes on the test material >= -19.7 dB, a mix with its bass 12 dB up -16 dB). A kick or an
+    //                     2.4 kHz (mixes on the test material >= -19.7 dB, a mix with its bass 12 dB up -16 dB; a drum loop
+    //                     under e-piano chords 12 dB down, drums or mix, -23 dB, so partly ruled out). A kick or an
     //                     808 whose hats the analysis band (up to ~5 kHz) barely sees, or a lone sub-bass, is not a mix; that
     //                     share is ruled out (it stays in the normalisation), so such a loop comes out unsure rather than a
     //                     confident "full mix" (or, with the bass rule below, a bass).
