@@ -711,10 +711,10 @@ void row (const Result& res)
     std::printf ("\n");
     if (gDump)
     {
-        std::printf ("        cent %5.0f flat %.3f low %.2f ons %.2f reg %.2f psal %.2f wob %.1f dr %.0f att %.2f crest %.1f | upHarm %.2f upFlat %.2f comod %+.2f extent %.2f oct swing %.1f dB hits %.1f/s\n",
+        std::printf ("        cent %5.0f flat %.3f low %.2f ons %.2f reg %.2f psal %.2f wob %.1f dr %.0f att %.2f crest %.1f | upHarm %.2f upFlat %.2f comod %+.2f extent %.2f oct swing %.1f dB hits %.1f/s f0 %.0f\n",
                      r.brightness, f.flatness, f.lowRatio, r.onsetsPerSecond, f.regularity, f.pitchSalience, f.pitchWobble, f.dynamicRangeDb,
                      f.attackSteepness, r.crestDb, f.upperHarmonicity, f.upperFlatness, f.bandComodulation, f.spectralExtent, f.balanceSwingDb,
-                     f.noiseBurstsPerSecond);
+                     f.noiseBurstsPerSecond, f.medianPitchHz);
         std::printf ("        p:");
         for (int c = 0; c < Analyzer::kNumClasses; ++c) std::printf (" %.2f", r.classScores[c]);
         std::printf ("\n");
@@ -734,7 +734,7 @@ int main (int argc, char** argv)
     auto add = [&] (const std::string& name, const Vec& x, double sr, int truth, unsigned accept, bool dense, double bpm = 0.0)
     {
         Result res { { name, truth, accept | bit (truth), dense, bpm }, analyseSignal (x, sr) };
-        if (gDump || true) row (res);
+        row (res);
         results.push_back (res);
     };
     char nm[96];

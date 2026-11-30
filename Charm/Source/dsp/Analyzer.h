@@ -101,6 +101,7 @@ public:
         float bandComodulation = 0;      ///< correlation of the < 250 Hz and > 1.2 kHz level envelopes (-1..1)
         float spectralExtent = 0;        ///< octaves: dB-weighted spread of the long-term spectrum (40 dB window)
         float balanceSwingDb = 0;        ///< p90 - p10 of the above / below 250 Hz balance over frames
+        float medianPitchHz = 0;         ///< register: median f0 of the salient (>= 0.6) pitch frames, 0 if none
     };
 
     struct Report
@@ -805,6 +806,12 @@ private:
         }
         ft.pitchSalience = salCnt > 0 ? (float) (salSum / salCnt) : 0.0f;
         ft.upperHarmonicity = harmW > 0 ? (float) (harmSum / harmW) : 0.0f;
+        {
+            int m = 0;
+            for (int t = 0; t < P; ++t)
+                if (pitchSal[(size_t) t] >= 0.6f && pitchHz[(size_t) t] > 0.0f) scratch[(size_t) m++] = pitchHz[(size_t) t];
+            ft.medianPitchHz = m >= 5 ? median (scratch.data(), m) : 0.0f;
+        }
 
         // wobble: |delta f0| inside sustained voiced segments (>= 5 frames ~ 100 ms of salient pitch in the
         // 85..1000 Hz singing range, steps < 100 cents). Note changes, octave errors, kick-drum glides
