@@ -6,10 +6,10 @@
 /**
     The Listen assistant panel (200 x 420 design units).
 
-    "LISTEN" title, a one-line explainer and a large round Listen button (waveform glyph) whose look
+    "LISTEN" title, a one-line explainer and a hardware-style Listen key with a status LED, whose look
     follows CharmAudioProcessor::getListenState():
-        idle       calm, slowly breathing ring - click to start
-        listening  rotating progress ring (getListenProgress()), pulsing glow, "Listening..." - click cancels
+        idle       LED off, "AUTO SET-UP"; the card shows an empty readout of what Listen sets - click to start
+        listening  LED blinking, segmented LED progress meter (getListenProgress()) - click cancels
         done       result card: source class + confidence, tempo (when reliable), brightness and the
                    plain-language explanation; "Listen again" and "Undo" (undoes the Listen step only)
         failed     the processor's message, "Listen again"
@@ -23,6 +23,8 @@ public:
     /** Called by the editor at 60 Hz: polls the Listen state and animates. */
     void refresh();
     void setAccent (juce::Colour);
+    /** Input level (dBFS, from the editor's telemetry) for the meter shown while listening / when nothing was heard. */
+    void setInputLevel (float dbfs);
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -52,11 +54,13 @@ private:
     std::unique_ptr<TextPill> againButton, undoButton;
 
     State state = State::idle;
-    float progressShown = 0.0f;
     charm::Analyzer::Report report {};
-    juce::String message, classText, tempoText, brightnessText, confidenceText, hintText, progressText;
+    juce::String message, classText, tempoText, brightnessText, confidenceText, hintText;
     juce::TextLayout messageLayout;
-    juce::Rectangle<float> cardArea, progressArea, hintArea;
+    juce::Rectangle<float> cardArea, hintArea;
+    float inputShown = -100.0f, inputDrawn = -100.0f;
+    juce::Rectangle<float> inputMeterArea() const;
+    void drawInputMeter (juce::Graphics&, juce::Rectangle<float>);
     juce::Colour accent { 0xffffb547 };
     bool undoShowsRedo = false;
     bool pillUndid = false;      // the pill itself undid the Listen step shown on the card

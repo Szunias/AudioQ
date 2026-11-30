@@ -165,6 +165,7 @@ void CharmAudioProcessorEditor::refreshFromProcessor()
     magic.setVisuals (shown, visWet.data(), visDry.data(), (int) visWet.size());
     controls.setTelemetry (shown);
     bottom.setTelemetry (shown);
+    listen.setInputLevel (shown.inDb);
     listen.refresh();
     header.refresh();
 

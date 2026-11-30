@@ -3,8 +3,6 @@
 
 namespace
 {
-    constexpr float kTwoPi = juce::MathConstants<float>::twoPi;
-
     bool colourMoved (juce::Colour a, juce::Colour b) noexcept
     {
         return std::abs ((int) a.getRed()   - (int) b.getRed())
@@ -31,11 +29,6 @@ namespace
 
     juce::Font caps (float size, float kerning = 0.12f) { return Theme::font (size, true).withExtraKerningFactor (kerning); }
 
-    juce::Point<float> onCircle (juce::Point<float> c, float r, float angle) noexcept
-    {
-        return { c.x + r * std::sin (angle), c.y - r * std::cos (angle) };
-    }
-
     /** Wraps `text` into `layout` at `width`, shrinking the font until it fits `maxHeight`. */
     void layoutWrapped (juce::TextLayout& layout, const juce::String& text, float width, float maxHeight, juce::Colour colour)
     {
@@ -61,7 +54,9 @@ namespace
 }
 
 //======================================================================================================
-/** The big round Listen button: waveform glyph, breathing ring, progress ring while listening. */
+/** The Listen key: a hardware-style push button with a status LED (off / blinking while listening / lit when
+    done / amber when nothing was heard) and, while listening, a segmented LED progress meter. No decoration that
+    does not carry information, and nothing animates while it is idle. */
 class ListenPanel::ListenButton : public juce::Button
 {
 public:
@@ -94,164 +89,96 @@ public:
         repaint();
     }
 
-    /** Animation step (60 Hz). Repaints only when something visible moved. */
+    /** Animation step (60 Hz). Only the listening state changes over time; it repaints on visible changes. */
     void tick (float progress, double nowSeconds)
     {
-        now = nowSeconds;
-        if (mode == State::listening)
+        if (mode != State::listening) { litSegments = 0; return; }
+        const bool on = std::fmod (nowSeconds, 0.6) < 0.3;   // LED blinks at ~1.7 Hz
+        const int lit = juce::roundToInt (juce::jlimit (0.0f, 1.0f, progress) * (float) kSegments);
+        if (on != ledOn || lit != litSegments)
         {
-            progressShown += (juce::jlimit (0.0f, 1.0f, progress) - progressShown) * 0.2f;
-            repaint();
-            return;
-        }
-        progressShown = 0.0f;
-        const float b = 0.5f + 0.5f * std::sin ((float) std::fmod (now, 4.8) * kTwoPi / 4.8f);   // slow breath
-        if (std::abs (b - breathDrawn) > 0.05f)   // a slow breath needs only ~10 repaints per second
-        {
-            breath = b;
-            breathDrawn = b;
+            ledOn = on;
+            litSegments = lit;
             repaint();
         }
     }
 
     void paintButton (juce::Graphics& g, bool over, bool down) override
     {
-        const auto bounds = getLocalBounds().toFloat();
-        const auto c = bounds.getCentre();
-        const float R = kButtonR, ringR = kRingR;
+        auto r = getLocalBounds().toFloat().reduced (0.5f);
+        if (down) r.translate (0.0f, 1.0f);
         const bool listening = mode == State::listening;
-        const float t = (float) std::fmod (now, 1000.0);
-        const float pulse = listening ? 0.5f + 0.5f * std::sin (t * kTwoPi * 1.1f) : 0.0f;
+        constexpr float corner = 6.0f;
 
-        disc.clear();
-        disc.addEllipse (juce::Rectangle<float> (R * 2.0f, R * 2.0f).withCentre (c));
+        // key body: flat, slightly raised, with a hairline highlight on the top edge
+        g.setGradientFill (juce::ColourGradient::vertical (Theme::bg3.brighter (down ? 0.0f : 0.07f), r.getY(),
+                                                           Theme::bg2.darker (0.05f), r.getBottom()));
+        g.fillRoundedRectangle (r, corner);
+        g.setColour (juce::Colours::white.withAlpha (down ? 0.02f : 0.07f));
+        g.fillRect (r.reduced (corner, 0.0f).withHeight (1.0f).translated (0.0f, 1.0f));
+        g.setColour (Theme::line.brighter (over ? 0.55f : 0.2f));
+        g.drawRoundedRectangle (r, corner, 1.0f);
 
-        // outer glow
-        const float glowAmount = listening ? 0.55f + 0.4f * pulse : 0.22f + 0.2f * breath + (over ? 0.25f : 0.0f);
-        Theme::glow (g, disc, mode == State::failed ? Theme::warn : accent, 2.0f, glowAmount);
-
-        // body: a calm dome, tinted with the accent while listening
-        g.setGradientFill (juce::ColourGradient::vertical (Theme::bg3.brighter (0.08f), c.y - R,
-                                                           Theme::bg2.darker (0.12f), c.y + R));
-        g.fillPath (disc);
-        if (listening || over)
+        // status LED
+        const auto ledC = juce::Point<float> (r.getX() + 17.0f, listening ? r.getY() + 17.0f : r.getCentreY());
+        const auto led = juce::Rectangle<float> (8.0f, 8.0f).withCentre (ledC);
+        const auto lit = mode == State::failed ? Theme::warn : accent;
+        const bool isLit = mode == State::done || mode == State::failed || (listening && ledOn);
+        if (isLit)
         {
-            g.setColour (accent.withAlpha (listening ? 0.05f + 0.06f * pulse : 0.04f));
-            g.fillPath (disc);
-        }
-
-        // rim
-        const float rimAlpha = listening ? 0.75f : 0.38f + 0.18f * breath + (over ? 0.25f : 0.0f);
-        g.setColour ((mode == State::failed ? Theme::warn : accent).withAlpha (rimAlpha));
-        g.strokePath (disc, juce::PathStrokeType (1.5f));
-
-        // outer ring: quiet track, progress while listening, full when done
-        ring.clear();
-        ring.addEllipse (juce::Rectangle<float> (ringR * 2.0f, ringR * 2.0f).withCentre (c));
-        if (listening)
-        {
-            g.setColour (Theme::bg3);
-            g.strokePath (ring, juce::PathStrokeType (3.0f));
-            if (progressShown > 0.005f)
-            {
-                arc.clear();
-                arc.addCentredArc (c.x, c.y, ringR, ringR, 0.0f, 0.0f, progressShown * kTwoPi, true);
-                Theme::glow (g, arc, accent, 2.0f, 0.6f);
-                g.setColour (accent);
-                g.strokePath (arc, juce::PathStrokeType (3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-            }
-            // a soft comet circling the ring shows it is alive even while progress waits for audio
-            const float head = t * kTwoPi * 0.75f;
-            for (int i = 0; i < 10; ++i)
-            {
-                const float a0 = head - (float) i * 0.075f;
-                arc.clear();
-                arc.addCentredArc (c.x, c.y, ringR, ringR, 0.0f, a0 - 0.08f, a0, true);
-                g.setColour (Theme::text.withAlpha (0.55f * (1.0f - (float) i / 10.0f)));
-                g.strokePath (arc, juce::PathStrokeType (3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::butt));
-            }
+            g.setColour (lit.withAlpha (0.16f));
+            g.fillEllipse (led.expanded (3.0f));
+            g.setColour (lit);
+            g.fillEllipse (led);
+            g.setColour (juce::Colours::white.withAlpha (0.35f));
+            g.fillEllipse (led.reduced (2.5f).translated (-0.8f, -0.8f));
         }
         else
         {
-            const auto ringColour = mode == State::done   ? accent.withAlpha (0.55f)
-                                  : mode == State::failed ? Theme::warn.withAlpha (0.45f)
-                                                          : Theme::line.brighter (0.25f + 0.25f * breath);
-            g.setColour (ringColour);
-            g.strokePath (ring, juce::PathStrokeType (mode == State::idle ? 1.0f : 1.5f));
-        }
-
-        // waveform glyph
-        static constexpr float profile[] = { 0.30f, 0.56f, 0.84f, 1.0f, 0.70f, 0.48f, 0.28f };
-        constexpr int numBars = (int) (sizeof (profile) / sizeof (profile[0]));
-        const float barW = 3.6f, step = 7.4f, maxH = 30.0f;
-        const float gx = c.x - step * (float) (numBars - 1) * 0.5f;
-        const float gy = c.y - 8.0f;
-        bars.clear();
-        for (int i = 0; i < numBars; ++i)
-        {
-            float h = profile[i];
-            if (listening)
-                h *= 0.35f + 0.65f * (0.5f + 0.5f * std::sin (t * 7.0f + (float) i * 1.3f) * std::cos (t * 2.3f - (float) i * 0.7f));
-            h = juce::jmax (barW, h * maxH);
-            bars.addRoundedRectangle (gx + (float) i * step - barW * 0.5f, gy - h * 0.5f, barW, h, barW * 0.5f);
-        }
-        g.setColour (mode == State::failed ? Theme::textDim : accent);
-        g.fillPath (bars);
-
-        // caption
-        if (listening)
-        {
-            g.setFont (Theme::font (12.5f));
-            g.setColour (Theme::text);
-            g.drawText ("Listening...", juce::Rectangle<float> (c.x - R, c.y + 14.0f, R * 2.0f, 16.0f), juce::Justification::centred, false);
-        }
-        else
-        {
-            g.setFont (caps (11.5f, 0.26f));
-            g.setColour (over ? Theme::text : Theme::text.withAlpha (0.88f));
-            g.drawText ("LISTEN", juce::Rectangle<float> (c.x - R, c.y + 14.0f, R * 2.0f, 16.0f), juce::Justification::centred, false);
-        }
-
-        // status badge on the ring: check when done, "!" when it failed
-        if (mode == State::done || mode == State::failed)
-        {
-            const auto bc = onCircle (c, ringR, 0.125f * kTwoPi);   // 1:30 on the ring
-            const auto badge = juce::Rectangle<float> (18.0f, 18.0f).withCentre (bc);
-            g.setColour (Theme::bg1);
-            g.fillEllipse (badge.expanded (2.5f));
-            g.setColour (mode == State::done ? accent : Theme::warn);
-            g.fillEllipse (badge);
             g.setColour (Theme::bg0);
-            if (mode == State::done)
-            {
-                glyph.clear();
-                glyph.startNewSubPath (bc.x - 4.2f, bc.y + 0.2f);
-                glyph.lineTo (bc.x - 1.2f, bc.y + 3.2f);
-                glyph.lineTo (bc.x + 4.4f, bc.y - 3.0f);
-                g.strokePath (glyph, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-            }
-            else
-            {
-                g.fillRoundedRectangle (juce::Rectangle<float> (2.2f, 6.5f).withCentre ({ bc.x, bc.y - 1.6f }), 1.1f);
-                g.fillEllipse (juce::Rectangle<float> (2.4f, 2.4f).withCentre ({ bc.x, bc.y + 4.0f }));
-            }
+            g.fillEllipse (led);
+            g.setColour (lit.withAlpha (listening ? 0.45f : 0.3f));
+            g.drawEllipse (led.reduced (0.5f), 1.0f);
         }
 
-        if (down)
+        // caption (left) and state (right)
+        const float textX = r.getX() + 31.0f;
+        const auto textRow = juce::Rectangle<float> (textX, ledC.y - 8.0f, r.getRight() - 12.0f - textX, 16.0f);
+        g.setFont (caps (12.5f, 0.24f));
+        g.setColour (over || listening ? Theme::text : Theme::text.withAlpha (0.9f));
+        g.drawText (listening ? "LISTENING" : "LISTEN", textRow, juce::Justification::centredLeft, false);
+
+        juce::String right;
+        switch (mode)
         {
-            g.setColour (juce::Colours::black.withAlpha (0.18f));
-            g.fillPath (disc);
+            case State::idle:      right = "AUTO SET-UP"; break;
+            case State::listening: right = juce::String (juce::roundToInt (100.0f * (float) litSegments / (float) kSegments)) + " %"; break;
+            case State::done:      right = "DONE"; break;
+            case State::failed:    right = "NO SIGNAL"; break;
+        }
+        g.setFont (caps (8.5f, 0.12f));
+        g.setColour (mode == State::failed ? Theme::warn : Theme::textFaint);
+        g.drawText (right, textRow, juce::Justification::centredRight, false);
+
+        // segmented LED progress meter while listening
+        if (listening)
+        {
+            const auto meter = juce::Rectangle<float> (r.getX() + 12.0f, r.getBottom() - 15.0f, r.getWidth() - 24.0f, 5.0f);
+            const float gap = 2.0f, segW = (meter.getWidth() - gap * (float) (kSegments - 1)) / (float) kSegments;
+            for (int i = 0; i < kSegments; ++i)
+            {
+                g.setColour (i < litSegments ? accent : Theme::bg0.withAlpha (0.8f));
+                g.fillRect (juce::Rectangle<float> (meter.getX() + (float) i * (segW + gap), meter.getY(), segW, meter.getHeight()));
+            }
         }
     }
 
-    static constexpr float kButtonR = 52.0f, kRingR = 61.0f;
-
 private:
+    static constexpr int kSegments = 20;
     State mode = State::idle;
     juce::Colour accent { 0xffffb547 };
-    double now = 0.0;
-    float progressShown = 0.0f, breath = 0.5f, breathDrawn = 0.5f;
-    juce::Path disc, ring, arc, bars, glyph;
+    bool ledOn = false;
+    int litSegments = 0;
 };
 
 //======================================================================================================
@@ -320,9 +247,8 @@ ListenPanel::~ListenPanel() = default;
 
 void ListenPanel::resized()
 {
-    constexpr int size = 136;
-    listenButton->setBounds (100 - size / 2, 133 - size / 2, size, size);
-    hintArea = { 14.0f, 199.0f, 172.0f, 14.0f };
+    listenButton->setBounds (14, 74, 172, 52);
+    hintArea = { 14.0f, 132.0f, 172.0f, 14.0f };
     updateCardArea();
     againButton->setBounds (14, 382, 104, 24);
     undoButton->setBounds (124, 382, 62, 24);
@@ -332,9 +258,8 @@ void ListenPanel::resized()
 void ListenPanel::updateCardArea()
 {
     // no buttons under the card while idle: the guide uses the full height
-    const float bottom = state == State::idle ? 406.0f : 372.0f;
-    cardArea = { 14.0f, 218.0f, 172.0f, bottom - 218.0f };
-    progressArea = { cardArea.getX() + 12.0f, cardArea.getY() + 79.0f, cardArea.getWidth() - 24.0f, 16.0f };
+    const float top = 154.0f, bottom = state == State::idle ? 406.0f : 372.0f;
+    cardArea = { 14.0f, top, 172.0f, bottom - top };
 }
 
 void ListenPanel::setAccent (juce::Colour c)
@@ -345,6 +270,57 @@ void ListenPanel::setAccent (juce::Colour c)
     againButton->setAccent (c);
     undoButton->setAccent (c);
     repaint (cardArea.getSmallestIntegerContainer());
+}
+
+//======================================================================================================
+void ListenPanel::setInputLevel (float dbfs)
+{
+    // peak meter ballistics: instant rise, ~40 dB/s fall at the 60 Hz UI rate
+    const float db = std::isfinite (dbfs) ? juce::jlimit (-100.0f, 6.0f, dbfs) : -100.0f;
+    inputShown = juce::jmax (db, inputShown - 0.66f);
+    const auto area = inputMeterArea();
+    if (! area.isEmpty() && std::abs (inputShown - inputDrawn) > 0.4f)
+    {
+        inputDrawn = inputShown;
+        repaint (area.expanded (2.0f).getSmallestIntegerContainer());
+    }
+}
+
+juce::Rectangle<float> ListenPanel::inputMeterArea() const
+{
+    const auto inner = cardArea.reduced (12.0f, 11.0f);
+    switch (state)
+    {
+        case State::listening: return { inner.getX(), inner.getY() + 76.0f, inner.getWidth(), 26.0f };
+        case State::failed:    return { inner.getX(), inner.getBottom() - 26.0f, inner.getWidth(), 26.0f };
+        case State::idle:
+        case State::done:      break;
+    }
+    return {};
+}
+
+/** INPUT  -18 dBFS / a 24-segment LED meter from -60 to 0 dBFS (the top segments in the warning colour). */
+void ListenPanel::drawInputMeter (juce::Graphics& g, juce::Rectangle<float> area)
+{
+    const float db = inputShown;
+    g.setFont (caps (8.5f, 0.12f));
+    g.setColour (Theme::textFaint);
+    g.drawText ("INPUT", area.withHeight (11.0f), juce::Justification::centredLeft, false);
+    g.setFont (Theme::font (10.5f));
+    g.setColour (db > -90.0f ? Theme::textDim : Theme::textFaint);
+    g.drawText (db > -90.0f ? juce::String (juce::roundToInt (db)) + " dBFS" : juce::String ("no signal"),
+                area.withHeight (11.0f), juce::Justification::centredRight, false);
+
+    constexpr int segments = 24;
+    const auto bar = juce::Rectangle<float> (area.getX(), area.getY() + 17.0f, area.getWidth(), 6.0f);
+    const float gap = 2.0f, segW = (bar.getWidth() - gap * (float) (segments - 1)) / (float) segments;
+    const int lit = juce::jlimit (0, segments, (int) std::floor ((db + 60.0f) / 60.0f * (float) segments + 0.5f));
+    for (int i = 0; i < segments; ++i)
+    {
+        const bool hot = i >= segments - 2;   // above -5 dBFS
+        g.setColour (i < lit ? (hot ? Theme::warn : accent) : Theme::bg0.withAlpha (0.8f));
+        g.fillRect (juce::Rectangle<float> (bar.getX() + (float) i * (segW + gap), bar.getY(), segW, bar.getHeight()));
+    }
 }
 
 //======================================================================================================
@@ -365,17 +341,7 @@ void ListenPanel::refresh()
         switch (state)
         {
             case State::listening:
-            {
-                const float p = juce::jlimit (0.0f, 1.0f, proc.getListenProgress());
-                const auto txt = juce::String (juce::roundToInt (p * 100.0f)) + " %";
-                if (txt != progressText || std::abs (p - progressShown) > 0.004f)
-                {
-                    progressText = txt;
-                    progressShown = p;
-                    repaint (progressArea.expanded (2.0f).getSmallestIntegerContainer());
-                }
-                break;
-            }
+                break;   // progress is shown by the Listen key's LED meter
             case State::done:
                 pollMessage();     // the explanation is filled in on the message thread just after "done"
                 updateUndoButton();
@@ -393,8 +359,6 @@ void ListenPanel::stateChanged()
 {
     listenButton->setMode (state);
     updateCardArea();
-    progressShown = 0.0f;
-    progressText = "0 %";
 
     switch (state)
     {
@@ -465,7 +429,7 @@ void ListenPanel::rebuildMessageLayout()
     if (cardArea.isEmpty()) return;
     const float w = cardArea.getWidth() - 24.0f;
     if (state == State::failed)
-        layoutWrapped (messageLayout, message, w, cardArea.getHeight() - 46.0f, Theme::textDim);
+        layoutWrapped (messageLayout, message, w, cardArea.getHeight() - 46.0f - 36.0f, Theme::textDim);   // room for the input meter
     else
         layoutWrapped (messageLayout, message, w, cardArea.getHeight() - 22.0f - kResultTextTop, Theme::textDim);
 }
@@ -518,14 +482,6 @@ void ListenPanel::paint (juce::Graphics& g)
     g.setColour (Theme::textDim);
     g.drawText ("LISTEN", juce::Rectangle<float> (16.0f, 14.0f, 120.0f, 14.0f), juce::Justification::centredLeft, false);
 
-    // a small live dot next to the title while listening / after a result
-    if (state != State::idle)
-    {
-        const auto dot = juce::Rectangle<float> (5.0f, 5.0f).withCentre ({ 184.0f - 2.5f, 21.0f });
-        g.setColour ((state == State::failed ? Theme::warn : accent).withAlpha (state == State::listening ? 1.0f : 0.8f));
-        g.fillEllipse (dot);
-    }
-
     g.setFont (Theme::body());
     g.setColour (Theme::textDim);
     g.drawFittedText ("Play your track. CHARM listens and sets itself up.",
@@ -553,31 +509,35 @@ void ListenPanel::paint (juce::Graphics& g)
 
 void ListenPanel::paintGuide (juce::Graphics& g, juce::Rectangle<float> card)
 {
+    // What Listen will set, as an empty readout: the same rows fill in with its choices (shown in the controls).
     const auto inner = card.reduced (12.0f, 11.0f);
     g.setFont (caps (9.0f));
     g.setColour (Theme::textFaint);
-    g.drawText ("WHAT IT SETS UP", inner.withHeight (12.0f), juce::Justification::centredLeft, false);
+    g.drawText ("SETS UP", inner.withHeight (12.0f), juce::Justification::centredLeft, false);
 
-    static const char* const lines[] = { "Flavour and MAGIC amount", "Tone for your source", "Mix-Ready ducking", "Tempo, when there is no host" };
-    g.setFont (Theme::font (11.5f));
+    static const char* const rows[] = { "FLAVOUR", "MAGIC", "TONE", "MIX-READY", "TEMPO" };
     float y = inner.getY() + 22.0f;
-    for (const auto* line : lines)
+    for (const auto* name : rows)
     {
-        g.setColour (accent.withAlpha (0.85f));
-        g.fillEllipse (juce::Rectangle<float> (4.0f, 4.0f).withCentre ({ inner.getX() + 2.0f, y + 7.0f }));
+        const auto row = juce::Rectangle<float> (inner.getX(), y, inner.getWidth(), 26.0f);
+        g.setColour (Theme::line);
+        g.fillRect (row.withHeight (1.0f));
+        g.setFont (caps (9.0f, 0.1f));
         g.setColour (Theme::textDim);
-        g.drawText (line, juce::Rectangle<float> (inner.getX() + 11.0f, y, inner.getWidth() - 11.0f, 14.0f), juce::Justification::centredLeft, true);
-        y += 18.0f;
+        g.drawText (name, row.translated (0.0f, 1.0f), juce::Justification::centredLeft, false);
+        g.setFont (Theme::font (12.0f));
+        g.setColour (Theme::textFaint);
+        g.drawText (juce::String (juce::CharPointer_UTF8 ("\xe2\x80\x94")), row.translated (0.0f, 1.0f), juce::Justification::centredRight, false);
+        y += 26.0f;
     }
-
-    juce::ignoreUnused (y);
     g.setColour (Theme::line);
-    g.fillRect (juce::Rectangle<float> (inner.getX(), inner.getBottom() - 50.0f, inner.getWidth(), 1.0f));
+    g.fillRect (juce::Rectangle<float> (inner.getX(), y, inner.getWidth(), 1.0f));
+
     g.setFont (Theme::font (10.5f));
     g.setColour (Theme::textFaint);
-    g.drawFittedText ("Works on vocals, drums, bass, keys, guitars and full mixes. Undo is always one click away.",
-                      juce::Rectangle<float> (inner.getX(), inner.getBottom() - 42.0f, inner.getWidth(), 42.0f).toNearestInt(),
-                      juce::Justification::topLeft, 3, 1.0f);
+    g.drawFittedText ("Works on vocals, drums, bass, keys, guitars and full mixes. One click undoes it.",
+                      juce::Rectangle<float> (inner.getX(), y + 10.0f, inner.getWidth(), 58.0f).toNearestInt(),
+                      juce::Justification::topLeft, 4, 1.0f);
 }
 
 void ListenPanel::paintListening (juce::Graphics& g, juce::Rectangle<float> card)
@@ -592,26 +552,15 @@ void ListenPanel::paintListening (juce::Graphics& g, juce::Rectangle<float> card
     g.drawFittedText ("Keep the music playing. A few seconds of the part you want to treat is all CHARM needs.",
                       inner.withTrimmedTop (20.0f).withHeight (46.0f).toNearestInt(), juce::Justification::topLeft, 3, 1.0f);
 
-    // progress bar
-    const auto pa = progressArea;
-    const auto track = juce::Rectangle<float> (pa.getX(), pa.getCentreY() - 2.0f, pa.getWidth() - 38.0f, 4.0f);
-    g.setColour (Theme::bg3);
-    g.fillRoundedRectangle (track, 2.0f);
-    if (progressShown > 0.0f)
-    {
-        g.setColour (accent);
-        g.fillRoundedRectangle (track.withWidth (juce::jmax (4.0f, track.getWidth() * progressShown)), 2.0f);
-    }
-    g.setFont (Theme::font (10.5f));
-    g.setColour (Theme::textDim);
-    g.drawText (progressText, pa.withLeft (track.getRight() + 4.0f), juce::Justification::centredRight, false);
+    drawInputMeter (g, inputMeterArea());
 
+    const float tipY = inputMeterArea().getBottom() + 12.0f;
     g.setColour (Theme::line);
-    g.fillRect (juce::Rectangle<float> (inner.getX(), inner.getBottom() - 38.0f, inner.getWidth(), 1.0f));
+    g.fillRect (juce::Rectangle<float> (inner.getX(), tipY, inner.getWidth(), 1.0f));
     g.setFont (Theme::font (10.5f));
     g.setColour (Theme::textFaint);
     g.drawFittedText ("Tip: loop the busiest part of the song for the best read.",
-                      juce::Rectangle<float> (inner.getX(), inner.getBottom() - 30.0f, inner.getWidth(), 30.0f).toNearestInt(),
+                      juce::Rectangle<float> (inner.getX(), tipY + 8.0f, inner.getWidth(), 30.0f).toNearestInt(),
                       juce::Justification::topLeft, 2, 1.0f);
 }
 
@@ -669,4 +618,5 @@ void ListenPanel::paintFailed (juce::Graphics& g, juce::Rectangle<float> card)
     g.drawText ("NOTHING HEARD YET", inner.withHeight (12.0f), juce::Justification::centredLeft, false);
     if (message.isNotEmpty())
         messageLayout.draw (g, inner.withTrimmedTop (22.0f));
+    drawInputMeter (g, inputMeterArea());   // shows at once whether audio reaches CHARM at all
 }

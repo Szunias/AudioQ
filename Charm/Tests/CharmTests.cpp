@@ -631,6 +631,28 @@ void p15Editor()
             report ("P15", "full editor repaint < 6 ms at 1x (software renderer)", avg < 6.0 * cpuGateScale(), juce::String (avg, 2) + " ms per frame");
         }
     }
+
+    {
+        // the Listen key's other states, for visual checks: listening (half way, on silence) and nothing heard
+        Rig rig (sr);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (rig.p->createEditor());
+        auto* ce = dynamic_cast<CharmAudioProcessorEditor*> (ed.get());
+        rig.p->startListening();
+        const Vec silence ((size_t) (3.2 * sr), 0.0f);
+        rig.run (silence, silence);
+        waitFor ([] { return false; }, 0.4);
+        if (ce != nullptr) for (int k = 0; k < 12; ++k) ce->refreshFromProcessor();
+        const bool listening = rig.p->getListenState() == CharmAudioProcessor::ListenState::listening;
+        auto f1 = save (*ed, "charm_listening.png", 2.0f);
+        report ("P15", "Listen key renders while listening", listening && f1.existsAsFile(), f1.getFullPathName());
+        const Vec more ((size_t) (10.0 * sr), 0.0f);
+        rig.run (more, more);
+        waitFor ([&] { return rig.p->getListenState() == CharmAudioProcessor::ListenState::failed; }, 3.0);
+        if (ce != nullptr) for (int k = 0; k < 12; ++k) ce->refreshFromProcessor();
+        auto f2 = save (*ed, "charm_listen_failed.png", 2.0f);
+        report ("P15", "Listen key renders 'nothing heard'", rig.p->getListenState() == CharmAudioProcessor::ListenState::failed && f2.existsAsFile(),
+                f2.getFullPathName());
+    }
 }
 
 //==============================================================================
