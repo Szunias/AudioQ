@@ -63,8 +63,10 @@ ref ──[delay 10 ms − LA + offset]──┘        │ learns h            
 | Standalone | Device inputs 1–2 = mic, 3–4 = reference |
 
 If the DAW recorded the take with a **record-offset error** (the bleed is hundreds of ms away from the
-reference), press **Find offset**. A GCC-PHAT search covers −10 ms to +500 ms and sets *Ref Offset* or
-*Lookahead* for you.
+reference), you usually don't have to do anything. When the reference plays but no clear path appears
+within a few seconds, GOBO runs a GCC-PHAT offset search in the background (−10 ms to +500 ms). It then
+offers the measured correction ("Found +187.40 ms — Apply"), which sets *Ref Offset* or *Lookahead* for you.
+You can also press **Find offset** at any time. GOBO never changes the alignment until you press Apply.
 
 ## Controls
 
@@ -109,7 +111,8 @@ deterministic synthetic signals and known acoustic paths, at 48 kHz with 512-sam
 - Path readout: delay within 0.001 ms and correct polarity for 0.5–40 ms paths; RT60 within 2 %.
 - Partial reduction: −6 / −12 / −24 dB reproduced to ±0.01 dB.
 - Late reference (2 ms) with 3 ms lookahead: 73 dB. Record offsets of 37 / 187 / 480 / −6 ms found within
-  0.02 ms; 69–116 dB removed after *Apply*.
+  0.02 ms; 69–116 dB removed after *Apply*. The watchdog finds a 187 ms offset on its own, with no user
+  action.
 - Long room (RT60 0.35 s, 120 ms model): 19 dB linear, 26 dB with the residual stage. With the residual
   stage at 60 %, the vocal's band levels move by only 0.27 dB on average (0.32 dB for rap locked to the 16th
   grid).

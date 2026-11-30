@@ -110,6 +110,10 @@ public:
     OffsetFinder::Status getOffsetStatus() const;
     /** Applies the found lag to REF_OFFSET / LOOKAHEAD. */
     void applyFoundOffset();
+    /** One 100 ms tick of the message-thread housekeeping (Learn lock, misalignment watchdog). */
+    void housekeepingTick();
+    /** True if the current offset search was started automatically (no clear path found). */
+    bool wasOffsetSearchAutomatic() const noexcept { return autoOffsetTried && autoSearchActive; }
 
     PresetManager& getPresets() noexcept { return presets; }
 
@@ -159,6 +163,10 @@ private:
 
     std::array<juce::ValueTree, 2> abStates;
     int abSlot = 0;
+
+    // automatic misalignment check (message thread)
+    int  poorPathTicks = 0;
+    bool autoOffsetTried = false, autoSearchActive = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (GoboAudioProcessor)
 };

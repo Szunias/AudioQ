@@ -431,6 +431,7 @@ bool GoboAudioProcessor::exportImpulseResponse (const juce::File& file)
 //==============================================================================
 void GoboAudioProcessor::startOffsetSearch()
 {
+    autoSearchActive = false;
     if (analysisThread == nullptr)
     {
         analysisThread = std::make_unique<GoboAnalysisThread> (offsetFinder);
@@ -493,9 +494,39 @@ void GoboAudioProcessor::copyAbSlotToOther()
 //==============================================================================
 void GoboAudioProcessor::timerCallback()
 {
+    housekeepingTick();
+}
+
+void GoboAudioProcessor::housekeepingTick()
+{
     // When a Learn pass finishes, lock the path by switching to Hold.
     if (engine.isLearnComplete() && juce::roundToInt (raw.adaptMode->load()) == GoboParams::learn)
         setParamValue (ids::adaptMode, (float) GoboParams::hold);
+
+    // Misalignment watchdog: the reference plays, yet after several seconds there is still no
+    // clear direct path and almost nothing is removed. That is the signature of a DAW record
+    // offset (or a reference arriving late), so measure it once in the background and let the
+    // Model panel offer the correction. Nothing is changed without the user pressing Apply.
+    if (! prepared || autoOffsetTried || ! sidechainConnected.load())
+        return;
+
+    if (engine.isReferenceActive() && engine.getErleEstimate() < 6.0f)
+    {
+        if (++poorPathTicks % 20 == 0 && poorPathTicks >= 60)   // check every 2 s after 6 s
+        {
+            const auto a = analysePath (0);
+            if (! a.valid || a.unclear || a.startsBeforeWindow)
+            {
+                autoOffsetTried = true;
+                startOffsetSearch();
+                autoSearchActive = true;
+            }
+        }
+    }
+    else
+    {
+        poorPathTicks = 0;
+    }
 }
 
 //==============================================================================

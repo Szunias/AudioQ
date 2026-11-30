@@ -270,6 +270,10 @@ public:
 
     bool isLearnComplete() const noexcept { return learnComplete.load(); }
 
+    /** Coarse health readout for message-thread automation (any thread). */
+    float getErleEstimate() const noexcept    { return erleShared.load(); }
+    bool  isReferenceActive() const noexcept  { return refActiveShared.load(); }
+
     /** Single consumer (the editor). */
     TripleBuffer<GoboTelemetry>& getTelemetry() noexcept        { return telemetry; }
     TripleBuffer<GoboPathSnapshot>& getPathSnapshot() noexcept  { return pathOut; }
@@ -863,6 +867,8 @@ private:
         }
 
         if (refActive && erleEst > 4.0f) convergedSec = juce::jmin (10.0f, convergedSec + hopSec);
+        erleShared.store (erleEst);
+        refActiveShared.store (refActive);
         confidence = smoothstep (erleEst, 4.0f, 14.0f) * (guardLatchHops > 0 ? 0.0f : 1.0f) * juce::jmin (1.0f, convergedSec);
 
         updateLateTail (refActive);
@@ -1467,6 +1473,8 @@ private:
     unsigned frameCounter = 0;
 
     std::atomic<bool> resetRequest { false }, learnRequest { false }, learnComplete { false };
+    std::atomic<float> erleShared { 0.0f };
+    std::atomic<bool> refActiveShared { false };
 
     TripleBuffer<GoboTelemetry> telemetry;
     TripleBuffer<GoboPathSnapshot> pathOut;
