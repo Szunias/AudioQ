@@ -167,9 +167,6 @@ FlavourBar::FlavourBar (juce::AudioProcessorValueTreeState& state)
         attachment->sendInitialUpdate();
     }
 
-    for (int i = 0; i < kNumChips; ++i)
-        selectAmount[(size_t) i] = i == selected ? 1.0f : 0.0f;   // no fade-in on first show
-
     setSize (kWidth, kHeight);
 }
 
@@ -203,7 +200,15 @@ void FlavourBar::parameterChanged (float newValue)
     for (int i = 0; i < kNumChips; ++i)
         chips[(size_t) i]->setToggleState (i == selected, juce::dontSendNotification);
 
-    chipStateChanged();
+    if (isShowing())
+    {
+        chipStateChanged();   // ease the highlight across
+    }
+    else
+    {
+        for (int i = 0; i < kNumChips; ++i)
+            selectAmount[(size_t) i] = i == selected ? 1.0f : 0.0f;
+    }
     repaint();
 }
 

@@ -32,6 +32,22 @@ namespace
              + std::abs ((int) a.getAlpha() - (int) b.getAlpha()) > 2;
     }
 
+    /** Same look as Theme::panel(), but the top highlight is clipped to the 40 units it covers (~4x cheaper at 2x). */
+    void drawPanel (juce::Graphics& g, juce::Rectangle<float> r, float corner = Theme::radius)
+    {
+        g.setColour (Theme::bg1);
+        g.fillRoundedRectangle (r, corner);
+        {
+            juce::Graphics::ScopedSaveState save (g);
+            g.reduceClipRegion (r.withHeight (40.0f).getSmallestIntegerContainer());
+            g.setGradientFill (juce::ColourGradient::vertical (juce::Colours::white.withAlpha (0.035f), r.getY(),
+                                                               juce::Colours::transparentWhite, r.getY() + 40.0f));
+            g.fillRoundedRectangle (r, corner);
+        }
+        g.setColour (Theme::line);
+        g.drawRoundedRectangle (r.reduced (0.5f), corner, 1.0f);
+    }
+
     juce::Font caps (float size, float kerning = 0.12f) { return Theme::font (size, true).withExtraKerningFactor (kerning); }
 
     bool isFine (const juce::ModifierKeys& m) noexcept { return m.isShiftDown() || m.isCtrlDown() || m.isCommandDown(); }
@@ -98,7 +114,7 @@ public:
     void setMeter (float v)
     {
         v = juce::jlimit (0.0f, 1.0f, v);
-        if (std::abs (v - meterDrawn) * kMeterW > 0.3f || (v <= 0.0f && meterDrawn > 0.0f))
+        if (juce::roundToInt (v * (float) kSegments) != juce::roundToInt (meterDrawn * (float) kSegments))
         {
             meter = v;
             meterDrawn = v;
@@ -160,15 +176,15 @@ public:
         g.setColour (hot ? Theme::text : Theme::text.withAlpha (0.86f));
         g.drawText (valueText, juce::Rectangle<float> (0.0f, kValueY, (float) getWidth(), 14.0f), juce::Justification::centred, false);
 
-        if (showsMeter)
+        if (showsMeter)   // segmented gain-reduction meter: 10 steps of 1.2 dB
         {
             const auto m = meterArea();
-            g.setColour (Theme::bg3);
-            g.fillRoundedRectangle (m, 1.5f);
-            if (meter > 0.0f)
+            const float segW = (m.getWidth() - (float) (kSegments - 1)) / (float) kSegments;
+            const int lit = juce::roundToInt (meter * (float) kSegments);
+            for (int i = 0; i < kSegments; ++i)
             {
-                g.setColour (accent.withAlpha (0.9f));
-                g.fillRoundedRectangle (m.withWidth (juce::jmax (m.getHeight(), m.getWidth() * meter)), 1.5f);
+                g.setColour (i < lit ? accent.withAlpha (0.55f + 0.45f * (float) (i + 1) / (float) kSegments) : Theme::bg3);
+                g.fillRect (juce::Rectangle<float> (m.getX() + (float) i * (segW + 1.0f), m.getY(), segW, m.getHeight()));
             }
         }
     }
@@ -229,7 +245,8 @@ public:
 
 private:
     static constexpr float kKnobCentreY = 32.0f, kArcR = 25.0f, kArcW = 3.5f, kCapR = 18.0f;
-    static constexpr float kLabelY = 65.0f, kValueY = 78.0f, kMeterY = 95.0f, kMeterW = 40.0f;
+    static constexpr float kLabelY = 65.0f, kValueY = 78.0f, kMeterY = 95.0f, kMeterW = 39.0f;
+    static constexpr int kSegments = 10;
 
     juce::Rectangle<float> meterArea() const
     {
@@ -379,37 +396,41 @@ public:
 
         g.setColour (Theme::bg0.withAlpha (0.55f));
         g.fillRoundedRectangle (r, 6.0f);
-        g.setColour (gestureActive || wheelGesture ? accent.withAlpha (0.6f) : Theme::line.brighter (hot ? 0.35f : 0.1f));
+        g.setColour (gestureActive || wheelGesture ? accent.withAlpha (0.6f) : Theme::line.brighter (hot ? 0.35f : 0.0f));
         g.drawRoundedRectangle (r, 6.0f, 1.0f);
 
         const auto numberFont = Theme::font (13.0f);
-        const auto unitFont = caps (8.5f, 0.1f);
+        const auto unitFont = caps (9.0f, 0.1f);
+        const auto chipFont = caps (8.5f, 0.1f);
         const auto& number = host ? hostText : valueText;
         const float wNum = juce::GlyphArrangement::getStringWidth (numberFont, number);
         const float wUnit = juce::GlyphArrangement::getStringWidth (unitFont, "BPM");
-        float x = r.getX() + 8.0f;
+        const float wChip = host ? juce::GlyphArrangement::getStringWidth (chipFont, "HOST") + 12.0f : 0.0f;
+        float total = (host ? wChip + 6.0f : 0.0f) + wNum + 4.0f + wUnit;
+        const bool showUnit = total <= r.getWidth() - 10.0f;
+        if (! showUnit) total -= 4.0f + wUnit;
+        float x = r.getCentreX() - total * 0.5f;
 
         if (host)
         {
-            const auto chip = juce::Rectangle<float> (x, r.getCentreY() - 7.0f, 32.0f, 14.0f);
+            const auto chip = juce::Rectangle<float> (x, r.getCentreY() - 7.5f, wChip, 15.0f);
             g.setColour (accent.withAlpha (0.14f));
-            g.fillRoundedRectangle (chip, 7.0f);
+            g.fillRoundedRectangle (chip, 7.5f);
             g.setColour (accent);
-            g.setFont (caps (8.0f, 0.1f));
-            g.drawText ("HOST", chip, juce::Justification::centred, false);
+            g.setFont (chipFont);
+            g.drawText ("HOST", chip.translated (0.5f, 0.0f), juce::Justification::centred, false);
             x = chip.getRight() + 6.0f;
-        }
-        else
-        {
-            x = r.getCentreX() - (wNum + 4.0f + wUnit) * 0.5f;
         }
 
         g.setFont (numberFont);
         g.setColour (host ? Theme::textDim : Theme::text);
         g.drawText (number, juce::Rectangle<float> (x, r.getY(), wNum + 2.0f, r.getHeight()), juce::Justification::centredLeft, false);
-        g.setFont (unitFont);
-        g.setColour (Theme::textFaint);
-        g.drawText ("BPM", juce::Rectangle<float> (x + wNum + 4.0f, r.getY() + 0.5f, wUnit + 2.0f, r.getHeight()), juce::Justification::centredLeft, false);
+        if (showUnit)
+        {
+            g.setFont (unitFont);
+            g.setColour (Theme::textFaint);
+            g.drawText ("BPM", juce::Rectangle<float> (x + wNum + 4.0f, r.getY() + 0.5f, wUnit + 2.0f, r.getHeight()), juce::Justification::centredLeft, false);
+        }
     }
 
     void mouseDown (const juce::MouseEvent& e) override
@@ -570,19 +591,23 @@ public:
         g.fillPath (outline);
         if (lit > 0.0f)
         {
-            g.setGradientFill (juce::ColourGradient::vertical (accent.withAlpha (0.30f + 0.62f * lit), r.getY(),
-                                                               accent.darker (0.35f).withAlpha (0.18f + 0.6f * lit), r.getBottom()));
+            g.setGradientFill (juce::ColourGradient::vertical (accent.withAlpha (0.16f + 0.42f * lit), r.getY(),
+                                                               accent.darker (0.3f).withAlpha (0.08f + 0.30f * lit), r.getBottom()));
             g.fillPath (outline);
         }
-        g.setGradientFill (juce::ColourGradient::vertical (juce::Colours::white.withAlpha (0.05f), r.getY(),
-                                                           juce::Colours::white.withAlpha (0.0f), r.getY() + 24.0f));
-        g.fillPath (outline);
+        {
+            juce::Graphics::ScopedSaveState save (g);
+            g.reduceClipRegion (r.withHeight (24.0f).getSmallestIntegerContainer());
+            g.setGradientFill (juce::ColourGradient::vertical (juce::Colours::white.withAlpha (0.05f), r.getY(),
+                                                               juce::Colours::white.withAlpha (0.0f), r.getY() + 24.0f));
+            g.fillPath (outline);
+        }
 
         g.setColour (lit > 0.0f ? accent.withAlpha (0.45f + 0.5f * lit) : Theme::line.brighter (over ? 0.45f : 0.15f));
         g.strokePath (outline, juce::PathStrokeType (1.0f));
 
         // label + echo ripples
-        const auto ink = Theme::text.interpolatedWith (Theme::bg0, juce::jlimit (0.0f, 1.0f, (lit - 0.35f) * 1.6f));
+        const auto ink = Theme::text.interpolatedWith (juce::Colours::white, lit);
         const auto titleFont = caps (15.0f, 0.32f);
         const float wTitle = juce::GlyphArrangement::getStringWidth (titleFont, "THROW");
         const float ripW = 16.0f;
@@ -603,8 +628,8 @@ public:
             g.strokePath (ripple, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         }
 
-        g.setFont (caps (8.5f, 0.16f));
-        g.setColour (lit > 0.35f ? ink.withAlpha (0.75f) : Theme::textFaint);
+        g.setFont (caps (9.0f, 0.16f));
+        g.setColour (lit > 0.2f ? ink.withAlpha (0.8f) : Theme::textFaint);
         g.drawText (pressed || held ? "THROWING" : "HOLD", juce::Rectangle<float> (r.getX(), cy + 11.0f, r.getWidth(), 12.0f),
                     juce::Justification::centred, false);
     }
@@ -710,15 +735,15 @@ void ControlPanel::resized()
 
     autoGainPill->setBounds (16, 262, 96, 24);
     gainTextArea = { 116, 262, 68, 24 };
-    tempoField->setBounds (16, 294, 96, 26);
-    syncPill->setBounds (120, 295, 64, 24);
+    tempoField->setBounds (16, 294, 106, 26);
+    syncPill->setBounds (128, 295, 56, 24);
     throwPad->setBounds (16, 336, 168, 68);
 }
 
 void ControlPanel::paint (juce::Graphics& g)
 {
     const auto b = getLocalBounds().toFloat();
-    Theme::panel (g, b);
+    drawPanel (g, b);
 
     g.setFont (Theme::label());
     g.setColour (Theme::textDim);
@@ -727,10 +752,10 @@ void ControlPanel::paint (juce::Graphics& g)
     g.setColour (Theme::line);
     g.fillRect (juce::Rectangle<float> (16.0f, 250.5f, b.getWidth() - 32.0f, 1.0f));
 
-    if (gainText.isNotEmpty())
+    if (gainText.isNotEmpty() && autoGainPill->getToggleState())
     {
         g.setFont (Theme::font (12.0f));
-        g.setColour (autoGainPill->getToggleState() ? Theme::text.withAlpha (0.9f) : Theme::textFaint);
+        g.setColour (Theme::text.withAlpha (0.9f));
         g.drawText (gainText, gainTextArea.toFloat(), juce::Justification::centredRight, false);
     }
 }

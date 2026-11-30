@@ -226,7 +226,7 @@ private:
 
     void updateRelease() noexcept
     {
-        if (tgt.release != lastRelease) { lastRelease = tgt.release; kRel = coeff (tgt.release); }
+        if (! exactlyEqual (tgt.release, lastRelease)) { lastRelease = tgt.release; kRel = coeff (tgt.release); }
     }
 
     void processSpan (float* wL, float* wR, const float* dL, const float* dR, int n) noexcept

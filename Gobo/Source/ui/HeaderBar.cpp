@@ -278,7 +278,6 @@ public:
     AbSwitch()
     {
         setWantsKeyboardFocus (true);
-        setRepaintsOnMouseActivity (true);
         setTitle ("A/B compare");
         setDescription ("Two independent settings slots for comparing. Switching stores the current settings in the slot you leave.");
         setTooltip ("A/B compare\nTwo settings slots. Switching keeps what you had in the slot you leave.");
@@ -299,7 +298,6 @@ public:
         g.setColour (theme::raised);
         g.fillRoundedRectangle (r, 4.0f);
 
-        const int hover = isMouseOver() ? segmentAt (getMouseXYRelative().x) : -1;
         g.setFont (theme::ui (11.5f, true));
         for (int i = 0; i < 2; ++i)
         {
@@ -322,7 +320,9 @@ public:
         g.drawRoundedRectangle (r, 4.0f, 1.0f);
     }
 
-    void mouseDown (const juce::MouseEvent& e) override { choose (segmentAt (e.x)); }
+    void mouseDown (const juce::MouseEvent& e) override  { choose (segmentAt (e.x)); }
+    void mouseMove (const juce::MouseEvent& e) override  { setHover (segmentAt (e.x)); }
+    void mouseExit (const juce::MouseEvent&) override    { setHover (-1); }
 
     bool keyPressed (const juce::KeyPress& k) override
     {
@@ -355,13 +355,20 @@ public:
 private:
     int segmentAt (int x) const noexcept { return x < getWidth() / 2 ? 0 : 1; }
 
+    void setHover (int h)
+    {
+        if (h == hover) return;
+        hover = h;
+        repaint();
+    }
+
     void choose (int s)
     {
         if (s != slot && onSelect != nullptr)
             onSelect (s);
     }
 
-    int slot = 0;
+    int slot = 0, hover = -1;
 };
 
 //==============================================================================
@@ -429,7 +436,7 @@ public:
         g.drawRoundedRectangle (r, corner, 1.0f);
 
         // 6 px level LED
-        float x = r.getX() + 11.0f;
+        float x = r.getX() + 10.0f;
         const auto led = juce::Rectangle<float> (6.0f, 6.0f).withCentre ({ x + 3.0f, r.getCentreY() });
         if (! connected)
         {
@@ -441,9 +448,9 @@ public:
             g.setColour (active ? theme::amber : theme::lineStrong);
             g.fillEllipse (led);
         }
-        x += 6.0f + 8.0f;
+        x += 6.0f + 7.0f;
 
-        const float right = r.getRight() - 12.0f;
+        const float right = r.getRight() - 10.0f;
         auto drawPart = [&] (const juce::String& s, const juce::Font& f, juce::Colour c)
         {
             const float w = juce::jmax (0.0f, juce::jmin (textWidth (f, s), right - x));
@@ -468,7 +475,7 @@ public:
         drawPart (sep, textFont, theme::textFaint);
 
         // "Stereo → Dual"; when room is short, only what GOBO models is shown
-        constexpr float arrowW = 16.0f;   // 4 px air, 8 px arrow, 4 px air
+        constexpr float arrowW = 14.0f;   // 3 px air, 8 px arrow, 3 px air
         const float room = right - x - textWidth (textFont, sep) - textWidth (valueFont, level);
         const bool mapped = to.isNotEmpty();
         const bool full = ! mapped || textWidth (textFont, from) + arrowW + textWidth (textFont, to) <= room;
@@ -478,11 +485,11 @@ public:
             drawPart (from, textFont, theme::text);
             const float cy = r.getCentreY() + 0.5f;
             juce::Path arrow;
-            arrow.startNewSubPath (x + 4.0f, cy);
-            arrow.lineTo (x + 12.0f, cy);
-            arrow.startNewSubPath (x + 9.0f, cy - 3.0f);
-            arrow.lineTo (x + 12.0f, cy);
-            arrow.lineTo (x + 9.0f, cy + 3.0f);
+            arrow.startNewSubPath (x + 3.0f, cy);
+            arrow.lineTo (x + 11.0f, cy);
+            arrow.startNewSubPath (x + 8.0f, cy - 3.0f);
+            arrow.lineTo (x + 11.0f, cy);
+            arrow.lineTo (x + 8.0f, cy + 3.0f);
             g.setColour (theme::textDim);
             g.strokePath (arrow, juce::PathStrokeType (1.1f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
             x += arrowW;
@@ -604,10 +611,8 @@ HeaderBar::HeaderBar (GoboAudioProcessor& p)
     abSwitch->onSelect = [this] (int slot)
     {
         processor.selectAbSlot (slot);
-        abSwitch->setSlot (processor.getAbSlot());
-        copyButton->setTooltip (processor.getAbSlot() == 0 ? "Copy A to B" : "Copy B to A");
+        refreshAbState();
     };
-    copyButton->setTooltip ("Copy A to B");
     copyButton->setDescription ("Copy the current settings into the other A/B slot");
     copyButton->onClick = [this] { processor.copyAbSlotToOther(); };
 
@@ -632,14 +637,17 @@ HeaderBar::HeaderBar (GoboAudioProcessor& p)
 
     for (auto* param : processor.getParameters())
         if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*> (param))
-            if (ranged->getParameterID() != ids::bypass && ranged->getParameterID() != ids::adaptMode)
+        {
+            const auto& id = ranged->getParameterID();
+            if (id != ids::bypass && id != ids::adaptMode && id != ids::refOffset)
                 presetParams.push_back (ranged);
+        }
     refGateParam = dynamic_cast<juce::RangedAudioParameter*> (processor.getAPVTS().getParameter (ids::refGate));
 
     setTitle ("GOBO header");
     refreshPresetDisplay();
     refreshUndoState();
-    abSwitch->setSlot (processor.getAbSlot());
+    refreshAbState();
 }
 
 HeaderBar::~HeaderBar() = default;
@@ -664,7 +672,7 @@ void HeaderBar::resized()
 
     // Left: preset browser, A|B + copy, undo / redo
     int x = separatorX + 12;
-    presetBox = { x, y, 222, ctrlH };
+    presetBox = { x, y, 216, ctrlH };
     auto box = presetBox;
     prevButton->setBounds (box.removeFromLeft (24));
     nextButton->setBounds (box.removeFromRight (24));
@@ -672,15 +680,15 @@ void HeaderBar::resized()
     x = presetBox.getRight() + 10;
 
     abSwitch->setBounds (x, y, 52, ctrlH);     x += 52 + 4;
-    copyButton->setBounds (x, y, 26, ctrlH);   x += 26 + 10;
+    copyButton->setBounds (x, y, 26, ctrlH);   x += 26 + 8;
     undoButton->setBounds (x, y, 26, ctrlH);   x += 26 + 2;
-    redoButton->setBounds (x, y, 26, ctrlH);   x += 26 + 14;
+    redoButton->setBounds (x, y, 26, ctrlH);   x += 26 + 12;
 
     // Right: bypass, latency, and the reference chip takes the room in between
     const int right = getWidth() - 12;
     bypassButton->setBounds (right - 58, y, 58, ctrlH);
     latency->setBounds (bypassButton->getX() - 12 - 108, y - 1, 108, ctrlH + 2);
-    refChip->setBounds (x, y, juce::jmax (0, latency->getX() - 12 - x), ctrlH);
+    refChip->setBounds (x, y, juce::jmax (0, latency->getX() - 10 - x), ctrlH);
 }
 
 void HeaderBar::paint (juce::Graphics& g)
@@ -714,7 +722,7 @@ void HeaderBar::setTelemetry (const GoboTelemetry& t)
 {
     refreshPresetDisplay();
     refreshUndoState();
-    abSwitch->setSlot (processor.getAbSlot());
+    refreshAbState();
 
     // Reference: what the sidechain carries, and what GOBO does with it
     const int scChannels = processor.getChannelCountOfBus (true, 1);
@@ -735,6 +743,16 @@ void HeaderBar::setTelemetry (const GoboTelemetry& t)
     const int samples = t.latencySamples > 0 ? t.latencySamples : processor.getLatencySamples();
     const double rate = t.sampleRate > 0.0 ? t.sampleRate : (processor.getSampleRate() > 0.0 ? processor.getSampleRate() : 48000.0);
     latency->setValue (juce::String (1000.0 * samples / rate, 1) + " ms " + midDot() + " " + juce::String (samples) + " smp");
+}
+
+void HeaderBar::refreshAbState()
+{
+    const int slot = processor.getAbSlot();
+    abSwitch->setSlot (slot);
+
+    const juce::String tip (slot == 0 ? "Copy A to B" : "Copy B to A");
+    if (copyButton->getTooltip() != tip)
+        copyButton->setTooltip (tip);
 }
 
 void HeaderBar::refreshUndoState()

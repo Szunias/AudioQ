@@ -22,7 +22,8 @@ namespace
     constexpr float kGrabRadius = kTrackR + 18.0f;
     constexpr float kBloomTight = 3.5f, kBloomWide = 11.0f;            // blur sigmas
     constexpr float kBloomInner = kTrackR - 34.0f, kBloomOuter = kTrackR + 40.0f;
-    constexpr int   kContourStep = 2;                                    // draw every 2nd aura bin (128 points)
+    constexpr int   kContourStep = 2;                                    // aura contour: every 2nd bin (128 points)
+    constexpr int   kRippleStep = 4;                                     // ripples: 64 points
 
     // interaction
     constexpr float kDragPixelsFullRange = 260.0f;
@@ -586,7 +587,7 @@ void MagicKnob::setVisuals (const charm::CharmTelemetry& t, const float* wet, co
     if (dotsTarget <= 0.0f && dotsAlpha < 2.0e-3f)
         dotsAlpha = 0.0f;
 
-    bloomLevel = presence * (0.30f + 0.70f * energy) * (0.55f + 0.45f * value);
+    bloomLevel = presence * (0.38f + 0.62f * energy) * (0.6f + 0.4f * value);
 
     // repaint only what changed
     const bool auraVisible = presence > 0.0f && auraMaxOffset > 0.05f;
@@ -685,8 +686,8 @@ void MagicKnob::updateAura (const charm::CharmTelemetry& t, const float* wet, in
     // 6. contours (design units, rotation is applied when drawing)
     if (presence > 0.0f && maxOffset > 0.05f)
     {
-        buildContour (auraPath, auraOffsets.data(), kAuraBase, kAuraMax);
-        buildContour (auraFill, auraOffsets.data(), kAuraBase, kAuraMax);
+        buildContour (auraPath, auraOffsets.data(), kAuraBase, kAuraMax, kContourStep);
+        buildContour (auraFill, auraOffsets.data(), kAuraBase, kAuraMax, kContourStep);
         auraFill.setUsingNonZeroWinding (false);
         auraFill.addEllipse (squareAround (kAuraBase - 0.5f));   // even-odd hole: never tint under the ring
 
@@ -696,13 +697,13 @@ void MagicKnob::updateAura (const charm::CharmTelemetry& t, const float* wet, in
             const int dB = juce::jmin (kHistory - 1, 2 * dA);
             const auto& snapA = auraHistory[(size_t) ((historyHead - 1 - dA + 2 * kHistory) % kHistory)];
             const auto& snapB = auraHistory[(size_t) ((historyHead - 1 - dB + 2 * kHistory) % kHistory)];
-            buildContour (rippleA, snapA.data(), kAuraBase + kRippleA, kAuraMax);
-            buildContour (rippleB, snapB.data(), kAuraBase + kRippleB, kAuraMax);
+            buildContour (rippleA, snapA.data(), kAuraBase + kRippleA, kAuraMax, kRippleStep);
+            buildContour (rippleB, snapB.data(), kAuraBase + kRippleB, kAuraMax, kRippleStep);
         }
     }
 }
 
-void MagicKnob::buildContour (juce::Path& path, const float* offsets, float baseRadius, float maxRadius) const
+void MagicKnob::buildContour (juce::Path& path, const float* offsets, float baseRadius, float maxRadius, int step) const
 {
     path.clear();
     const auto pointAt = [&] (int k)
@@ -714,10 +715,10 @@ void MagicKnob::buildContour (juce::Path& path, const float* offsets, float base
 
     // quadratic through the midpoints: a smooth closed curve with no corners
     auto prev = pointAt (0);
-    path.startNewSubPath ((pointAt (-kContourStep) + prev) * 0.5f);
-    for (int k = 0; k < kAuraPoints; k += kContourStep)
+    path.startNewSubPath ((pointAt (-step) + prev) * 0.5f);
+    for (int k = 0; k < kAuraPoints; k += step)
     {
-        const auto next = pointAt (k + kContourStep);
+        const auto next = pointAt (k + step);
         path.quadraticTo (prev, (prev + next) * 0.5f);
         prev = next;
     }
@@ -753,6 +754,7 @@ void MagicKnob::rebuildText()
         taglineText.addFittedText (taglineFont, charm::flavourTagline (f),
                                    centre.x - 66.0f, centre.y + 47.0f, 132.0f, 30.0f,
                                    juce::Justification::centredTop, 2, 1.0f);
+        discImage = {};   // the static text is part of the disc cache
     }
 }
 
@@ -765,9 +767,6 @@ void MagicKnob::renderDiscCache (float scale)
     const int w = juce::jmax (8, (int) std::ceil (2.0f * extent * scale));
     discArea = squareAround (extent).withSize ((float) w / scale, (float) w / scale);
     discImage = juce::Image (juce::Image::ARGB, w, w, true);
-
-    discClip.clear();
-    discClip.addEllipse (squareAround (extent));
 
     juce::Graphics ig (discImage);
     const auto toPx = juce::AffineTransform::translation (-discArea.getX(), -discArea.getY()).scaled (scale);
@@ -820,6 +819,14 @@ void MagicKnob::renderDiscCache (float scale)
 
     ig.setColour (juce::Colours::black.withAlpha (0.65f));
     ig.drawEllipse (squareAround (kDiscR + 0.6f), 1.2f);
+
+    // static text lives in the cache too (re-rendered when the flavour changes)
+    ig.setColour (Theme::textFaint);
+    captionText.draw (ig);
+    ig.setColour (Theme::textDim);
+    nameText.draw (ig);
+    ig.setColour (Theme::textFaint);
+    taglineText.draw (ig);
 }
 
 void MagicKnob::renderBloomMask (float scale)
@@ -848,26 +855,44 @@ void MagicKnob::renderBloomMask (float scale)
     const size_t n = (size_t) w * (size_t) w;
     bloomMask.assign (n, 0);
     bloomPosition.assign (n, 0);
+    bloomTileIndex.assign (n, 0);
 
+    std::array<juce::Rectangle<int>, kBloomTiles> boxes {};
     for (int y = 0; y < w; ++y)
     {
         const float dy = bloomArea.getY() + ((float) y + 0.5f) / scale - centre.y;
         for (int x = 0; x < w; ++x)
         {
             const auto i = (size_t) y * (size_t) w + (size_t) x;
-            const float m = juce::jlimit (0.0f, 1.0f, 0.85f * tight[i] + 0.8f * wide[i]);
-            bloomMask[i] = (uint8_t) juce::roundToInt (255.0f * m);
+            const float m = juce::jlimit (0.0f, 1.0f, 0.8f * tight[i] + 1.15f * wide[i]);
+            const auto a = (uint8_t) juce::roundToInt (255.0f * m);
+            if (a < 2)   // ignore the faintest fringe: tighter tiles, invisible difference
+                continue;
 
-            if (bloomMask[i] > 0)
-            {
-                const float dx = bloomArea.getX() + ((float) x + 0.5f) / scale - centre.x;
-                const float t = (std::atan2 (dx, -dy) - kStartAngle) / kSweep;
-                bloomPosition[i] = (uint8_t) juce::roundToInt (255.0f * juce::jlimit (0.0f, 1.0f, t));
-            }
+            const float dx = bloomArea.getX() + ((float) x + 0.5f) / scale - centre.x;
+            const float t = juce::jlimit (0.0f, 1.0f, (std::atan2 (dx, -dy) - kStartAngle) / kSweep);
+            const int tile = juce::jmin (kBloomTiles - 1, (int) (t * (float) kBloomTiles));
+
+            bloomMask[i] = a;
+            bloomPosition[i] = (uint8_t) juce::roundToInt (255.0f * t);
+            bloomTileIndex[i] = (uint8_t) tile;
+
+            auto& b = boxes[(size_t) tile];
+            b = b.isEmpty() ? juce::Rectangle<int> (x, y, 1, 1) : b.getUnion ({ x, y, 1, 1 });
         }
     }
 
-    bloomImage = juce::Image (juce::Image::ARGB, w, w, true);
+    for (size_t k = 0; k < bloomTiles.size(); ++k)
+    {
+        auto& tile = bloomTiles[k];
+        tile.pixels = boxes[k];
+        tile.area = { bloomArea.getX() + (float) boxes[k].getX() / scale, bloomArea.getY() + (float) boxes[k].getY() / scale,
+                      (float) boxes[k].getWidth() / scale, (float) boxes[k].getHeight() / scale };
+        tile.image = boxes[k].isEmpty() ? juce::Image()
+                                        : juce::Image (juce::Image::ARGB, boxes[k].getWidth(), boxes[k].getHeight(), true);
+    }
+
+    bloomReady = true;
     bloomTinted = false;
 }
 
@@ -882,21 +907,28 @@ void MagicKnob::tintBloom()
     }
 
     const int w = bloomSize;
-    juce::Image::BitmapData bd (bloomImage, juce::Image::BitmapData::writeOnly);
-
-    for (int y = 0; y < w; ++y)
+    for (size_t k = 0; k < bloomTiles.size(); ++k)
     {
-        auto* line = bd.getLinePointer (y);
-        for (int x = 0; x < w; ++x)
+        auto& tile = bloomTiles[k];
+        if (tile.image.isNull())
+            continue;
+
+        juce::Image::BitmapData bd (tile.image, juce::Image::BitmapData::writeOnly);
+        for (int y = 0; y < bd.height; ++y)
         {
-            const auto i = (size_t) y * (size_t) w + (size_t) x;
-            const auto a = (uint32_t) bloomMask[i];
-            auto* px = reinterpret_cast<juce::PixelARGB*> (line + x * bd.pixelStride);
-            const auto& c = lut[bloomPosition[i]];
-            px->setARGB ((uint8_t) a,
-                         (uint8_t) ((c.getRed()   * a + 127u) / 255u),
-                         (uint8_t) ((c.getGreen() * a + 127u) / 255u),
-                         (uint8_t) ((c.getBlue()  * a + 127u) / 255u));
+            auto* line = bd.getLinePointer (y);
+            const auto row = (size_t) (y + tile.pixels.getY()) * (size_t) w;
+            for (int x = 0; x < bd.width; ++x)
+            {
+                const auto i = row + (size_t) (x + tile.pixels.getX());
+                const auto a = bloomTileIndex[i] == k ? (uint32_t) bloomMask[i] : 0u;
+                const auto& c = lut[bloomPosition[i]];
+                reinterpret_cast<juce::PixelARGB*> (line + x * bd.pixelStride)
+                    ->setARGB ((uint8_t) a,
+                               (uint8_t) ((c.getRed()   * a + 127u) / 255u),
+                               (uint8_t) ((c.getGreen() * a + 127u) / 255u),
+                               (uint8_t) ((c.getBlue()  * a + 127u) / 255u));
+            }
         }
     }
 
@@ -936,13 +968,13 @@ void MagicKnob::paint (juce::Graphics& g)
     {
         cacheScale = scale;
         discImage = {};
-        bloomImage = {};
+        bloomReady = false;
     }
 
     if (discImage.isNull())
         renderDiscCache (scale);
 
-    if (bloomImage.isNull())
+    if (! bloomReady)
         renderBloomMask (scale);
 
     if (! bloomTinted || colourDistance (bloomPrimary, primary) > 2 || colourDistance (bloomSecondary, secondary) > 2)
@@ -966,9 +998,15 @@ void MagicKnob::paint (juce::Graphics& g)
             g.setColour (secondary.interpolatedWith (primary, 0.5f).withAlpha (rippleAlphaA * vis));
             g.strokePath (rippleA, juce::PathStrokeType (0.9f), rot);
         }
+       #ifdef KNOB_PROFILE
+        KNOB_PROFILE_MARK(10)
+       #endif
 
         g.setColour (primary.withAlpha ((0.075f + 0.05f * throwLevel) * vis));
         g.fillPath (auraFill, rot);
+       #ifdef KNOB_PROFILE
+        KNOB_PROFILE_MARK(11)
+       #endif
         g.setColour (primary.withAlpha ((0.55f + 0.3f * throwLevel) * vis));
         g.strokePath (auraPath, juce::PathStrokeType (1.25f), rot);
     }
@@ -976,45 +1014,25 @@ void MagicKnob::paint (juce::Graphics& g)
    #ifdef KNOB_PROFILE
     KNOB_PROFILE_MARK(1)
    #endif
-    // 2. disc, groove and track (cached), clipped to its circle so the transparent corners cost nothing
-    {
-        juce::Graphics::ScopedSaveState state (g);
-        g.reduceClipRegion (discClip);
-        drawCached (g, discImage, discArea, 1.0f);
-    }
+    // 2. disc, groove and track (cached)
+    drawCached (g, discImage, discArea, 1.0f);
 
    #ifdef KNOB_PROFILE
     KNOB_PROFILE_MARK(2)
     KNOB_PROFILE_MARK(3)
    #endif
-    // 3. bloom: the cached glow of the whole sweep, revealed up to the arc head through an annular
-    //    wedge and breathing with the wet signal; THROW lights all of it
-    const float head = kStartAngle + value * kSweep;
+    // 3. bloom: the cached glow of the whole sweep in angular tiles. Tiles behind the head are plain
+    //    blits; only the one or two tiles at the head go through an exact wedge clip. It breathes with
+    //    the wet signal; THROW lights the whole ring.
     const float flash = 0.9f * throwLevel;
     const float reveal = value > 0.002f ? bloomLevel : 0.0f;
 
-    if (flash > 0.003f || reveal > 0.003f)
-    {
-        bloomClip.clear();
-        bloomClip.addPieSegment (squareAround (kBloomOuter), kStartAngle - 0.35f,
-                                 flash > 0.003f ? kStartAngle + kSweep + 0.35f : head + 0.04f,
-                                 kBloomInner / kBloomOuter);
-        juce::Graphics::ScopedSaveState state (g);
-        g.reduceClipRegion (bloomClip);
+    if (flash > 0.003f)
+        for (int k = 0; k < kBloomTiles; ++k)
+            drawCached (g, bloomTiles[(size_t) k].image, bloomTiles[(size_t) k].area, flash);
 
-        if (flash > 0.003f && reveal > 0.003f)
-        {
-            drawCached (g, bloomImage, bloomArea, flash);
-            bloomClip.clear();
-            bloomClip.addPieSegment (squareAround (kBloomOuter), kStartAngle - 0.35f, head + 0.04f, kBloomInner / kBloomOuter);
-            g.reduceClipRegion (bloomClip);
-            drawCached (g, bloomImage, bloomArea, reveal);
-        }
-        else
-        {
-            drawCached (g, bloomImage, bloomArea, juce::jmax (flash, reveal));
-        }
-    }
+    if (reveal > 0.003f)
+        drawBloomReveal (g, reveal);
 
    #ifdef KNOB_PROFILE
     KNOB_PROFILE_MARK(4)
@@ -1048,6 +1066,62 @@ void MagicKnob::paint (juce::Graphics& g)
     paintedThrow = throwLevel;
     paintedDots = dotsAlpha;
     paintedBeats = beatsShown;
+}
+
+void MagicKnob::drawBloomReveal (juce::Graphics& g, float opacity)
+{
+    const auto drawTiles = [&] (int from, int to, float alpha)
+    {
+        for (int k = juce::jmax (0, from); k <= juce::jmin (kBloomTiles - 1, to); ++k)
+            drawCached (g, bloomTiles[(size_t) k].image, bloomTiles[(size_t) k].area, alpha);
+    };
+
+    if (value >= 0.999f)
+    {
+        drawTiles (0, kBloomTiles - 1, opacity);
+        return;
+    }
+
+    // Tiles wholly behind the feather are plain blits. The tiles under the feather are drawn through
+    // thin wedge bands whose opacity eases out across the head, so the glow fades instead of ending on
+    // a hard radial edge. The bands are small, so the clipped (slower) path stays cheap.
+    constexpr float featherFrom = -0.07f, featherTo = 0.09f;
+    constexpr int bands = 6;
+    const float head = kStartAngle + value * kSweep;
+    const auto tileAt = [] (float angle)
+    {
+        return (int) std::floor ((angle - kStartAngle) / kSweep * (float) kBloomTiles);
+    };
+
+    const int firstClipped = juce::jlimit (0, kBloomTiles, tileAt (head + featherFrom));
+    const int lastClipped = juce::jlimit (0, kBloomTiles - 1, tileAt (head + featherTo));
+    drawTiles (0, firstClipped - 1, opacity);
+
+    // confine everything below to the clipped tiles first: the wedge clips then stay tiny
+    juce::Rectangle<float> region;
+    for (int k = firstClipped; k <= lastClipped; ++k)
+        region = region.isEmpty() ? bloomTiles[(size_t) k].area : region.getUnion (bloomTiles[(size_t) k].area);
+    if (region.isEmpty())
+        return;
+
+    juce::Graphics::ScopedSaveState outer (g);
+    g.reduceClipRegion (region.getSmallestIntegerContainer());
+
+    float from = kStartAngle - 0.6f;
+    for (int band = -1; band < bands; ++band)
+    {
+        const float to = head + featherFrom + (featherTo - featherFrom) * (float) (band + 1) / (float) bands;
+        const float fade = band < 0 ? 1.0f : 1.0f - smoothstep (0.0f, 1.0f, ((float) band + 0.5f) / (float) bands);
+
+        bloomClip.clear();
+        bloomClip.addPieSegment (squareAround (kBloomOuter + 6.0f), from, to, 0.0f);
+        {
+            juce::Graphics::ScopedSaveState state (g);
+            g.reduceClipRegion (bloomClip);
+            drawTiles (firstClipped, lastClipped, opacity * fade);
+        }
+        from = to;
+    }
 }
 
 void MagicKnob::drawValueArc (juce::Graphics& g)
@@ -1154,15 +1228,7 @@ void MagicKnob::drawOrbit (juce::Graphics& g)
 
 void MagicKnob::drawText (juce::Graphics& g)
 {
-    g.setColour (Theme::textFaint);
-    captionText.draw (g);
-
+    // caption, flavour name and tagline are baked into the disc cache
     g.setColour (Theme::textDim.interpolatedWith (Theme::text, 0.35f + 0.65f * presence));
     numberText.draw (g);
-
-    g.setColour (Theme::textDim);
-    nameText.draw (g);
-
-    g.setColour (Theme::textFaint);
-    taglineText.draw (g);
 }

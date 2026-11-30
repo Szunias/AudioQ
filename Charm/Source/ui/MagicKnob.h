@@ -66,6 +66,7 @@ private:
     class ValueInterface;
     static constexpr int kAuraPoints = 256;
     static constexpr int kHistory = 64;   // aura snapshots kept for the echo ripples (~1 s at 60 Hz)
+    static constexpr int kBloomTiles = 18; // bloom split into 15-degree tiles
 
     // parameter plumbing
     void parameterChanged (float newValue);
@@ -85,12 +86,13 @@ private:
 
     // visuals
     void updateAura (const charm::CharmTelemetry&, const float* wet, int n, float dt);
-    void buildContour (juce::Path&, const float* offsets, float baseRadius, float maxRadius) const;
+    void buildContour (juce::Path&, const float* offsets, float baseRadius, float maxRadius, int step) const;
     void rebuildText();
     void renderDiscCache (float scale);
     void renderBloomMask (float scale);
     void tintBloom();
     void drawCached (juce::Graphics&, const juce::Image&, juce::Rectangle<float> area, float opacity) const;
+    void drawBloomReveal (juce::Graphics&, float opacity);
     void drawValueArc (juce::Graphics&);
     void drawHead (juce::Graphics&);
     void drawOrbit (juce::Graphics&);
@@ -119,7 +121,7 @@ private:
 
     // geometry
     juce::Point<float> centre { 214.0f, 181.0f };
-    juce::Path trackPath, arcPiece, trailPath, auraPath, auraFill, rippleA, rippleB, discClip, bloomClip;
+    juce::Path trackPath, arcPiece, trailPath, auraPath, auraFill, rippleA, rippleB, bloomClip;
     juce::ColourGradient arcGradient, headGlow, trailGradient;
 
     // fonts + text (rebuilt only when the number or flavour changes)
@@ -129,11 +131,18 @@ private:
 
     // caches at physical scale
     float cacheScale = 0.0f;
-    juce::Image discImage, bloomImage;
+    struct BloomTile
+    {
+        juce::Image image;
+        juce::Rectangle<int> pixels;      // within the bloom plane
+        juce::Rectangle<float> area;      // design units
+    };
+    juce::Image discImage;
     juce::Rectangle<float> discArea, bloomArea;
-    std::vector<uint8_t> bloomMask, bloomPosition;   // blurred sweep (alpha) and position along it, per pixel
+    std::array<BloomTile, kBloomTiles> bloomTiles;
+    std::vector<uint8_t> bloomMask, bloomPosition, bloomTileIndex;   // per pixel: blurred sweep, position, tile
     int bloomSize = 0;
-    bool bloomTinted = false;
+    bool bloomReady = false, bloomTinted = false;
     juce::Colour bloomPrimary, bloomSecondary;
 
     // animation state

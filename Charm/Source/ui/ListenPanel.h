@@ -33,6 +33,7 @@ private:
     using State = CharmAudioProcessor::ListenState;
 
     void stateChanged();
+    void updateCardArea();
     void pollMessage();
     void rebuildMessageLayout();
     void updateUndoButton();
@@ -43,6 +44,8 @@ private:
     void paintListening (juce::Graphics&, juce::Rectangle<float>);
     void paintResult (juce::Graphics&, juce::Rectangle<float>);
     void paintFailed (juce::Graphics&, juce::Rectangle<float>);
+
+    static constexpr float kResultTextTop = 76.0f;   // explanation text offset inside the result card
 
     CharmAudioProcessor& proc;
     std::unique_ptr<ListenButton> listenButton;

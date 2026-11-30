@@ -405,7 +405,7 @@ private:
         // instead of the big Doppler warble an unlimited glide gives.
         const float logScaleTarget = 2.5f * 0.6931472f * (sm.size - 0.5f);    // log (sizeToScale (size))
         if (snap) logScale = logScaleTarget;
-        else if (logScale != logScaleTarget)
+        else if (! exactlyEqual (logScale, logScaleTarget))
         {
             const float longest = kBaseLen[kLines - 1] * std::exp (logScale) * srScale;
             const float maxStep = kMaxSlew * (float) kCtrl / longest;
@@ -413,7 +413,7 @@ private:
         }
 
         // ---- per-line length, attenuation and damping: only recomputed while size / decay / damping move
-        const bool coefsMoving = snap || logScale != cLogScale || sm.logDecay != cLogDecay || sm.damping != cDamping;
+        const bool coefsMoving = snap || ! exactlyEqual (logScale, cLogScale) || ! exactlyEqual (sm.logDecay, cLogDecay) || ! exactlyEqual (sm.damping, cDamping);
         if (coefsMoving)
         {
             cLogScale = logScale; cLogDecay = sm.logDecay; cDamping = sm.damping;
@@ -589,7 +589,7 @@ private:
                 dCur[i] += dInc[i];
                 gaCur[i] += gaInc[i];
                 bCur[i] += bInc[i];
-                y[i] = lines[i].read (dCur[i]);
+                y[i] = lines[(size_t) i].read (dCur[i]);
                 lp[i] = flush (gaCur[i] * y[i] + bCur[i] * lp[i]);
                 sum += lp[i];
             }
@@ -603,7 +603,7 @@ private:
             for (int i = 0; i < kLines; ++i)
             {
                 const float f = lp[(i + 3) & (kLines - 1)] - q + kInA[i] * ia + kInB[i] * ib;
-                lines[i].push (loopAp[i].process (f, kLoopApG));
+                lines[(size_t) i].push (loopAp[i].process (f, kLoopApG));
             }
 
             // ---- stereo output. Main taps: line outputs with two orthogonal sign vectors. One internal tap
@@ -617,16 +617,16 @@ private:
                 {
                     tapLCur[i] += tapLInc[i];
                     tapRCur[i] += tapRInc[i];
-                    wl += kTapSignL[i] * lines[i].read (tapLCur[i]);
-                    wr += kTapSignR[i] * lines[i].read (tapRCur[i]);
+                    wl += kTapSignL[i] * lines[(size_t) i].read (tapLCur[i]);
+                    wr += kTapSignR[i] * lines[(size_t) i].read (tapRCur[i]);
                 }
             }
             else
             {
                 for (int i = 0; i < kLines; ++i)
                 {
-                    wl += kTapSignL[i] * lines[i].readInt (tapLTgt[i]);
-                    wr += kTapSignR[i] * lines[i].readInt (tapRTgt[i]);
+                    wl += kTapSignL[i] * lines[(size_t) i].readInt (tapLTgt[i]);
+                    wr += kTapSignR[i] * lines[(size_t) i].readInt (tapRTgt[i]);
                 }
             }
             ogCur += ogInc;

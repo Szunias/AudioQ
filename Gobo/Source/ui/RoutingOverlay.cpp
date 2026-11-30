@@ -131,6 +131,14 @@ void RoutingOverlay::resized()
 
 void RoutingOverlay::layoutCard()
 {
+    if (getWidth() < 240 || getHeight() < 120)
+    {
+        // too small for the card: just the scrim, and nothing takes the mouse
+        card = {};
+        notesToggle->setBounds ({});
+        return;
+    }
+
     // Everything is laid out relative to the card's top-left, then moved into place.
     const int cardW = juce::jmin (kCardW, getWidth() - 32);
     const float innerW = (float) (cardW - 2 * kPadX);

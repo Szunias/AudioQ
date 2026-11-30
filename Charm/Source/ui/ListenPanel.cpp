@@ -13,6 +13,22 @@ namespace
              + std::abs ((int) a.getAlpha() - (int) b.getAlpha()) > 2;
     }
 
+    /** Same look as Theme::panel(), but the top highlight is clipped to the 40 units it covers (~4x cheaper at 2x). */
+    void drawPanel (juce::Graphics& g, juce::Rectangle<float> r, float corner = Theme::radius)
+    {
+        g.setColour (Theme::bg1);
+        g.fillRoundedRectangle (r, corner);
+        {
+            juce::Graphics::ScopedSaveState save (g);
+            g.reduceClipRegion (r.withHeight (40.0f).getSmallestIntegerContainer());
+            g.setGradientFill (juce::ColourGradient::vertical (juce::Colours::white.withAlpha (0.035f), r.getY(),
+                                                               juce::Colours::transparentWhite, r.getY() + 40.0f));
+            g.fillRoundedRectangle (r, corner);
+        }
+        g.setColour (Theme::line);
+        g.drawRoundedRectangle (r.reduced (0.5f), corner, 1.0f);
+    }
+
     juce::Font caps (float size, float kerning = 0.12f) { return Theme::font (size, true).withExtraKerningFactor (kerning); }
 
     juce::Point<float> onCircle (juce::Point<float> c, float r, float angle) noexcept
@@ -114,8 +130,8 @@ public:
         Theme::glow (g, disc, mode == State::failed ? Theme::warn : accent, 2.0f, glowAmount);
 
         // body: a calm dome, tinted with the accent while listening
-        g.setGradientFill (juce::ColourGradient (Theme::bg3.brighter (0.06f), c.x, c.y - R * 0.7f,
-                                                 Theme::bg2.darker (0.1f), c.x, c.y + R * 1.1f, true));
+        g.setGradientFill (juce::ColourGradient::vertical (Theme::bg3.brighter (0.08f), c.y - R,
+                                                           Theme::bg2.darker (0.12f), c.y + R));
         g.fillPath (disc);
         if (listening || over)
         {
@@ -303,13 +319,20 @@ ListenPanel::~ListenPanel() = default;
 void ListenPanel::resized()
 {
     constexpr int size = 136;
-    listenButton->setBounds (100 - size / 2, 138 - size / 2, size, size);
-    hintArea = { 14.0f, 205.0f, 172.0f, 14.0f };
-    cardArea = { 14.0f, 226.0f, 172.0f, 146.0f };
-    progressArea = { cardArea.getX() + 12.0f, cardArea.getBottom() - 26.0f, cardArea.getWidth() - 24.0f, 16.0f };
+    listenButton->setBounds (100 - size / 2, 133 - size / 2, size, size);
+    hintArea = { 14.0f, 199.0f, 172.0f, 14.0f };
+    updateCardArea();
     againButton->setBounds (14, 382, 104, 24);
     undoButton->setBounds (124, 382, 62, 24);
     rebuildMessageLayout();
+}
+
+void ListenPanel::updateCardArea()
+{
+    // no buttons under the card while idle: the guide uses the full height
+    const float bottom = state == State::idle ? 406.0f : 372.0f;
+    cardArea = { 14.0f, 218.0f, 172.0f, bottom - 218.0f };
+    progressArea = { cardArea.getX() + 12.0f, cardArea.getY() + 79.0f, cardArea.getWidth() - 24.0f, 16.0f };
 }
 
 void ListenPanel::setAccent (juce::Colour c)
@@ -367,6 +390,7 @@ void ListenPanel::refresh()
 void ListenPanel::stateChanged()
 {
     listenButton->setMode (state);
+    updateCardArea();
     progressShown = 0.0f;
     progressText = "0 %";
 
@@ -393,7 +417,7 @@ void ListenPanel::stateChanged()
             classText = charm::Analyzer::className (report.sourceClass);
             tempoText = report.bpmConfidence >= 0.35f ? juce::String (juce::roundToInt (report.bpm)) + " BPM" : juce::String();
             brightnessText = brightnessName (report.brightness);
-            hintText = "All set. Turn MAGIC to taste.";
+            hintText = "Done. Here is what I heard.";
             againButton->setButtonText ("Listen again");
             againButton->setTitle ("Listen again");
             againButton->setTooltip ("Listen again to the part that is playing now and set CHARM up for it.");
@@ -436,7 +460,7 @@ void ListenPanel::rebuildMessageLayout()
     if (state == State::failed)
         layoutWrapped (messageLayout, message, w, cardArea.getHeight() - 46.0f, Theme::textDim);
     else
-        layoutWrapped (messageLayout, message, w, cardArea.getHeight() - 98.0f, Theme::textDim);
+        layoutWrapped (messageLayout, message, w, cardArea.getHeight() - 22.0f - kResultTextTop, Theme::textDim);
 }
 
 void ListenPanel::updateUndoButton()
@@ -478,7 +502,7 @@ void ListenPanel::undoClicked()
 //======================================================================================================
 void ListenPanel::paint (juce::Graphics& g)
 {
-    Theme::panel (g, getLocalBounds().toFloat());
+    drawPanel (g, getLocalBounds().toFloat());
 
     g.setFont (Theme::label());
     g.setColour (Theme::textDim);
@@ -536,11 +560,14 @@ void ListenPanel::paintGuide (juce::Graphics& g, juce::Rectangle<float> card)
         y += 18.0f;
     }
 
+    juce::ignoreUnused (y);
+    g.setColour (Theme::line);
+    g.fillRect (juce::Rectangle<float> (inner.getX(), inner.getBottom() - 50.0f, inner.getWidth(), 1.0f));
     g.setFont (Theme::font (10.5f));
     g.setColour (Theme::textFaint);
-    g.drawFittedText ("Vocals, drums, bass, keys, guitars or a full mix.",
-                      juce::Rectangle<float> (inner.getX(), y + 4.0f, inner.getWidth(), inner.getBottom() - y - 4.0f).toNearestInt(),
-                      juce::Justification::topLeft, 2, 1.0f);
+    g.drawFittedText ("Works on vocals, drums, bass, keys, guitars and full mixes. Undo is always one click away.",
+                      juce::Rectangle<float> (inner.getX(), inner.getBottom() - 42.0f, inner.getWidth(), 42.0f).toNearestInt(),
+                      juce::Justification::topLeft, 3, 1.0f);
 }
 
 void ListenPanel::paintListening (juce::Graphics& g, juce::Rectangle<float> card)
@@ -553,8 +580,7 @@ void ListenPanel::paintListening (juce::Graphics& g, juce::Rectangle<float> card
     g.setFont (Theme::font (11.5f));
     g.setColour (Theme::textDim);
     g.drawFittedText ("Keep the music playing. A few seconds of the part you want to treat is all CHARM needs.",
-                      inner.withTrimmedTop (20.0f).withBottom (progressArea.getY() - 6.0f).toNearestInt(),
-                      juce::Justification::topLeft, 4, 1.0f);
+                      inner.withTrimmedTop (20.0f).withHeight (46.0f).toNearestInt(), juce::Justification::topLeft, 3, 1.0f);
 
     // progress bar
     const auto pa = progressArea;
@@ -569,32 +595,39 @@ void ListenPanel::paintListening (juce::Graphics& g, juce::Rectangle<float> card
     g.setFont (Theme::font (10.5f));
     g.setColour (Theme::textDim);
     g.drawText (progressText, pa.withLeft (track.getRight() + 4.0f), juce::Justification::centredRight, false);
+
+    g.setColour (Theme::line);
+    g.fillRect (juce::Rectangle<float> (inner.getX(), inner.getBottom() - 38.0f, inner.getWidth(), 1.0f));
+    g.setFont (Theme::font (10.5f));
+    g.setColour (Theme::textFaint);
+    g.drawFittedText ("Tip: loop the busiest part of the song for the best read.",
+                      juce::Rectangle<float> (inner.getX(), inner.getBottom() - 30.0f, inner.getWidth(), 30.0f).toNearestInt(),
+                      juce::Justification::topLeft, 2, 1.0f);
 }
 
 void ListenPanel::paintResult (juce::Graphics& g, juce::Rectangle<float> card)
 {
     const auto inner = card.reduced (12.0f, 11.0f);
 
-    // HEARD .................. 84 % SURE
-    g.setFont (caps (9.0f));
-    g.setColour (Theme::textFaint);
-    g.drawText ("HEARD", inner.withHeight (12.0f), juce::Justification::centredLeft, false);
+    // Vocal ............ 84 % SURE
+    //                    [=====---]
     const float conf = juce::jlimit (0.0f, 1.0f, report.classConfidence);
-    g.drawText (juce::String (juce::roundToInt (conf * 100.0f)) + " % SURE", inner.withHeight (12.0f), juce::Justification::centredRight, false);
-
-    // class name + confidence bar
-    const auto row = juce::Rectangle<float> (inner.getX(), inner.getY() + 15.0f, inner.getWidth(), 22.0f);
-    const auto bar = juce::Rectangle<float> (row.getRight() - 44.0f, row.getCentreY() - 2.0f, 44.0f, 4.0f);
+    const auto row = inner.withHeight (24.0f);
+    const auto bar = juce::Rectangle<float> (row.getRight() - 46.0f, row.getBottom() - 6.0f, 46.0f, 4.0f);
     g.setFont (Theme::font (17.0f, true));
     g.setColour (Theme::text);
     g.drawFittedText (classText, row.withRight (bar.getX() - 6.0f).toNearestInt(), juce::Justification::centredLeft, 1, 0.8f);
+    g.setFont (caps (8.5f, 0.1f));
+    g.setColour (Theme::textFaint);
+    g.drawText (juce::String (juce::roundToInt (conf * 100.0f)) + " % SURE",
+                juce::Rectangle<float> (bar.getX() - 30.0f, row.getY() + 1.0f, bar.getWidth() + 30.0f, 10.0f), juce::Justification::centredRight, false);
     g.setColour (Theme::bg3);
     g.fillRoundedRectangle (bar, 2.0f);
     g.setColour (accent);
     g.fillRoundedRectangle (bar.withWidth (juce::jmax (4.0f, bar.getWidth() * conf)), 2.0f);
 
     // stats
-    const float statY = row.getBottom() + 8.0f;
+    const float statY = row.getBottom() + 9.0f;
     const float colW = inner.getWidth() * 0.5f;
     int col = 0;
     auto stat = [&] (const char* name, const juce::String& value)
@@ -611,11 +644,11 @@ void ListenPanel::paintResult (juce::Graphics& g, juce::Rectangle<float> card)
     stat ("BRIGHTNESS", brightnessText);
 
     // divider + plain-language explanation
-    const float divY = statY + 35.0f;
+    const float divY = inner.getY() + kResultTextTop - 7.0f;
     g.setColour (Theme::line);
     g.fillRect (juce::Rectangle<float> (inner.getX(), divY, inner.getWidth(), 1.0f));
     if (message.isNotEmpty())
-        messageLayout.draw (g, juce::Rectangle<float> (inner.getX(), divY + 7.0f, inner.getWidth(), inner.getBottom() - divY - 7.0f));
+        messageLayout.draw (g, inner.withTrimmedTop (kResultTextTop));
 }
 
 void ListenPanel::paintFailed (juce::Graphics& g, juce::Rectangle<float> card)

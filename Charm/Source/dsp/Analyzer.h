@@ -129,7 +129,7 @@ public:
             for (int i = 0; i < taps; ++i)
             {
                 const double t = i - mid;
-                const double sinc = t == 0 ? 2.0 * fc : std::sin (2.0 * kPiD * fc * t) / (kPiD * t);
+                const double sinc = std::abs (t) < 1.0e-12 ? 2.0 * fc : std::sin (2.0 * kPiD * fc * t) / (kPiD * t);
                 const double r = t / mid;
                 const double w = besselI0 (beta * std::sqrt (std::max (0.0, 1.0 - r * r))) / besselI0 (beta);
                 fir[(size_t) i] = (float) (sinc * w);

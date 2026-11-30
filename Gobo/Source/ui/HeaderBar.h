@@ -56,6 +56,7 @@ private:
     void openDialog (std::unique_ptr<juce::AlertWindow> window, DialogCallback onResult);
 
     void refreshPresetDisplay();
+    void refreshAbState();
     void refreshUndoState();
     bool isCurrentPresetModified() const;
 
@@ -75,8 +76,9 @@ private:
 
     std::unique_ptr<juce::AlertWindow> dialog;   // the open save / confirm dialog, if any
 
-    // Parameters that define a preset's sound: everything except Bypass and Adapt mode,
-    // which change during normal operation (Learn locks into Hold) without editing the preset.
+    // Parameters that define a preset's sound. Not Bypass, not Adapt mode (Learn locks into
+    // Hold on its own) and not Ref offset (a measured calibration of the session's routing,
+    // which presets leave alone).
     std::vector<juce::RangedAudioParameter*> presetParams;
     juce::RangedAudioParameter* refGateParam = nullptr;
 

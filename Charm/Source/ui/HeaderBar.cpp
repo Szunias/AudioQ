@@ -348,7 +348,7 @@ void HeaderBar::buildWordmark()
     wordmarkBounds = wordmark.getBounds();
 
     // four-point spark, tucked at the top right of the wordmark
-    sparkCentre = { wordmarkBounds.getRight() + 6.5f, wordmarkBounds.getY() + 0.5f };
+    sparkCentre = { wordmarkBounds.getRight() + 8.0f, wordmarkBounds.getY() - 0.5f };
     spark.clear();
     for (int i = 0; i < 8; ++i)
     {
@@ -397,7 +397,7 @@ void HeaderBar::paint (juce::Graphics& g)
 
     g.setFont (Theme::font (10.5f));
     g.setColour (Theme::textFaint);
-    g.drawSingleLineText ("by Szunio", juce::roundToInt (sparkCentre.x + 10.0f), juce::roundToInt (wordmarkBounds.getBottom()));
+    g.drawSingleLineText ("by Szunio", juce::roundToInt (sparkCentre.x + 9.0f), juce::roundToInt (wordmarkBounds.getBottom()));
 
     // hairline between history and bypass / menu
     g.setColour (Theme::line);

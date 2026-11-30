@@ -331,7 +331,7 @@ private:
         and the speed (= pitch) is continuous, so a time change is a smooth tape-like pitch bend. */
     void glide (Channel& k) noexcept
     {
-        if (k.delay == k.target && k.rate == 0.0) return;
+        if (exactlyEqual (k.delay, k.target) && exactlyEqual (k.rate, 0.0)) return;
         double want = (k.target - k.delay) * glidePos;
         want = want > kMaxGlide ? kMaxGlide : (want < -kMaxGlide ? -kMaxGlide : want);
         k.rate += (want - k.rate) * glideRate;
@@ -398,7 +398,7 @@ private:
         ppRamp.setTarget (ppS, kCtrl);
         widthRamp.setTarget (widthS, kCtrl);
         apgRamp.setTarget (kApMaxGain * diffS, kCtrl);
-        if (ppS != cache.pp)
+        if (! exactlyEqual (ppS, cache.pp))
         {
             cache.pp = ppS;
             rotCT = std::cos (0.5f * kPi * ppS);
@@ -408,7 +408,7 @@ private:
         rotS.setTarget (rotST, kCtrl);
 
         // ---- in-loop tone (only while the cutoffs or age move)
-        if (logLc != cache.logLc || logHc != cache.logHc || ageS != cache.age)
+        if (! exactlyEqual (logLc, cache.logLc) || ! exactlyEqual (logHc, cache.logHc) || ! exactlyEqual (ageS, cache.age))
         {
             cache.logLc = logLc; cache.logHc = logHc;
             const float lc = std::min (std::exp (logLc), 0.25f * sr);
@@ -423,7 +423,7 @@ private:
         }
 
         // ---- tape saturation and hiss
-        if (ageS != cache.age)
+        if (! exactlyEqual (ageS, cache.age))
         {
             cache.age = ageS;
             satK = kSatDrive * ageS;
@@ -443,7 +443,7 @@ private:
         // ---- wow (smooth random drift, mostly shared by both channels as on one tape) and flutter
         // (capstan-like 6.3 Hz + 9.7 Hz with slowly wandering amplitude). Depth curve wow^1.6 keeps the
         // low end of the control subtle; the peak depth is limited to 30 % of the echo time.
-        if (wowS != cache.wow)
+        if (! exactlyEqual (wowS, cache.wow))
         {
             cache.wow = wowS;
             wowSec = kWowSec * std::pow (wowS, 1.6f);

@@ -129,8 +129,61 @@ inline double halfbandGroupDelay (const double* coefs, int numCoefs) noexcept
     return 2.0 * gd;
 }
 
+/** Minimal portable 4-lane float vector: SSE2 on x86, NEON on ARM64, plain arrays elsewhere. The
+    auto-vectoriser is not reliable on these short recursive / branchy loops, so the hot paths use this
+    directly. M4 is a lane mask (from comparisons) for branch-free selects. */
+#if defined (CHARM_SAT_SSE)
+struct V4 { __m128 v; };
+struct M4 { __m128 m; };
+inline V4 load4 (const float* p) noexcept              { return { _mm_loadu_ps (p) }; }
+inline void store4 (float* p, V4 a) noexcept           { _mm_storeu_ps (p, a.v); }
+inline V4 set4 (float x) noexcept                      { return { _mm_set1_ps (x) }; }
+inline V4 operator+ (V4 a, V4 b) noexcept              { return { _mm_add_ps (a.v, b.v) }; }
+inline V4 operator- (V4 a, V4 b) noexcept              { return { _mm_sub_ps (a.v, b.v) }; }
+inline V4 operator* (V4 a, V4 b) noexcept              { return { _mm_mul_ps (a.v, b.v) }; }
+inline V4 operator/ (V4 a, V4 b) noexcept              { return { _mm_div_ps (a.v, b.v) }; }
+inline V4 vmin (V4 a, V4 b) noexcept                   { return { _mm_min_ps (a.v, b.v) }; }
+inline V4 vabs (V4 a) noexcept                         { return { _mm_andnot_ps (_mm_set1_ps (-0.0f), a.v) }; }
+inline M4 operator>= (V4 a, V4 b) noexcept             { return { _mm_cmpge_ps (a.v, b.v) }; }
+inline M4 operator< (V4 a, V4 b) noexcept              { return { _mm_cmplt_ps (a.v, b.v) }; }
+inline M4 sameMask (M4 a, M4 b) noexcept               { return { _mm_xor_ps (_mm_xor_ps (a.m, b.m), _mm_castsi128_ps (_mm_set1_epi32 (-1))) }; }
+inline V4 select (M4 m, V4 a, V4 b) noexcept           { return { _mm_or_ps (_mm_and_ps (m.m, a.v), _mm_andnot_ps (m.m, b.v)) }; }
+#elif defined (CHARM_SAT_NEON)
+struct V4 { float32x4_t v; };
+struct M4 { uint32x4_t m; };
+inline V4 load4 (const float* p) noexcept              { return { vld1q_f32 (p) }; }
+inline void store4 (float* p, V4 a) noexcept           { vst1q_f32 (p, a.v); }
+inline V4 set4 (float x) noexcept                      { return { vdupq_n_f32 (x) }; }
+inline V4 operator+ (V4 a, V4 b) noexcept              { return { vaddq_f32 (a.v, b.v) }; }
+inline V4 operator- (V4 a, V4 b) noexcept              { return { vsubq_f32 (a.v, b.v) }; }
+inline V4 operator* (V4 a, V4 b) noexcept              { return { vmulq_f32 (a.v, b.v) }; }
+inline V4 operator/ (V4 a, V4 b) noexcept              { return { vdivq_f32 (a.v, b.v) }; }
+inline V4 vmin (V4 a, V4 b) noexcept                   { return { vminq_f32 (a.v, b.v) }; }
+inline V4 vabs (V4 a) noexcept                         { return { vabsq_f32 (a.v) }; }
+inline M4 operator>= (V4 a, V4 b) noexcept             { return { vcgeq_f32 (a.v, b.v) }; }
+inline M4 operator< (V4 a, V4 b) noexcept              { return { vcltq_f32 (a.v, b.v) }; }
+inline M4 sameMask (M4 a, M4 b) noexcept               { return { vmvnq_u32 (veorq_u32 (a.m, b.m)) }; }
+inline V4 select (M4 m, V4 a, V4 b) noexcept           { return { vbslq_f32 (m.m, a.v, b.v) }; }
+#else
+struct V4 { float v[4]; };
+struct M4 { bool m[4]; };
+inline V4 load4 (const float* p) noexcept              { return { { p[0], p[1], p[2], p[3] } }; }
+inline void store4 (float* p, V4 a) noexcept           { for (int i = 0; i < 4; ++i) p[i] = a.v[i]; }
+inline V4 set4 (float x) noexcept                      { return { { x, x, x, x } }; }
+inline V4 operator+ (V4 a, V4 b) noexcept              { for (int i = 0; i < 4; ++i) a.v[i] += b.v[i]; return a; }
+inline V4 operator- (V4 a, V4 b) noexcept              { for (int i = 0; i < 4; ++i) a.v[i] -= b.v[i]; return a; }
+inline V4 operator* (V4 a, V4 b) noexcept              { for (int i = 0; i < 4; ++i) a.v[i] *= b.v[i]; return a; }
+inline V4 operator/ (V4 a, V4 b) noexcept              { for (int i = 0; i < 4; ++i) a.v[i] /= b.v[i]; return a; }
+inline V4 vmin (V4 a, V4 b) noexcept                   { for (int i = 0; i < 4; ++i) a.v[i] = std::min (a.v[i], b.v[i]); return a; }
+inline V4 vabs (V4 a) noexcept                         { for (int i = 0; i < 4; ++i) a.v[i] = std::abs (a.v[i]); return a; }
+inline M4 operator>= (V4 a, V4 b) noexcept             { M4 r; for (int i = 0; i < 4; ++i) r.m[i] = a.v[i] >= b.v[i]; return r; }
+inline M4 operator< (V4 a, V4 b) noexcept              { M4 r; for (int i = 0; i < 4; ++i) r.m[i] = a.v[i] < b.v[i]; return r; }
+inline M4 sameMask (M4 a, M4 b) noexcept               { for (int i = 0; i < 4; ++i) a.m[i] = a.m[i] == b.m[i]; return a; }
+inline V4 select (M4 m, V4 a, V4 b) noexcept           { for (int i = 0; i < 4; ++i) a.v[i] = m.m[i] ? a.v[i] : b.v[i]; return a; }
+#endif
+
 /** Four-lane polyphase allpass cascade. The lanes are {ch0 branch A0, ch0 branch A1, ch1 A0, ch1 A1},
-    so one call runs both branches of both channels, and the fixed 4-wide inner loop vectorises.
+    so one call runs both branches of both channels.
       Upsampler   : lanes {x, x, y, y}                -> {x[2m], x[2m+1], y[2m], y[2m+1]}
       Downsampler : lanes {x[2m+1], x[2m], y[2m+1], y[2m]} -> out = (lane0 + lane1) / 2 per channel
     Decimating at the odd phase means each output depends only on the current input pair, and it is
@@ -139,8 +192,8 @@ struct Polyphase4
 {
     static constexpr int kMaxSections = 4;     // per branch (8 coefficients)
     int sections = 0;
-    float c[kMaxSections][4] {};
-    float z[kMaxSections + 1][4] {};           // z[j] = previous input of section j (= output of j-1)
+    alignas (16) float c[kMaxSections][4] {};
+    alignas (16) float z[kMaxSections + 1][4] {};   // z[j] = previous input of section j (= output of j-1)
 
     void setCoefs (const double* coefs, int numCoefs) noexcept
     {
@@ -157,28 +210,31 @@ struct Polyphase4
         for (auto& row : z) for (auto& s : row) s = 0.0f;
     }
     /** In place. Each section is y[n] = a (x[n] - y[n-1]) + x[n-1], i.e. (a + z^-1) / (1 + a z^-1). */
-    void process (float* v) noexcept
+    void process (float* io) noexcept
     {
         switch (sections)
         {
-            case 4:  run<4> (v); break;
-            case 3:  run<3> (v); break;
-            case 2:  run<2> (v); break;
-            default: run<1> (v); break;
+            case 4:  run<4> (io); break;
+            case 3:  run<3> (io); break;
+            case 2:  run<2> (io); break;
+            default: run<1> (io); break;
         }
     }
 
-private:
-    template <int S> void run (float* v) noexcept   // fixed trip count: fully unrolled, 4-wide SIMD
+    template <int S> void run (float* io) noexcept   // fixed trip count, fully unrolled
     {
+        V4 x = load4 (io);
+        V4 prevIn = load4 (z[0]);
         for (int j = 0; j < S; ++j)
-            for (int l = 0; l < 4; ++l)
-            {
-                const float y = c[j][l] * (v[l] - z[j + 1][l]) + z[j][l];
-                z[j][l] = v[l];
-                v[l] = y;
-            }
-        for (int l = 0; l < 4; ++l) z[S][l] = v[l];
+        {
+            const V4 prevOut = load4 (z[j + 1]);
+            const V4 y = load4 (c[j]) * (x - prevOut) + prevIn;
+            store4 (z[j], x);
+            prevIn = prevOut;
+            x = y;
+        }
+        store4 (z[S], x);
+        store4 (io, x);
     }
 };
 
@@ -210,66 +266,73 @@ inline void sqrt4 (float* x) noexcept
 #endif
 }
 
-/** One side of the fuzz clipper: a polynomial knee of order p = 6 that leaves zero at slope 1 and reaches
-    the ceiling t at x = 2w (2w = 4t/3). Its slope is 1 - h(q) with h = 7 q^6 - 6 q^7 and q = x / 2w: an
-    S-shaped step that stays flat at q = 0 and at q = 1. So the curve
-        y = 2w (q - q^7 + 3/4 q^8)
+/** Fuzz clipper: asymmetric polynomial knee of order p = 6. Each side leaves zero at slope 1 and reaches its
+    ceiling t at x = w2 = 4t/3. Its slope is 1 - h(q) with h = 7 q^6 - 6 q^7 and q = x / w2: an S-shaped
+    step that stays flat at q = 0 and at q = 1. So the curve
+        y = w2 (q - q^7 + 3/4 q^8)
     is almost perfectly linear at first (deviation ~ x^7, which keeps the THD continuous and rising from
     zero, with no dead zone). The whole bend sits just below the ceiling, which is why it sounds and
     behaves as a hard clipper, and it joins the flat top with a continuous slope AND curvature (C2), which
-    keeps aliasing in check. Antiderivative: K = (2w)^2 (q^2/2 - q^8/8 + q^9/12). Evaluated in double,
-    because the ADAA difference quotient (K(x1) - K(x0)) / (x1 - x0) cancels badly in float when the
-    input is large. */
-struct KneeSide
-{
-    double t = 1.0, w2 = 4.0 / 3.0, kTop = 0.0;
-
-    void set (double ceiling) noexcept
-    {
-        t = ceiling;
-        w2 = ceiling * 4.0 / 3.0;
-        kTop = w2 * w2 * (0.5 - 0.125 + 1.0 / 12.0);
-    }
-    double f (double x) const noexcept                    // x >= 0
-    {
-        if (x >= w2) return t;
-        const double q = x / w2, q2 = q * q, q6 = q2 * q2 * q2;
-        return w2 * q * (1.0 - q6 * (1.0 - 0.75 * q));
-    }
-    double anti (double x) const noexcept                 // antiderivative, K(0) = 0
-    {
-        if (x >= w2) return kTop + t * (x - w2);
-        const double q = x / w2, q2 = q * q, q6 = q2 * q2 * q2;
-        return w2 * w2 * q2 * (0.5 - q6 * (0.125 - q / 12.0));
-    }
-    double slope (double x) const noexcept
-    {
-        if (x >= w2) return 0.0;
-        const double q = x / w2, q2 = q * q, q6 = q2 * q2 * q2;
-        return 1.0 - q6 * (7.0 - 6.0 * q);
-    }
-};
-
-/** Asymmetric hard-knee clipper. The positive side clips earlier than the negative side, which adds even
-    harmonics to the dense odd series of a near-square wave. */
+    keeps aliasing in check. The positive side clips earlier (0.9) than the negative side (1.2), which
+    adds even harmonics to the dense odd series of a near-square wave.
+    Antiderivative: K = w2^2 (q^2/2 - q^8/8 + q^9/12) on the knee, then K grows like t |x|. */
 struct FuzzCurve
 {
-    KneeSide pos, neg;
-    FuzzCurve() noexcept { pos.set (0.9); neg.set (1.2); }
+    float tp = 0.9f, tn = 1.2f, wp = 1.2f, wn = 1.6f, iwp = 1.0f / 1.2f, iwn = 1.0f / 1.6f;
 
-    double f (double x) const noexcept     { return x >= 0.0 ? pos.f (x) : -neg.f (-x); }
-    double anti (double x) const noexcept  { return x >= 0.0 ? pos.anti (x) : neg.anti (-x); }
-    double slope (double x) const noexcept { return x >= 0.0 ? pos.slope (x) : neg.slope (-x); }
-    /** First-order ADAA: mean of f over [x0, x1]. If both ends lie on the same flat top the mean is that
-        ceiling, which is exact and skips the division (the common case in deep clipping). Falls back to
-        the midpoint when the interval collapses. */
-    double adaa (double x0, double x1) const noexcept
+    /** f(x). Branch-free: the side is picked by sign and the flat top is the knee at q = 1 (y = 3/4 w2 = t).
+        Fuzz input is effectively random in sign and region, so branches would mispredict constantly. */
+    float f (float x) const noexcept
     {
-        if (x0 >= pos.w2 && x1 >= pos.w2) return pos.t;
-        if (x0 <= -neg.w2 && x1 <= -neg.w2) return -neg.t;
-        const double d = x1 - x0;
-        if (std::abs (d) < 1.0e-6) return f (0.5 * (x0 + x1));
-        return (anti (x1) - anti (x0)) / d;
+        const bool p = x >= 0.0f;
+        const float w2 = p ? wp : wn, q = std::min (std::abs (x) * (p ? iwp : iwn), 1.0f);
+        const float q2 = q * q, q6 = q2 * q2 * q2;
+        const float y = w2 * q * (1.0f - q6 * (1.0f - 0.75f * q));
+        return p ? y : -y;
+    }
+    float slope (float x) const noexcept
+    {
+        const float q = std::min (std::abs (x) * (x >= 0.0f ? iwp : iwn), 1.0f), q2 = q * q, q6 = q2 * q2 * q2;
+        return 1.0f - q6 * (7.0f - 6.0f * q);
+    }
+
+    /** First-order ADAA over 4 consecutive inputs: out[i] = mean of f over [x[i-1], x[i]], in float,
+        with no catastrophic cancellation. K is split as K = t_side |x| + R(x), with R = w2^2 knee(q) -
+        t min(|x|, w2) bounded (|R| < 0.3 w2^2):
+          * linear part: if both ends are on the same side, t (|x1| - |x0|) / d. That difference is exact
+            (Sterbenz) whenever the ends are close, so the flat top gives exactly +-t. On opposite sides,
+            |d| >= both magnitudes, so there is nothing to cancel.
+          * remainder: (R1 - R0) / d, with error <= ~1.2e-7 / |d|.
+        For |d| < 1e-2 the midpoint value is used instead. Its error is d^2 |f''| / 24 < 0.1 d^2. The two
+        error bounds cross near d = 1e-2, which keeps both below 1.2e-5 (-98 dB). Short intervals only
+        happen for slow signals, where ADAA has nothing to remove anyway. */
+    void adaa4 (const float* x, float& xPrev, float* out) const noexcept
+    {
+        const float xpArr[4] = { xPrev, x[0], x[1], x[2] };
+        const V4 x1 = load4 (x), x0 = load4 (xpArr), zero = set4 (0.0f), one = set4 (1.0f);
+        const V4 d = x1 - x0;
+        const M4 p1 = x1 >= zero, p0 = x0 >= zero;
+        const V4 a1 = vabs (x1), a0 = vabs (x0);
+        const V4 t1 = select (p1, set4 (tp), set4 (tn)), t0 = select (p0, set4 (tp), set4 (tn));
+        const V4 w1 = select (p1, set4 (wp), set4 (wn)), w0 = select (p0, set4 (wp), set4 (wn));
+        const V4 q1 = vmin (a1 * select (p1, set4 (iwp), set4 (iwn)), one);
+        const V4 q0 = vmin (a0 * select (p0, set4 (iwp), set4 (iwn)), one);
+        const V4 c8 = set4 (0.125f), c12 = set4 (1.0f / 12.0f), half = set4 (0.5f);
+        const V4 q1s = q1 * q1, q0s = q0 * q0, q16 = q1s * q1s * q1s, q06 = q0s * q0s * q0s;
+        const V4 r1 = w1 * w1 * q1s * (half - q16 * (c8 - q1 * c12)) - t1 * vmin (a1, w1);
+        const V4 r0 = w0 * w0 * q0s * (half - q06 * (c8 - q0 * c12)) - t0 * vmin (a0, w0);
+        const V4 linNum = select (sameMask (p1, p0), t1 * (a1 - a0), t1 * a1 - t0 * a0);
+        const M4 tiny = vabs (d) < set4 (1.0e-2f);
+        const V4 mean = (linNum + (r1 - r0)) / select (tiny, one, d);
+        // midpoint value for short intervals
+        const V4 m = half * (x0 + x1);
+        const M4 pm = m >= zero;
+        const V4 qm = vmin (vabs (m) * select (pm, set4 (iwp), set4 (iwn)), one);
+        const V4 qms = qm * qm, qm6 = qms * qms * qms;
+        const V4 ym = select (pm, set4 (wp), set4 (wn)) * qm * (one - qm6 * (one - set4 (0.75f) * qm));
+        const V4 fm = select (pm, ym, zero - ym);
+        store4 (out, select (tiny, fm, mean));
+        xPrev = x[3];
     }
 };
 } // namespace saturator_detail
@@ -302,7 +365,6 @@ public:
     {
         (void) maxBlockSize;   // processing runs in fixed control periods (kPeriod), so no block buffers
         sr = (float) std::max (8000.0, sampleRate);
-        const float osr = 4.0f * sr;
 
         // Stage 1: flat to 20 kHz (44.1k and 48k), wider transition above 80 kHz.
         // Stage 2: the 2x signal only has content below fs/2 + transition, so its images sit above
@@ -310,7 +372,7 @@ public:
         double c1[8], c2[8];
         const double tbw1 = clampf ((float) (2.0 * (0.25 - 20000.0 / (2.0 * sr))), 0.04f, 0.22f);
         const int n1 = saturator_detail::halfbandCoefsFor (100.0, tbw1, 8);
-        const int n2 = saturator_detail::halfbandCoefsFor (100.0, 0.22, 8);
+        const int n2 = 4;   // = halfbandCoefsFor (100, 0.22): 106.6 dB. processSamples() assumes 2 sections
         saturator_detail::designHalfband (n1, tbw1, c1);
         saturator_detail::designHalfband (n2, 0.22, c2);
         up1.setCoefs (c1, n1);  down1.setCoefs (c1, n1);
@@ -380,8 +442,16 @@ public:
         {
             if (periodLeft == 0) beginPeriod();
             const int len = std::min (periodLeft, numSamples - pos);
-            if (periodBypassed) bypassSamples (left + pos, right != nullptr ? right + pos : nullptr, len);
-            else processSamples (left + pos, right != nullptr ? right + pos : nullptr, len);
+            float* l = left + pos;
+            float* r = right != nullptr ? right + pos : nullptr;
+            if (periodBypassed) bypassSamples (l, r, len);
+            else switch (up1.sections)          // stage-1 length depends on the rate (4 at 44.1/48k, 2 above 80k)
+            {
+                case 4:  processSamples<4> (l, r, len); break;
+                case 3:  processSamples<3> (l, r, len); break;
+                case 2:  processSamples<2> (l, r, len); break;
+                default: processSamples<1> (l, r, len); break;
+            }
             pos += len;
             periodLeft -= len;
             if (periodLeft == 0) endPeriod();
@@ -433,7 +503,7 @@ private:
         float uPrev = 0;                          // previous oversampled shaper input (u domain)
         float vtPrev = 0, stPrev = 1;             // tape ADAA state (input incl. memory, sqrt term)
         float sbPrev = 1;                         // tube ADAA state (sqrt term at uPrev + kTubeBias)
-        double wPrev = 0;                         // fuzz ADAA state
+        float wPrev = 0;                          // fuzz ADAA state (previous input)
         float m = 0, mPrev = 0;                   // tape memory (base rate; interpolated at 4x)
         float dcX = 0, dcY = 0;                   // DC blocker
     };
@@ -467,7 +537,7 @@ private:
             ch.uPrev = ch.vtPrev = b;
             ch.stPrev = saturator_detail::softS (b);
             ch.sbPrev = saturator_detail::softS (b + kTubeBias);
-            ch.wPrev = (double) (kFuzzGain * b - b);
+            ch.wPrev = kFuzzGain * b - b;
         }
         flagT = flagB = flagF = false;
     }
@@ -495,8 +565,8 @@ private:
         const float offT = softF (b), slT = softSlope (b);
         const float offB = (softF (b + kTubeBias) - tubeOff) * tubeSlopeInv;
         const float slB = softSlope (b + kTubeBias) * tubeSlopeInv;
-        const float offF = 0.5f * (float) fuzz.f ((double) b);     // fuzz sees w = kFuzzGain u - b
-        const float slF = (float) fuzz.slope ((double) b);
+        const float offF = 0.5f * fuzz.f (b);     // fuzz sees w = kFuzzGain u - b
+        const float slF = fuzz.slope (b);
         d[kOff] = wT * offT + d[kWB] * offB + wF * offF;
         d[kSlopeInv] = 1.0f / std::max (0.2f, wT * slT + d[kWB] * slB + wF * slF);
         d[kOffT] = offT;
@@ -526,7 +596,7 @@ private:
         float y = 0.0f;
         if (d[kWT] > 0.0f) y += d[kWT] * softF (u);
         if (d[kWB] > 0.0f) y += d[kWB] * (softF (u + kTubeBias) - tubeOff) * tubeSlopeInv;
-        if (d[kWF] > 0.0f) y += d[kWF] * 0.5f * (float) fuzz.f ((double) (kFuzzGain * u - b));
+        if (d[kWF] > 0.0f) y += d[kWF] * 0.5f * fuzz.f (kFuzzGain * u - b);
         const float yn = (y - d[kOff]) * d[kSlopeInv];
         return (lin + d[kK] * (yn - lin)) * d[kInvG];
     }
@@ -604,7 +674,7 @@ private:
                 ch.vtPrev = ch.uPrev; ch.stPrev = saturator_detail::softS (ch.vtPrev);
             }
             if (useB && ! flagB) ch.sbPrev = saturator_detail::softS (ch.uPrev + kTubeBias);
-            if (useF && ! flagF) ch.wPrev = (double) (kFuzzGain * ch.uPrev - rampCur[kB]);
+            if (useF && ! flagF) ch.wPrev = kFuzzGain * ch.uPrev - rampCur[kB];
         }
         flagT = useT; flagB = useB; flagF = useF;
     }
@@ -635,6 +705,8 @@ private:
         accIn += e; accPre += e; accOut += e;
     }
 
+    /** S1 = sections per branch of the stage-1 half-band (stage 2 always has 2). */
+    template <int S1>
     void processSamples (float* left, float* right, int len) noexcept
     {
         const float dir = periodOn ? engageStep : -engageStep;
@@ -645,8 +717,12 @@ private:
         for (int n = 0; n < len; ++n)
         {
             for (int i = 0; i < kNumRamps; ++i) rampCur[i] += rampStep[i];
-            engagePos = clampf (engagePos + dir, 0.0f, 1.0f);
-            const float eng = smoothstep (engagePos);
+            float eng = 1.0f;
+            if (! periodFullyOn)
+            {
+                engagePos = clampf (engagePos + dir, 0.0f, 1.0f);
+                eng = smoothstep (engagePos);
+            }
 
             const float xL = left[n];
             const float xR = right != nullptr ? right[n] : xL;
@@ -661,11 +737,11 @@ private:
 
             // ---- 4x up: stage 1 gives two 2x samples per channel, stage 2 four 4x samples ----
             float v[4] = { eL, eL, eR, eR };
-            up1.process (v);
+            up1.run<S1> (v);
             float qa[4] = { v[0], v[0], v[2], v[2] };
             float qb[4] = { v[1], v[1], v[3], v[3] };
-            up2.process (qa);
-            up2.process (qb);
+            up2.run<2> (qa);
+            up2.run<2> (qb);
             float osL[4] = { qa[0], qa[1], qb[0], qb[1] };
             float osR[4] = { qa[2], qa[3], qb[2], qb[3] };
 
@@ -675,11 +751,11 @@ private:
             // ---- 4x down (odd-phase decimation: the newer sample of each pair goes to branch A0) ----
             float da[4] = { osL[1], osL[0], osR[1], osR[0] };
             float db[4] = { osL[3], osL[2], osR[3], osR[2] };
-            down2.process (da);
-            down2.process (db);
+            down2.run<2> (da);
+            down2.run<2> (db);
             float dc[4] = { 0.5f * (db[0] + db[1]), 0.5f * (da[0] + da[1]),
                             0.5f * (db[2] + db[3]), 0.5f * (da[2] + da[3]) };
-            down1.process (dc);
+            down1.run<S1> (dc);
             const float wL = 0.5f * (dc[0] + dc[1]);
             const float wR = 0.5f * (dc[2] + dc[3]);
 
@@ -782,14 +858,11 @@ private:
         }
         if (useF)
         {
-            double w = ch.wPrev;
-            for (int i = 0; i < 4; ++i)
-            {
-                const double wn = (double) (kFuzzGain * u[i] - b);
-                y[i] += wF * 0.5f * (float) fuzz.adaa (w, wn);
-                w = wn;
-            }
-            ch.wPrev = w;
+            // fuzz: hard polynomial knee (see FuzzCurve)
+            float w[4], yf[4];
+            for (int i = 0; i < 4; ++i) w[i] = kFuzzGain * u[i] - b;
+            fuzz.adaa4 (w, ch.wPrev, yf);
+            for (int i = 0; i < 4; ++i) y[i] += wF * 0.5f * yf[i];
         }
 
         // dry/wet blend in the oversampled domain: both go through the same filters (and P / D)

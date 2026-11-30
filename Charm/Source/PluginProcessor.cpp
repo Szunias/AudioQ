@@ -262,7 +262,8 @@ void CharmAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
         const float step = 1.0f / (0.02f * (float) currentSampleRate);
         for (int i = 0; i < n; ++i)
         {
-            bypassMix = bypassTarget > bypassMix ? juce::jmin (1.0f, bypassMix + step) : juce::jmax (0.0f, bypassMix - step);
+            if (bypassTarget > bypassMix)      bypassMix = juce::jmin (bypassTarget, bypassMix + step);
+            else if (bypassTarget < bypassMix) bypassMix = juce::jmax (bypassTarget, bypassMix - step);
             const float g = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::pi * bypassMix);
             L[i] += (dryL[i] - L[i]) * g;
             if (R != L) R[i] += (dryR[i] - R[i]) * g;

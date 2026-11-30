@@ -481,12 +481,19 @@ static void testCharacter()
                "dark %.1f / mid %.1f / bright %.1f dB", up[0], up[1], up[2]);
     }
 
-    // tape: gentle HF loss (measured on a low-level 15 kHz tone at full drive, relative to 1 kHz)
+    // tape: gentle HF loss. Two-tone at a level where the curve is still linear (the auto gain levels the
+    // broadband RMS, so the HF loss shows as the 15 kHz / 1 kHz balance).
     {
-        const Vec a = sine (sr, 1000.0, 2.0, 0.02f), b = sine (sr, 15000.0, 2.0, 0.02f);
-        const Vec ya = render (sr, a, makeParams (1.0f, 0.0f)), yb = render (sr, b, makeParams (1.0f, 0.0f));
-        const double loss = db (toneAmplitude (yb, sr, 15000, 48000, 96000) / 0.02) - db (toneAmplitude (ya, sr, 1000, 48000, 96000) / 0.02);
-        check (loss < -0.3 && loss > -3.0, "tape: gentle HF loss at 15 kHz (-0.3..-3 dB)", "%.2f dB", loss);
+        Vec two = sine (sr, 1000.0, 2.0, 0.002f);
+        const Vec hf = sine (sr, 15000.0, 2.0, 0.0005f);
+        for (size_t i = 0; i < two.size(); ++i) two[i] += hf[i];
+        const Vec y = render (sr, two, makeParams (1.0f, 0.0f));
+        const double ratioIn = db (0.0005 / 0.002);
+        const double ratioOut = db (toneAmplitude (y, sr, 15000, 48000, 96000) / toneAmplitude (y, sr, 1000, 48000, 96000));
+        const Vec yT = render (sr, two, makeParams (1.0f, 1.0f));   // tube: no HF loss
+        const double ratioTube = db (toneAmplitude (yT, sr, 15000, 48000, 96000) / toneAmplitude (yT, sr, 1000, 48000, 96000));
+        check (ratioOut - ratioIn < -0.5 && ratioOut - ratioIn > -3.0 && std::abs (ratioTube - ratioIn) < 0.1,
+               "tape: gentle HF loss at 15 kHz (-0.5..-3 dB; tube flat)", "tape %.2f dB, tube %.2f dB", ratioOut - ratioIn, ratioTube - ratioIn);
     }
 }
 

@@ -280,9 +280,23 @@ void p6Bypass()
     auto a = rig.run (Vec (in.begin(), in.begin() + (long) sr), Vec (in.begin(), in.begin() + (long) sr));
     rig.set (ParamIDs::bypass, 1.0f);
     auto b = rig.run (Vec (in.begin() + (long) sr, in.end()), Vec (in.begin() + (long) sr, in.end()));
+    {
+        // once the fade is over the engine must idle (no telemetry frames)
+        charm::CharmTelemetry t;
+        rig.p->pullTelemetry (t);
+        rig.run (Vec (in.begin(), in.begin() + 4096), Vec (in.begin(), in.begin() + 4096));
+        report ("P6", "engine idles while bypassed", ! rig.p->pullTelemetry (t));
+    }
     // after the 20 ms crossfade the output must equal the input exactly
     double err = 0;
-    for (size_t i = (size_t) (0.05 * sr); i < b[0].size(); ++i) err = std::max (err, (double) std::abs (b[0][i] - in[(size_t) sr + i]));
+    size_t firstBad = 0;
+    for (size_t i = (size_t) (0.05 * sr); i < b[0].size(); ++i)
+    {
+        const double d = std::abs (b[0][i] - in[(size_t) sr + i]);
+        if (d > 0.0 && firstBad == 0) firstBad = i;
+        err = std::max (err, d);
+    }
+    if (firstBad > 0) std::printf ("    first deviating sample %d\n", (int) firstBad);
     report ("P6", "bypassed output == input (bit exact after the fade)", err == 0.0, "max deviation " + juce::String (err, 9));
     // click check: the largest sample step during the fade vs. the material's own largest step
     double maxStep = 0, ownStep = 0;

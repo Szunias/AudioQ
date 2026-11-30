@@ -22,6 +22,22 @@ namespace
              + std::abs ((int) a.getAlpha() - (int) b.getAlpha()) > 2;
     }
 
+    /** Same look as Theme::panel(), but the top highlight is clipped to the 40 units it covers (~4x cheaper at 2x). */
+    void drawPanel (juce::Graphics& g, juce::Rectangle<float> r, float corner = Theme::radius)
+    {
+        g.setColour (Theme::bg1);
+        g.fillRoundedRectangle (r, corner);
+        {
+            juce::Graphics::ScopedSaveState save (g);
+            g.reduceClipRegion (r.withHeight (40.0f).getSmallestIntegerContainer());
+            g.setGradientFill (juce::ColourGradient::vertical (juce::Colours::white.withAlpha (0.035f), r.getY(),
+                                                               juce::Colours::transparentWhite, r.getY() + 40.0f));
+            g.fillRoundedRectangle (r, corner);
+        }
+        g.setColour (Theme::line);
+        g.drawRoundedRectangle (r.reduced (0.5f), corner, 1.0f);
+    }
+
     juce::Font caps (float size, float kerning = 0.12f) { return Theme::font (size, true).withExtraKerningFactor (kerning); }
 
     /** Musical name of a delay in beats when it lands on a common division (within 1.5 %). */
@@ -184,14 +200,14 @@ void BottomStrip::updateTexts (const charm::CharmTelemetry& t)
 void BottomStrip::paint (juce::Graphics& g)
 {
     const auto b = getLocalBounds().toFloat();
-    Theme::panel (g, b);
+    drawPanel (g, b);
 
     // ---- left: what MAGIC is doing
     g.setFont (Theme::label());
     g.setColour (Theme::textDim);
     g.drawText ("WHAT MAGIC IS DOING", juce::Rectangle<float> (16.0f, 8.0f, 220.0f, 13.0f), juce::Justification::centredLeft, false);
 
-    const auto nameFont = caps (9.0f, 0.1f);
+    const auto nameFont = caps (9.5f, 0.1f);
     const auto smallFont = Theme::font (9.5f);
     for (int i = 0; i < kNumBars; ++i)
     {
@@ -228,7 +244,7 @@ void BottomStrip::paint (juce::Graphics& g)
     g.fillRect (juce::Rectangle<float> (rightArea.getX(), 11.0f, 1.0f, b.getHeight() - 22.0f));
 
     // ---- right: levels + loudness
-    g.setFont (caps (9.0f, 0.1f));
+    g.setFont (caps (9.5f, 0.1f));
     g.setColour (Theme::textDim);
     g.drawText ("IN",  juce::Rectangle<float> (rightArea.getX() + 18.0f, inReadout.getY(), 28.0f, 14.0f), juce::Justification::centredLeft, false);
     g.drawText ("OUT", juce::Rectangle<float> (rightArea.getX() + 18.0f, outReadout.getY(), 28.0f, 14.0f), juce::Justification::centredLeft, false);
@@ -237,7 +253,7 @@ void BottomStrip::paint (juce::Graphics& g)
     drawMeter (g, outMeter, outTrack, true);
 
     const auto numFont = Theme::font (11.5f);
-    const auto unitFont = caps (8.0f, 0.08f);
+    const auto unitFont = caps (8.5f, 0.08f);
     const float unitW = juce::GlyphArrangement::getStringWidth (unitFont, "LUFS") + 2.0f;
     for (int i = 0; i < 2; ++i)
     {
@@ -258,7 +274,7 @@ void BottomStrip::paint (juce::Graphics& g)
         g.fillRoundedRectangle (chip, 7.0f);
         g.setColour (accent.withAlpha (0.45f));
         g.drawRoundedRectangle (chip, 7.0f, 1.0f);
-        g.setFont (caps (8.0f, 0.14f));
+        g.setFont (caps (8.5f, 0.14f));
         g.setColour (accent);
         g.drawText ("AUTO", chip.withHeight (15.0f).translated (0.0f, 2.0f), juce::Justification::centred, false);
         g.setFont (Theme::font (11.0f));
