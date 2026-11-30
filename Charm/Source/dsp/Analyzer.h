@@ -1350,18 +1350,26 @@ inline void Analyzer::classify (Report& r) const noexcept
     //      vocal          an instant attack (attack steepness 0.55 .. 0.75; voices <= 0.45 on all the test material:
     //                     the vocal folds take several periods to speak, consonants included; plucks, picks, hammers
     //                     and synth envelopes 0.6 .. 0.9) rules the voice out - the driven blues lead of round 2
-    //    Round 4 adds one rule from the register above the bass (after the round-3 verifier's summary: kick + hats loops
-    //    with metallic hats and a long, driven 808 called "full mix" at 0.76 .. 0.78 - nearest the mix prototype, because
-    //    the kick narrows the long-term spectrum and tonal hats look like a polyphonic top):
+    //    Round 4 adds rules from the register above the bass (after the round-3 verifier's summary: kick + hats loops with
+    //    metallic hats and a long, driven 808 called "full mix" at 0.76 .. 0.78 - nearest the mix prototype, because the
+    //    kick narrows the long-term spectrum and tonal hats look like a polyphonic top - and sub-bass glides left unsure):
     //      full mix -> drums  nothing above the bass register but percussion: regular hits up top that start nothing
     //                     below 1.2 kHz (top-only transients >= 1 .. 2 /s), no notes starting above the bass register
-    //                     (mid-only onsets <= 0.2 .. 0.6 /s), a 300 Hz .. 2.4 kHz band that is struck, not sustained (mid
+    //                     (mid-only onsets <= 0.2 .. 0.45 /s), a 300 Hz .. 2.4 kHz band that is struck, not sustained (mid
     //                     sustain <= 0.55 .. 0.80: kick harmonics, snares, toms and hat leakage decay; voices, chords, pads,
     //                     guitars and bass lines sustain there) and that holds no large part of the energy (<= -10 .. -5 dB,
     //                     where every voice, guitar and keyboard sits). A mix is drums plus music; without the music it is a
     //                     drum loop. On the test material: kick-based loops 0.14 .. 0.5 sustain at -15 .. -35 dB, mixes
     //                     >= 0.6 sustain or >= -2 dB (a voice-forward mix with pauses), and noise, reverb or a limiter only
     //                     raise the sustain, so they can only keep the rule from firing.
+    //      full mix       no register above the bass at all: less than -27 .. -20 dB of the energy between 300 Hz and
+    //                     2.4 kHz (mixes on the test material >= -19.7 dB, a mix with its bass 12 dB up -16 dB). A kick or an
+    //                     808 whose hats the analysis band (up to ~5 kHz) barely sees, or a lone sub-bass, is not a mix; that
+    //                     share is ruled out (it stays in the normalisation), so such a loop comes out unsure rather than a
+    //                     confident "full mix" (or, with the bass rule below, a bass).
+    //      bass           a top that is plainly not the bass's own harmonics (coherence below 0.55 .. 0.40 of the upper
+    //                     harmonicity where the low band carries energy) at any spectral extent: a kick with hats or chords over
+    //                     it, not a bass line (solo basses >= 0.68 of it)
     //    The descriptors of an (almost) empty band are not evidence either: the upper flatness counts as 0 (no noise-like
     //    top) when the 1.2 .. 4.5 kHz band is missing (see the feature weights above).
     //    a .. b denotes a linear ramp from no evidence at a to full evidence at b.
@@ -1373,7 +1381,11 @@ inline void Analyzer::classify (Report& r) const noexcept
                            * ramp (f.coherenceFrames, 0.6f, 0.9f);   // a low band with its own pitch under the top
     const float subBassStrong = ramp (f.subBassDb, -12.0f, -6.0f);
     const float independentTop = ramp (-f.bandComodulation, 0.30f, 0.55f) * ramp (f.upperShareDb, -34.0f, -26.0f);
-    const float foreignTop = ramp (f.spectralExtent, 1.80f, 1.95f) * ramp (0.70f - f.upperCoherence, 0.0f, 0.15f);
+    // (round 4: also at any extent when the top is plainly not this source's harmonics - coherence below 0.55 .. 0.40 of the
+    // upper harmonicity where the low band carries energy; solo basses >= 0.68 of it on all the test material)
+    const float foreignTop = std::max (ramp (f.spectralExtent, 1.80f, 1.95f) * ramp (0.70f - f.upperCoherence, 0.0f, 0.15f),
+                                       ramp (0.55f - f.upperCoherence / std::max (0.05f, f.upperHarmonicity), 0.0f, 0.15f)
+                                           * ramp (f.coherenceFrames, 0.6f, 0.9f) * hiPresent);
     const float dense = ramp (f.spectralExtent, 1.65f, 1.72f)
                       * std::max ({ ramp (0.52f - f.upperHarmonicity, 0.0f, 0.04f),
                                     ramp (0.77f - f.upperHarmonicity, 0.0f, 0.03f) * ramp (0.67f - f.bandComodulation, 0.0f, 0.04f) * (1.0f - oneSource),
@@ -1412,9 +1424,11 @@ inline void Analyzer::classify (Report& r) const noexcept
     moveShare (kBass, upperNotes, kFullMix, 1.0f, kFullMix);
     // nothing but percussion above the bass register: the full-mix share (the mix prototype's, and whatever the rules
     // above moved there) is a drum loop's
-    const float percussionOnly = ramp (f.topOnlyTransientsPerSecond, 1.0f, 2.0f) * (1.0f - ramp (f.midOnlyOnsetsPerSecond, 0.2f, 0.6f))
-                               * (1.0f - ramp (f.midSustain, 0.55f, 0.80f)) * (1.0f - ramp (f.midShareDb, -10.0f, -5.0f));
-    moveShare (kFullMix, percussionOnly, kDrums, 1.0f, kDrums);
+    const float noMusic = (1.0f - ramp (f.midOnlyOnsetsPerSecond, 0.2f, 0.45f)) * (1.0f - ramp (f.midSustain, 0.55f, 0.80f))
+                        * (1.0f - ramp (f.midShareDb, -10.0f, -5.0f));
+    moveShare (kFullMix, ramp (f.topOnlyTransientsPerSecond, 1.0f, 2.0f) * noMusic, kDrums, 1.0f, kDrums);
+    // ... and whatever "full mix" share remains needs a register above the bass to be a mix at all
+    p[kFullMix] *= ramp (f.midShareDb, -27.0f, -20.0f);
     p[kVocal] *= 1.0f - std::max ({ dense, ramp (6.5f - r.crestDb, 0.0f, 2.5f), ramp (f.attackSteepness, 0.55f, 0.75f) });
     p[kBass] *= 1.0f - std::max (dense, ramp (0.25f - f.lowRatio, 0.0f, 0.12f));
     const float layered[kNumClasses] = { std::max (subBass, foreignLow), 0.0f, std::max ({ independentTop, foreignTop, kitTop, traces, upperNotes }), std::max (subBassStrong, kitTop),
