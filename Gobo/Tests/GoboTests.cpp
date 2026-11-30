@@ -1635,6 +1635,282 @@ void t28AuditRegressions()
     }
 }
 
+//==============================================================================
+// T29: regressions for the DSP audit (re-alignment, model conversion, Auto reference, per-callback work)
+
+/** Drives a processor block by block from looping material and measures each callback's CPU time. */
+struct BlockDriver
+{
+    Rig& rig;
+    std::vector<Vec> mic, ref;
+    juce::AudioBuffer<float> buf;
+    juce::MidiBuffer midi;
+    long pos = 0;
+    float micSign = 1.0f;
+
+    BlockDriver (Rig& r, std::vector<Vec> m, std::vector<Vec> k)
+        : rig (r), mic (std::move (m)), ref (std::move (k)), buf (r.mainCh + r.scCh, r.block) {}
+
+    /** Runs `seconds` of audio; returns the CPU time of the most expensive callback (ms). */
+    double run (double seconds)
+    {
+        const int nb = juce::roundToInt (seconds * rig.sr / rig.block);
+        const long len = (long) mic[0].size();
+        double worst = 0.0;
+        for (int b = 0; b < nb; ++b)
+        {
+            for (int i = 0; i < rig.block; ++i)
+            {
+                const size_t s = (size_t) ((pos + i) % len);
+                for (int c = 0; c < rig.mainCh; ++c) buf.setSample (c, i, micSign * mic[(size_t) c][s]);
+                for (int c = 0; c < rig.scCh; ++c)   buf.setSample (rig.mainCh + c, i, ref[(size_t) c][s]);
+            }
+            const double t0 = perf::cpuMs();
+            rig.p->processBlock (buf, midi);
+            worst = juce::jmax (worst, perf::cpuMs() - t0);
+            pos += rig.block;
+        }
+        return worst;
+    }
+};
+
+void t29DspAudit()
+{
+    // (a) Reference mode changed one block after a Lookahead change, while the re-alignment sweep runs (a
+    //     preset writes LOOKAHEAD, then REF_MODE; REF_MODE is automatable). The mono-sum <-> dual mapping
+    //     must not combine a filter that was shifted with one that was not: in Hold that loss is permanent.
+    for (const bool toDual : { true, false })
+    {
+        const double sr = 48000.0;
+        const int n = (int) (sr * 11.0);
+        auto x = sig::pink (n, 401, 0.2f);   // L == R: both topologies can hold the path exactly
+        auto bleed = sig::add (sig::convolve (x, sig::roomPath (sr, 4.1, 0.2, 40.0, -14.0f, 41)),
+                               sig::convolve (x, sig::roomPath (sr, 5.3, 0.2, 40.0, -14.0f, 42)));
+        bleed.resize ((size_t) n);
+        Rig rig (sr, 256, 1, 2);
+        rig.set (ids::residual, 0.0f);
+        rig.set (ids::pathLength, 60.0f);
+        rig.set (ids::refMode, toDual ? 1.0f : 2.0f);
+        auto seg = [&] (int a, int b) { return Vec (bleed.begin() + a, bleed.begin() + b); };
+        auto segX = [&] (int a, int b) { return Vec (x.begin() + a, x.begin() + b); };
+        const int learnN = (int) (sr * 6.0), holdN = (int) (sr * 2.0);
+        rig.run ({ seg (0, learnN) }, { segX (0, learnN), segX (0, learnN) });
+        rig.set (ids::adaptMode, (float) GoboParams::hold);
+        auto o0 = rig.run ({ seg (learnN, learnN + holdN) }, { segX (learnN, learnN + holdN), segX (learnN, learnN + holdN) });
+        const double e0 = erle (o0[0], seg (learnN, learnN + holdN), {}, rig.latency(), sr, 0.5, 2.0);
+        int block = 0;
+        auto o1 = rig.run ({ seg (learnN + holdN, n) }, { segX (learnN + holdN, n), segX (learnN + holdN, n) }, nullptr,
+                          [&] (int)
+                          {
+                              if (block == 0) rig.set (ids::lookahead, 1.0f);                     // 3 -> 1 ms
+                              if (block == 1) rig.set (ids::refMode, toDual ? 2.0f : 1.0f);      // one block later
+                              ++block;
+                          });
+        const double e1 = erle (o1[0], seg (learnN + holdN, n), {}, rig.latency(), sr, 1.0, 3.0);
+        report ("T29", juce::String ("Hold: Reference ") + (toDual ? "Mono sum -> Dual" : "Dual -> Mono sum")
+                    + " during a Lookahead re-alignment keeps the path", e0 > 30.0 && e1 >= e0 - 1.5,
+                "ERLE before " + dB (e0) + ", after " + dB (e1));
+    }
+
+    // (b) Lookahead 10 -> 0 ms in Hold: the window shrinks only after the shift has moved the path's tail
+    //     into it (80 ms model, 75 ms room)
+    {
+        const double sr = 48000.0;
+        const int n = (int) (sr * 13.0);
+        auto ref = sig::pink (n, 402, 0.2f);
+        auto bleed = sig::convolve (ref, sig::roomPath (sr, 3.0, 0.35, 75.0, -14.0f, 43));
+        bleed.resize ((size_t) n);
+        Rig rig (sr, 512, 1, 1);
+        rig.set (ids::residual, 0.0f);
+        rig.set (ids::pathLength, 80.0f);
+        rig.set (ids::lookahead, 3.0f);   // 10 ms
+        auto seg = [] (const Vec& v, int a, int b) { return Vec (v.begin() + a, v.begin() + b); };
+        const int learnN = (int) (sr * 8.0), holdN = (int) (sr * 2.0);
+        rig.run ({ seg (bleed, 0, learnN) }, { seg (ref, 0, learnN) });
+        rig.set (ids::adaptMode, (float) GoboParams::hold);
+        auto o0 = rig.run ({ seg (bleed, learnN, learnN + holdN) }, { seg (ref, learnN, learnN + holdN) });
+        const double e0 = erle (o0[0], seg (bleed, learnN, learnN + holdN), {}, rig.latency(), sr, 0.5, 2.0);
+        rig.set (ids::lookahead, 0.0f);   // 0 ms
+        auto o1 = rig.run ({ seg (bleed, learnN + holdN, n) }, { seg (ref, learnN + holdN, n) });
+        const double e1 = erle (o1[0], seg (bleed, learnN + holdN, n), {}, rig.latency(), sr, 1.0, 3.0);
+        report ("T29", "Hold: Lookahead 10 -> 0 ms keeps the path's tail", e0 > 30.0 && e1 >= e0 - 1.5,
+                "ERLE before " + dB (e0) + ", after " + dB (e1));
+    }
+
+    // (c) A path learned at 44.1 kHz with the default 3 ms lookahead (132.3 samples, rounded to 132) reopened at
+    //     48 kHz (144 samples), and back: the conversion resamples in true-delay time, so the path stays
+    //     aligned to the sample. Fractional-delay taps and a 16 kHz band-limited reference make the path the
+    //     same physical path at both rates.
+    for (const auto& rates : { std::pair<double, double> { 44100.0, 48000.0 }, std::pair<double, double> { 48000.0, 44100.0 } })
+    {
+        auto pathAt = [] (double rate)
+        {
+            Vec h ((size_t) (0.04 * rate), 0.0f);
+            sig::addTap (h, rate, 4.1, 0.25f); sig::addTap (h, rate, 9.37, -0.12f);
+            sig::addTap (h, rate, 17.03, 0.06f); sig::addTap (h, rate, 23.3, 0.03f);
+            return h;
+        };
+        auto refAt = [] (double rate, int n, unsigned seed)
+        {
+            using C = juce::dsp::IIR::Coefficients<float>;
+            juce::dsp::IIR::Filter<float> a (C::makeLowPass (rate, 16000.0)), b (C::makeLowPass (rate, 16000.0));
+            auto v = sig::pink (n, seed, 0.2f);
+            for (auto& s : v) s = b.processSample (a.processSample (s));
+            return v;
+        };
+        Rig rig (rates.first, 512, 1, 1);
+        rig.set (ids::residual, 0.0f);
+        rig.set (ids::pathLength, 40.0f);
+        const auto ref1 = refAt (rates.first, (int) (rates.first * 8.0), 403);
+        auto bl1 = sig::convolve (ref1, pathAt (rates.first));
+        bl1.resize (ref1.size());
+        rig.run ({ bl1 }, { ref1 });
+        rig.set (ids::adaptMode, (float) GoboParams::hold);
+        rig.run ({ Vec ((size_t) 4096, 0.0f) }, { Vec ((size_t) 4096, 0.0f) });
+        rig.sr = rates.second;
+        rig.prepare();
+        rig.p->housekeepingTick();
+        const auto ref2 = refAt (rates.second, (int) rates.second, 404);
+        auto bl2 = sig::convolve (ref2, pathAt (rates.second));
+        bl2.resize (ref2.size());
+        auto out = rig.run ({ bl2 }, { ref2 });
+        const double e = erle (out[0], bl2, {}, rig.latency(), rates.second, 0.1, 0.5);
+        report ("T29", juce::String (rates.first / 1000.0, 1) + " -> " + juce::String (rates.second / 1000.0, 1)
+                    + " kHz at 3 ms lookahead: converted path aligned (ERLE 0.1-0.5 s >= 40 dB)", e >= 40.0, dB (e));
+    }
+
+    // (d) Auto reference with an out-of-phase stereo reference: L = -R reads as coherence 1, yet the mono sum
+    //     cancels. Auto must promote to Dual (and the promoted filters must learn the side path).
+    for (const float mid : { 0.0f, 0.1f })
+    {
+        const double sr = 48000.0;
+        const double secs = 20.0;
+        const int n = (int) (sr * secs);
+        auto m = sig::pink (n, 405, 0.2f), s = sig::pink (n, 406, 0.2f);
+        Vec l ((size_t) n), r ((size_t) n);
+        for (size_t i = 0; i < (size_t) n; ++i) { l[i] = mid * m[i] + s[i]; r[i] = mid * m[i] - s[i]; }
+        auto bleed = sig::add (sig::convolve (l, sig::roomPath (sr, 4.1, 0.25, 60.0, -14.0f, 44)),
+                               sig::convolve (r, sig::roomPath (sr, 5.3, 0.25, 60.0, -14.0f, 45)));
+        bleed.resize ((size_t) n);
+        Rig rig (sr, 512, 1, 2);
+        rig.set (ids::residual, 0.0f);
+        auto out = rig.run ({ bleed }, { l, r });
+        const auto t = latestTelemetry (rig);
+        const double e = erle (out[0], bleed, {}, rig.latency(), sr, secs - 3.0, secs);
+        const double need = mid > 0.0f ? 15.0 : 25.0;
+        report ("T29", mid > 0.0f ? juce::String ("auto: side 20 dB above mid promotes to dual, ERLE >= 15 dB")
+                                  : juce::String ("auto: L = -R reference promotes to dual, ERLE >= 25 dB"),
+                t.refModeInEffect == 1 && e >= need,
+                "C_LR " + juce::String (t.refCoherence, 3) + ", dual " + juce::String (t.refModeInEffect) + ", ERLE " + dB (e));
+    }
+
+    // (e) Hold entry, the Learn lock, model adoption (session reload while playing), re-alignment and the guard
+    //     rollback do whole-model work. It is spread over hops: no callback may run more canceller FFTs than a
+    //     Track callback does (a deterministic work counter, every configuration), and the worst callback around each event
+    //     may not cost much more CPU than the worst Track callback (default configuration, 64-sample blocks).
+    {
+        struct Config { double sr; int mainCh; float pathMs; int refMode; const char* name; };
+        const Config configs[] = { { 48000.0, 1, 80.0f, 1, "mono mic, 80 ms" },  { 96000.0, 1, 80.0f, 1, "mono mic, 80 ms" },
+                                   { 48000.0, 2, 250.0f, 2, "stereo, dual, 250 ms" }, { 96000.0, 2, 250.0f, 2, "stereo, dual, 250 ms" } };
+        const char* eventNames[] = { "Hold entry", "Learn lock", "model adoption", "re-alignment", "guard rollback" };
+        constexpr int numEvents = 5;
+        double worstCpuRatio = 0.0;
+        juce::String cpuDetail;
+        for (const auto& cfg : configs)
+        {
+            const int n = (int) (cfg.sr * 3.0);
+            auto l = sig::pink (n, 407, 0.2f), r = sig::pink (n, 408, 0.2f);
+            auto bl = sig::add (sig::convolve (l, sig::roomPath (cfg.sr, 4.1, 0.35, 60.0, -18.0f, 46)),
+                                sig::convolve (r, sig::roomPath (cfg.sr, 5.3, 0.35, 60.0, -18.0f, 47)));
+            bl.resize ((size_t) n);
+            Rig rig (cfg.sr, 64, cfg.mainCh, 2);
+            rig.set (ids::pathLength, cfg.pathMs);
+            rig.set (ids::refMode, (float) cfg.refMode);
+            rig.set (ids::learnTime, 2.0f);
+            BlockDriver drv (rig, std::vector<Vec> ((size_t) cfg.mainCh, bl), { l, r });
+            auto& eng = rig.p->getEngine();
+            drv.run (3.0);   // converge (and let the guard snapshot become valid)
+
+            // The CPU comparison (default configuration only): the median over repetitions of the worst callback
+            // in equal 0.5 s windows, so a burst of load on a shared machine moves neither side.
+            const bool timeIt = cfg.mainCh == 1;
+            const int reps = timeIt ? (quick ? 5 : 9) : 1;
+            int trackFfts = 0;
+            const int guardBefore = latestTelemetry (rig).guardCount;
+            std::array<int, numEvents> eventFfts {};
+            std::vector<double> trackCpu;
+            std::array<std::vector<double>, numEvents> eventCpu;
+            constexpr double win = 0.5;
+            for (int t = 0; t < reps; ++t)
+            {
+                auto track = [&]
+                {
+                    eng.takeMaxCallbackFfts();
+                    trackCpu.push_back (drv.run (win));
+                    trackFfts = juce::jmax (trackFfts, eng.takeMaxCallbackFfts());
+                };
+                auto event = [&] (int i)
+                {
+                    eventCpu[(size_t) i].push_back (drv.run (win));
+                    eventFfts[(size_t) i] = juce::jmax (eventFfts[(size_t) i], eng.takeMaxCallbackFfts());
+                };
+                track();
+                rig.set (ids::adaptMode, (float) GoboParams::hold);
+                event (0);                                            // the projection pass runs here
+                rig.set (ids::adaptMode, (float) GoboParams::track);
+                drv.run (0.3);
+                track();
+                rig.p->startLearn();
+                drv.run (1.8);
+                event (1);                                            // locks at the 2 s cap (or the plateau), then projects
+                rig.set (ids::adaptMode, (float) GoboParams::track);
+                drv.run (0.3);
+                track();
+                juce::MemoryBlock st;
+                rig.p->getStateInformation (st);
+                rig.p->setStateInformation (st.getData(), (int) st.getSize());   // a session reload while playing
+                event (2);
+                rig.set (ids::lookahead, 1.0f);
+                event (3);
+                rig.set (ids::lookahead, 2.0f);
+                event (3);
+                drv.run (1.1);                                        // the guard snapshot becomes valid again
+                track();
+                drv.micSign = -1.0f;                                  // the bleed flips polarity: rolled back
+                event (4);
+                drv.micSign = 1.0f;
+                drv.run (1.5);
+            }
+            const int rollbacks = latestTelemetry (rig).guardCount - guardBefore;
+            const int worstFfts = *std::max_element (eventFfts.begin(), eventFfts.end());
+            juce::String detail = "Track " + juce::String (trackFfts) + " FFTs/callback;";
+            for (int i = 0; i < numEvents; ++i)
+                detail << " " << eventNames[i] << " " << eventFfts[(size_t) i];
+            detail << " (" << rollbacks << " rollbacks)";
+            report ("T29", juce::String ("model events, ") + cfg.name + " @ " + juce::String (cfg.sr / 1000.0, 0)
+                        + " kHz / 64: no callback runs more FFTs than in Track", worstFfts <= trackFfts && rollbacks > 0, detail);
+
+            if (! timeIt)
+                continue;
+            auto median = [] (std::vector<double> v) { std::sort (v.begin(), v.end()); return v[v.size() / 2]; };
+            const double base = median (trackCpu);
+            double worstEvent = 0.0;
+            for (int i = 0; i < numEvents; ++i)
+            {
+                const double e = median (eventCpu[(size_t) i]);
+                worstEvent = juce::jmax (worstEvent, e);
+                if (std::getenv ("GOBO_T29_VERBOSE") != nullptr)
+                    std::printf ("      %s %.0f kHz: %s %.3f ms (Track %.3f ms)\n", cfg.name, cfg.sr / 1000.0, eventNames[i], e, base);
+            }
+            worstCpuRatio = juce::jmax (worstCpuRatio, worstEvent / juce::jmax (1.0e-6, base));
+            cpuDetail << (cpuDetail.isEmpty() ? "" : "; ") << juce::String (cfg.sr / 1000.0, 0) << "k "
+                      << juce::String (worstEvent, 3) << " vs " << juce::String (base, 3) << " ms";
+        }
+        report ("T29", "model events: worst callback <= 1.5x a Track callback (CPU, mono mic)", worstCpuRatio <= 1.5 * perf::gateScale(),
+                juce::String (worstCpuRatio, 2) + "x; " + cpuDetail + perf::gateNote());
+    }
+}
+
 void t23AnalyzeMode()
 {
     const double sr = 48000.0;
@@ -1983,7 +2259,7 @@ int main (int argc, char** argv)
         { "T14 realtime safety", t14RealtimeSafety }, { "T15 state recall", t15StateRecall }, { "T15b param recall", t15bParamRecall }, { "T15c presets", t15cPresets },
         { "T19 nonlinear", t19Nonlinear },       { "T20 moving path", t20MovingPath },
         { "T21 auto reference", t21AutoRef },    { "T22 offset finder", t22OffsetFinder }, { "T27 review regressions", t27Regressions },
-        { "T28 audit regressions", t28AuditRegressions },
+        { "T28 audit regressions", t28AuditRegressions }, { "T29 DSP audit regressions", t29DspAudit },
         { "T22b auto offset", t22bAutoOffset }, { "T23 analyze", t23AnalyzeMode },        { "T24 correlated double talk", t24CorrelatedDoubleTalk },
         { "T25 identities", t25Identities },
         { "T17 performance", t17Performance },   { "T18 baselines", t18Baselines },

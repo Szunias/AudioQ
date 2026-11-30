@@ -3,6 +3,7 @@
 #include <juce_dsp/juce_dsp.h>
 #include "RealFFT.h"
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -35,7 +36,10 @@
     and only the reference sounds, and collapses by itself when the local source
     dominates, which is what makes it robust to double talk.
 
-    Memory is allocated in prepare(); everything else is real-time safe.
+    Memory is allocated in prepare(); everything else is real-time safe. Work per
+    hop is bounded: whole-model passes (the causal projection on Hold entry and at
+    the Learn lock, the IR readout of a restored model) are spread over the next
+    hops at the gradient constraint's rate instead of running in one callback.
 */
 class BleedCanceller
 {
@@ -43,6 +47,7 @@ public:
     static constexpr int kMaxMain = 2;
     static constexpr int kFilters = 2;      // per main channel
     static constexpr int kFdls    = 3;      // L (or mono SC), R, (L+R)/2
+    static constexpr int kConstraintsPerHop = 2;   // partitions per used filter and hop (gradient constraint, full passes)
 
     enum class Topology : int { monoSc = 0, monoSum, dual };
 
@@ -59,9 +64,11 @@ public:
         bool  refActive        = true;    // reference above the gate this hop
         float psiInflate       = 1.0f;    // guard: temporarily distrust the error
         float leakage          = 0.0f;    // W <- (1 - leakage) W per hop (dual regularisation)
+        bool  allowFullPass    = true;    // false: a pending full pass waits (the engine is re-aligning the path)
     };
 
     static constexpr float kInitialP   = 0.5f;
+    static constexpr float kPromotedP  = kInitialP * 0.02f;   // uncertainty floor of filters promoted mono-sum -> dual (a restored path's)
     static constexpr float kSanityPow2 = 251.0f;   // per-bin path energy <= +24 dB
 
     BleedCanceller() = default;
@@ -119,6 +126,26 @@ public:
         for (int c = 0; c < kMaxMain; ++c)
             for (int f = 0; f < kFilters; ++f)
                 resetFilter (filt[(size_t) c][(size_t) f]);
+        passHops = 0;
+        passWriteBack = false;
+    }
+
+    /** Clears the learned path of every filter but keeps the signal history (model adoption). Only the
+        active window is touched (W past it is always zero), so the work scales with the model in use;
+        the caller sets the uncertainty of the filters it loads. */
+    void resetModel() noexcept
+    {
+        const long n = (long) Pactive * (long) K, nt = (long) Pactive * (long) B;
+        for (auto& row : filt)
+            for (auto& f : row)
+            {
+                std::fill (f.Wre.begin(), f.Wre.begin() + n, 0.0f);
+                std::fill (f.Wim.begin(), f.Wim.begin() + n, 0.0f);
+                std::fill (f.P.begin(), f.P.begin() + n, kInitialP);
+                std::fill (f.irTaps.begin(), f.irTaps.begin() + nt, 0.0f);
+            }
+        passHops = 0;
+        passWriteBack = false;
     }
 
     /** Clears signal history (delay lines, PSD trackers) but keeps the learned path. */
@@ -161,11 +188,15 @@ public:
         if (cur == Topology::monoSum && t == Topology::dual)
         {
             // x = (L + R)/2:  W_mono * x == (W_mono/2) * L + (W_mono/2) * R
+            // The output stays continuous, but the mono-sum filter only ever saw the mid (L + R): the side
+            // (L - R) path is unobserved, so the dual filters must not inherit a certainty about it. When
+            // the sum cancelled (L = -R, the case Auto promotes for) P has decayed to the prior floor, and
+            // a filter that "knows" it is right reads its whole error as local source and never learns.
             for (size_t i = 0; i < n; ++i)
             {
                 f0.Wre[i] *= 0.5f; f0.Wim[i] *= 0.5f;
                 f1.Wre[i] = f0.Wre[i]; f1.Wim[i] = f0.Wim[i];
-                f1.P[i] = f0.P[i];
+                f0.P[i] = f1.P[i] = juce::jmax (f0.P[i], kPromotedP);
             }
             std::copy (f0.irTaps.begin(), f0.irTaps.end(), f1.irTaps.begin());
             for (auto& v : f0.irTaps) v *= 0.5f;
@@ -189,6 +220,13 @@ public:
         cur = t;
     }
 
+    /** Sets the topology of main channel c without mapping anything: only for a model being loaded into
+        filters that resetModel() has just cleared. */
+    void assignTopology (int c, Topology t) noexcept
+    {
+        if (c >= 0 && c < kMaxMain) topo[(size_t) c] = t;
+    }
+
     Topology getTopology (int c) const noexcept { return topo[(size_t) c]; }
     int numFiltersFor (int c) const noexcept    { return topo[(size_t) c] == Topology::dual ? 2 : 1; }
 
@@ -209,6 +247,8 @@ public:
                         std::fill (f.irTaps.begin() + (long) ((size_t) q * (size_t) B), f.irTaps.begin() + (long) ((size_t) (q + 1) * (size_t) B), 0.0f);
                     }
         }
+        if (p != Pactive && passHops > 0)
+            passHops = passLength (p);   // the cursor wraps differently now: start the pass over
         Pactive = p;
         constraintCursor %= Pactive;
     }
@@ -248,7 +288,7 @@ public:
             std::copy (src, src + B, w + B);
             std::copy (src, src + B, refHist[(size_t) d].begin());
             std::fill (w + M, w + 2 * M, 0.0f);
-            fft->forward (w);
+            fwd (w);
 
             float* xr = Xre[(size_t) d].data() + o;
             float* xi = Xim[(size_t) d].data() + o;
@@ -277,9 +317,71 @@ public:
         for (int c = 0; c < numMain; ++c)
             processChannel (c, mic[c], yhat[c], err[c], s);
 
-        if (s.adapt && s.refActive)
+        // The gradient constraint ran on kConstraintsPerHop partitions of every used filter (adapting
+        // hops). On the other hops a pending full pass gets the same budget at the same cursor; an
+        // adapting hop serves the pass as well (its constraint projects and refreshes those partitions).
+        const bool constrained = s.adapt && s.refActive;
+        if (constrained || (passHops > 0 && s.allowFullPass))
+        {
+            if (! constrained)
+                for (int c = 0; c < numMain; ++c)
+                    for (int f = 0; f < numFiltersFor (c); ++f)
+                        for (int i = 0; i < kConstraintsPerHop && i < Pactive; ++i)
+                            constrainPartition (filt[(size_t) c][(size_t) f], (constraintCursor + i) % Pactive, passWriteBack, 0);
             constraintCursor = (constraintCursor + kConstraintsPerHop) % juce::jmax (1, Pactive);
+            if (passHops > 0 && --passHops == 0)
+                passWriteBack = false;
+        }
     }
+
+    //==============================================================================
+    /** Schedules a pass over every partition of the used filters, spread over the next
+        ceil(Pactive / kConstraintsPerHop) hops (never all of it in one callback).
+        writeBack = true projects each partition onto its B causal taps (Hold entry, Learn lock: canonical
+        coefficients for an exact recall); false only recomputes the IR readout (a restored model). A
+        projection that is already pending stays a projection. */
+    void requestFullPass (bool writeBack) noexcept
+    {
+        passWriteBack = writeBack || (passHops > 0 && passWriteBack);
+        passHops = passLength (Pactive);
+    }
+
+    bool isFullPassPending() const noexcept   { return passHops > 0; }
+    bool isProjectionPending() const noexcept { return passHops > 0 && passWriteBack; }
+
+    /** Filters in use: numFiltersFor (c) for each main channel. */
+    int usedFilterCount() const noexcept
+    {
+        int n = 0;
+        for (int c = 0; c < numMain; ++c) n += numFiltersFor (c);
+        return n;
+    }
+
+    /** Recomputes the IR taps of one partition from W (one inverse FFT, no write-back). */
+    void refreshPartition (int c, int f, int p) noexcept
+    {
+        constrainPartition (filt[(size_t) c][(size_t) f], p, false, 0);
+    }
+
+    /** Sets partition p of filter (c, f) to the B taps given (IR readout and W, one forward FFT). */
+    void setPartitionTaps (int c, int f, int p, const float* taps) noexcept
+    {
+        auto& fl = filt[(size_t) c][(size_t) f];
+        float* w = work.data();
+        std::copy (taps, taps + B, fl.irTaps.begin() + (long) ((size_t) p * (size_t) B));
+        std::copy (taps, taps + B, w);
+        std::fill (w + B, w + 2 * M, 0.0f);
+        fwd (w);
+        const size_t o = (size_t) p * (size_t) K;
+        for (int k = 0; k < K; ++k)
+        {
+            fl.Wre[o + (size_t) k] = w[2 * k];
+            fl.Wim[o + (size_t) k] = w[2 * k + 1];
+        }
+    }
+
+    /** Number of FFTs this canceller has run (work counter for the per-callback budget checks). */
+    uint64_t getFftCount() const noexcept { return fftCount; }
 
     //==============================================================================
     struct Filter
@@ -312,62 +414,55 @@ public:
 
     using Snapshot = std::array<std::array<Filter, kFilters>, kMaxMain>;
 
-    /** Copies all coefficients (not covariance) into dst (same dimensions). RT-safe. */
+    /** Copies the coefficients (not covariance) of the used filters' active partitions into dst (same
+        dimensions). RT-safe; the work scales with the model in use, not with the largest one. Partitions
+        past the active window are always zero, so a snapshot is valid only for the window and topology
+        it was taken with (the engine drops it when either changes). */
     void copyCoefficientsTo (Snapshot& dst) const noexcept
     {
-        for (int c = 0; c < kMaxMain; ++c)
-            for (int f = 0; f < kFilters; ++f)
+        const long n = (long) Pactive * (long) K;
+        for (int c = 0; c < numMain; ++c)
+            for (int f = 0; f < numFiltersFor (c); ++f)
             {
                 const auto& a = filt[(size_t) c][(size_t) f];
                 auto& b = dst[(size_t) c][(size_t) f];
-                std::copy (a.Wre.begin(), a.Wre.end(), b.Wre.begin());
-                std::copy (a.Wim.begin(), a.Wim.end(), b.Wim.begin());
+                std::copy (a.Wre.begin(), a.Wre.begin() + n, b.Wre.begin());
+                std::copy (a.Wim.begin(), a.Wim.begin() + n, b.Wim.begin());
             }
     }
 
+    /** Restores a snapshot taken with the current window and topology (see copyCoefficientsTo). */
     void restoreCoefficientsFrom (const Snapshot& src, float p) noexcept
     {
-        for (int c = 0; c < kMaxMain; ++c)
-            for (int f = 0; f < kFilters; ++f)
+        const long n = (long) Pactive * (long) K;
+        for (int c = 0; c < numMain; ++c)
+            for (int f = 0; f < numFiltersFor (c); ++f)
             {
                 const auto& a = src[(size_t) c][(size_t) f];
                 auto& b = filt[(size_t) c][(size_t) f];
-                std::copy (a.Wre.begin(), a.Wre.end(), b.Wre.begin());
-                std::copy (a.Wim.begin(), a.Wim.end(), b.Wim.begin());
-                std::fill (b.P.begin(), b.P.end(), p);
+                std::copy (a.Wre.begin(), a.Wre.begin() + n, b.Wre.begin());
+                std::copy (a.Wim.begin(), a.Wim.begin() + n, b.Wim.begin());
+                std::fill (b.P.begin(), b.P.begin() + n, p);
             }
-        refreshImpulseResponses();
+        requestFullPass (false);   // IR readout of the restored path, over the next hops
     }
 
-    /** Zeroes the path but keeps a small uncertainty (guard fallback). */
+    /** Zeroes the path of the used filters but keeps a small uncertainty (guard fallback). Partitions past
+        the active window are zero already, and unused filters never reach the output. */
     void clearCoefficients (float p) noexcept
     {
-        for (auto& row : filt)
-            for (auto& f : row)
+        const long n = (long) Pactive * (long) K;
+        for (int c = 0; c < numMain; ++c)
+            for (int fi = 0; fi < numFiltersFor (c); ++fi)
             {
-                std::fill (f.Wre.begin(), f.Wre.end(), 0.0f);
-                std::fill (f.Wim.begin(), f.Wim.end(), 0.0f);
-                std::fill (f.P.begin(), f.P.end(), p);
-                std::fill (f.irTaps.begin(), f.irTaps.end(), 0.0f);
+                auto& f = filt[(size_t) c][(size_t) fi];
+                std::fill (f.Wre.begin(), f.Wre.begin() + n, 0.0f);
+                std::fill (f.Wim.begin(), f.Wim.begin() + n, 0.0f);
+                std::fill (f.P.begin(), f.P.begin() + n, p);
+                std::fill (f.irTaps.begin(), f.irTaps.begin() + (long) Pactive * (long) B, 0.0f);
             }
-    }
-
-    /** Fully constrains every active partition and refreshes all IR taps. */
-    void constrainAll() noexcept
-    {
-        for (int c = 0; c < kMaxMain; ++c)
-            for (int f = 0; f < kFilters; ++f)
-                for (int p = 0; p < Pactive; ++p)
-                    constrainPartition (filt[(size_t) c][(size_t) f], p, true, 0);
-    }
-
-    /** Recomputes every partition's IR taps from W (no write-back). */
-    void refreshImpulseResponses() noexcept
-    {
-        for (int c = 0; c < kMaxMain; ++c)
-            for (int f = 0; f < kFilters; ++f)
-                for (int p = 0; p < Pactive; ++p)
-                    constrainPartition (filt[(size_t) c][(size_t) f], p, false, 0);
+        passHops = 0;
+        passWriteBack = false;
     }
 
     /** True if every coefficient of the used filters is finite. */
@@ -387,9 +482,12 @@ public:
     }
 
 private:
-    static constexpr int kConstraintsPerHop = 2;
-
     int slot (int p) const noexcept { return (head - p + Pmax) % Pmax; }
+
+    static int passLength (int partitions) noexcept { return (partitions + kConstraintsPerHop - 1) / kConstraintsPerHop; }
+
+    void fwd (float* w) noexcept { ++fftCount; fft->forward (w); }
+    void inv (float* w) noexcept { ++fftCount; fft->inverse (w); }
 
     int fdlFor (int c, int f) const noexcept
     {
@@ -422,7 +520,7 @@ private:
             w[2 * k + 1] = f.Wim[o + (size_t) k];
         }
         std::fill (w + 2 * K, w + 2 * M, 0.0f);
-        fft->inverse (w);
+        inv (w);
 
         const int first = p * B;
         for (int i = 0; i < B && first + i < zeroBelow; ++i)
@@ -434,7 +532,7 @@ private:
             return;
 
         std::fill (w + B, w + 2 * M, 0.0f);
-        fft->forward (w);
+        fwd (w);
         for (int k = 0; k < K; ++k)
         {
             f.Wre[o + (size_t) k] = w[2 * k];
@@ -494,7 +592,7 @@ private:
             w[2 * k + 1] = Yim[(size_t) k];
         }
         std::fill (w + 2 * K, w + 2 * M, 0.0f);
-        fft->inverse (w);
+        inv (w);
 
         for (int i = 0; i < B; ++i)
         {
@@ -506,7 +604,7 @@ private:
         std::fill (w, w + B, 0.0f);
         std::copy (yOut, yOut + B, w + B);
         std::fill (w + M, w + 2 * M, 0.0f);
-        fft->forward (w);
+        fwd (w);
         for (int k = 0; k < K; ++k)
         {
             const float y2 = w[2 * k] * w[2 * k] + w[2 * k + 1] * w[2 * k + 1];
@@ -521,7 +619,7 @@ private:
         std::fill (w, w + B, 0.0f);
         std::copy (eOut, eOut + B, w + B);
         std::fill (w + M, w + 2 * M, 0.0f);
-        fft->forward (w);
+        fwd (w);
         for (int k = 0; k < K; ++k)
         {
             Ere[(size_t) k] = w[2 * k];
@@ -652,6 +750,9 @@ private:
     std::unique_ptr<RealFFT> fft;
     int B = 256, M = 512, K = 257, Pmax = 1, Pactive = 1, numMain = 1;
     int head = 0, constraintCursor = 0;
+    int passHops = 0;              // hops of a pending full pass still to run
+    bool passWriteBack = false;    // that pass projects (true) or only refreshes the IR readout
+    uint64_t fftCount = 0;
 
     std::array<std::vector<float>, kFdls> Xre, Xim, Xpow;
     std::array<std::vector<float>, 2> refHist;

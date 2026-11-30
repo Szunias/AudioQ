@@ -95,6 +95,10 @@ public:
         return juce::jlimit (128, 1024, juce::nextPowerOfTwo (juce::jmax (1, target - target / 3)));
     }
 
+    /** Lookahead and reference offset in whole samples at rate sr, as the signal path applies them. */
+    static int lookaheadSamples (int idx, double sr) noexcept { return juce::roundToInt (GoboParams::lookaheadMs (idx) * 0.001 * sr); }
+    static int refOffsetSamples (float ms, double sr) noexcept { return juce::roundToInt (juce::jlimit (0.0f, kMaxRefOffsetMs, ms) * 0.001 * sr); }
+
     static int latencyFor (double sr) noexcept
     {
         return kOverlap * hopForRate (sr) + (int) std::ceil (kMaxLookaheadMs * 0.001 * sr);
@@ -113,6 +117,11 @@ public:
     const BandLayout& getBandLayout() const noexcept { return layout; }
     float getBandLocalRatio (int b) const noexcept { return bandLocalRatio[(size_t) b]; }
     const BleedCanceller& getCanceller() const noexcept { return canceller; }
+
+    /** Test hook (call between process() calls): the most canceller FFTs any single process() call has run
+        since the previous call, then starts over. Whole-model work must never land in one callback. */
+    int takeMaxCallbackFfts() noexcept { const int m = maxCallbackFfts; maxCallbackFfts = 0; return m; }
+    bool isRealigning() const noexcept { return realignActive; }
 
     //==============================================================================
     void prepare (double sr, int maxBlockSize, int numMainChannels)
@@ -155,7 +164,6 @@ public:
             modelEpoch.fetch_add (1);
         }
         shiftTemp.assign ((size_t) maxPartitions * (size_t) B, 0.0f);
-        cancFftObj = std::make_unique<RealFFT> (juce::roundToInt (std::log2 (2.0 * B)));
 
         fft = std::make_unique<RealFFT> (juce::roundToInt (std::log2 ((double) N)));
         window.assign ((size_t) N, 0.0f);
@@ -319,6 +327,7 @@ public:
     /** Processes one block in place. key may be nullptr / 0 channels (no sidechain). */
     void process (float* const* main, int numMainCh, const float* const* key, int numKeyCh, int numSamples) noexcept
     {
+        const uint64_t fftsAtStart = canceller.getFftCount();
         const int nm = juce::jmin (numMainCh, numMain);
         const int nk = key != nullptr ? juce::jmin (numKeyCh, 2) : 0;
         refConnected = nk > 0;
@@ -327,8 +336,8 @@ public:
         applyPendingModel();
         applyStructuralParams (nk);
 
-        const int la = juce::roundToInt (GoboParams::lookaheadMs (params.lookaheadIdx) * 0.001 * sampleRate);
-        const int off = juce::roundToInt (juce::jlimit (0.0f, kMaxRefOffsetMs, params.refOffsetMs) * 0.001 * sampleRate);
+        const int la = lookaheadSamples (params.lookaheadIdx, sampleRate);
+        const int off = refOffsetSamples (params.refOffsetMs, sampleRate);
         const int keyDelaySamples = juce::jmax (0, maxLookahead - la + off);
         const int mask = N - 1;
         const int mMask = micDelayCap - 1, kMask = keyDelayCap - 1;
@@ -395,6 +404,7 @@ public:
                 runHop();
             }
         }
+        maxCallbackFfts = juce::jmax (maxCallbackFfts, (int) (canceller.getFftCount() - fftsAtStart));
     }
 
     //==============================================================================
@@ -495,7 +505,9 @@ public:
         Each filter's partitioned frequency-domain coefficients are turned back into an impulse
         response, resampled with a windowed-sinc kernel (band-limited to the lower of the two
         Nyquist rates, unity DC gain), re-partitioned for the new hop and transformed again.
-        The reference offset is rescaled; the lookahead index is rate-independent. */
+        The resampling runs in true-delay time, so the sub-sample rounding of the lookahead and the
+        offset at either rate does not misalign the path. The reference offset is rescaled; the
+        lookahead index is rate-independent. */
     static bool convertModelBlob (const juce::MemoryBlock& blob, double newRate, juce::MemoryBlock& out)
     {
         juce::MemoryInputStream in (blob.getData(), blob.getSize(), false);
@@ -523,6 +535,15 @@ public:
         const int p2 = juce::jmax (1, (len2 + b2 - 1) / b2);
         const size_t n1 = (size_t) p1 * (size_t) (b1 + 1), n2 = (size_t) p2 * (size_t) (b2 + 1);
 
+        // Tap n of a filter answers the true delay (n - lookahead + offset) / rate, where the lookahead and
+        // the offset are the whole-sample values the signal path applies at that rate. They round
+        // differently at the two rates (3 ms is 132.3 samples at 44.1 kHz, 144 at 48 kHz), so resample in
+        // true-delay time, not tap time: the old filter's tap t sits at t / sr1 - shift1, the new tap n at
+        // (n - la2 + off2) / sr2, i.e. at old-tap time tn = (n - la2 + off2) / sr2 + shift1.
+        const int off2 = juce::roundToInt (off1 * ratio);
+        const double shift1 = (lookaheadSamples (laIdx, sr1) - off1) / sr1;
+        const int la2 = lookaheadSamples (laIdx, newRate);
+
         juce::MemoryOutputStream os (out, false);
         os.writeInt (kModelMagic);
         os.writeInt (2);
@@ -531,7 +552,7 @@ public:
         os.writeDouble (newRate);
         os.writeInt (key);
         os.writeInt (laIdx);
-        os.writeInt (juce::roundToInt (off1 * ratio));
+        os.writeInt (off2);
 
         juce::dsp::FFT f1 (juce::roundToInt (std::log2 (2.0 * b1))), f2 (juce::roundToInt (std::log2 (2.0 * b2)));
         std::vector<float> re ((size_t) n1), im ((size_t) n1), w1 ((size_t) b1 * 4), w2 ((size_t) b2 * 4);
@@ -558,13 +579,13 @@ public:
                 for (int t = 0; t < b1; ++t) h1[(size_t) (p * b1 + t)] = w1[(size_t) t];
             }
 
-            // 2. band-limited resampling: h2[n] = sum_t h1[t] g(n / sr2 - t / sr1),
+            // 2. band-limited resampling: h2[n] = sum_t h1[t] g(tn - t / sr1),
             //    g(tau) = (fmin / sr2) * sinc(2 fmin tau) * window
             std::fill (h2.begin(), h2.end(), 0.0);
             const double gain = 2.0 * fmin / newRate;
             for (int n = 0; n < len2; ++n)
             {
-                const double tn = n / newRate;
+                const double tn = (n - la2 + off2) / newRate + shift1;
                 const int t0 = juce::jmax (0, (int) std::floor ((tn - support) * sr1));
                 const int t1 = juce::jmin (len1 - 1, (int) std::ceil ((tn + support) * sr1));
                 double acc = 0.0;
@@ -690,6 +711,7 @@ private:
         cohLL = cohRR = 0.0;
         cohLR_re = cohLR_im = 0.0;
         coherence = 1.0f;
+        midShare = 1.0f;
         lastRefActive = false;
     }
 
@@ -703,13 +725,17 @@ private:
         return autoDual ? 2 : 1;
     }
 
+    static BleedCanceller::Topology topologyFor (int key) noexcept
+    {
+        return key == 0 ? BleedCanceller::Topology::monoSc
+             : key == 1 ? BleedCanceller::Topology::monoSum
+                        : BleedCanceller::Topology::dual;
+    }
+
     void applyTopology (int key) noexcept
     {
-        const auto t = key == 0 ? BleedCanceller::Topology::monoSc
-                     : key == 1 ? BleedCanceller::Topology::monoSum
-                                : BleedCanceller::Topology::dual;
         for (int c = 0; c < BleedCanceller::kMaxMain; ++c)
-            canceller.setTopology (c, t);
+            canceller.setTopology (c, topologyFor (key));
     }
 
     /** Lookahead, routing, path length and focus. Called at block start (audio thread). */
@@ -719,12 +745,16 @@ private:
         if (nk > 0)
         {
             const int key = topologyKeyFor (nk);
-            if (key != appliedTopologyKey)
+            // A topology change waits for a running re-alignment: the mono-sum <-> dual mapping must
+            // never combine a filter that has been shifted with one that has not (or copy a shifted
+            // filter into one that still carries the pending shift). The sweep takes a few hops.
+            if (key != appliedTopologyKey && ! realignActive)
             {
                 const bool exact = (appliedTopologyKey == 1 && key == 2) || (appliedTopologyKey == 2 && key == 1);
                 applyTopology (key);
                 appliedTopologyKey = key;
                 snapshotValid = false;
+                learnRefValid = false;
                 if (! exact) modelEpoch.fetch_add (1);
             }
         }
@@ -735,8 +765,8 @@ private:
         }
 
         // Re-alignment: a lookahead / ref offset change shifts the learned path, it does not discard it
-        const int la  = juce::roundToInt (GoboParams::lookaheadMs (params.lookaheadIdx) * 0.001 * sampleRate);
-        const int off = juce::roundToInt (juce::jlimit (0.0f, kMaxRefOffsetMs, params.refOffsetMs) * 0.001 * sampleRate);
+        const int la  = lookaheadSamples (params.lookaheadIdx, sampleRate);
+        const int off = refOffsetSamples (params.refOffsetMs, sampleRate);
         if (appliedLookaheadIdx < 0)
         {
             appliedLookaheadIdx = params.lookaheadIdx;
@@ -754,13 +784,25 @@ private:
                 // Each filter carries its own pending shift: a change that arrives while a sweep is
                 // running adds only the new delta to filters that were already moved.
                 for (auto& sh : pendingShift) sh += delta;
-                realignRemaining = 4;   // one filter per hop
+                realignActive = true;   // realignStep(): a bounded share of the work per hop
                 snapshotValid = false;
             }
         }
 
         const double pathSec = (juce::jlimit (10.0f, kMaxPathMs, params.pathMs) + GoboParams::lookaheadMs (params.lookaheadIdx)) * 0.001;
-        canceller.setActivePartitions ((int) std::ceil (pathSec * sampleRate / B));
+        int partitions = (int) std::ceil (pathSec * sampleRate / B);
+        // A shorter window waits for the re-alignment: when Lookahead goes down, the shift that moves the
+        // path earlier runs over the next hops, and the tail it moves into the new window must not be
+        // cut off before it gets there. The window may grow at once (the new partitions are empty).
+        if (realignActive)
+            partitions = juce::jmax (partitions, canceller.getActivePartitions());
+        const int partitionsBefore = canceller.getActivePartitions();
+        canceller.setActivePartitions (partitions);
+        if (canceller.getActivePartitions() != partitionsBefore)
+        {
+            snapshotValid = false;   // snapshots cover the active window only (copyCoefficientsTo)
+            learnRefValid = false;
+        }
 
         if (! juce::exactlyEqual (params.focusLowHz, lastFocusLo) || ! juce::exactlyEqual (params.focusHighHz, lastFocusHi))
         {
@@ -809,14 +851,17 @@ private:
             return;
         }
 
-        canceller.reset();
+        // Clear the path, not the signal history (the reference delay lines stay valid), and only over the
+        // window in use: adopting a model must not cost the callback more than a hop does.
+        canceller.resetModel();
         clearRealign();   // the restored filters are aligned to the blob's own lookahead / offset
-        applyTopology (key);
+        for (int c = 0; c < BleedCanceller::kMaxMain; ++c)
+            canceller.assignTopology (c, topologyFor (key));   // every filter is empty: nothing to map
         appliedTopologyKey = key;
         autoDual = key == 2;   // Auto mode resumes in the topology the path was learned in
         autoTimer = autoDwell = 0.0f;
         appliedLookaheadIdx = laIdx;
-        appliedLa = juce::roundToInt (GoboParams::lookaheadMs (laIdx) * 0.001 * sampleRate);
+        appliedLa = lookaheadSamples (laIdx, sampleRate);
         appliedRefOffset = off;
         canceller.setActivePartitions (P);
 
@@ -836,10 +881,12 @@ private:
                 std::fill (fl.P.begin(), fl.P.end(), BleedCanceller::kInitialP * 0.02f);
             }
 
-        canceller.refreshImpulseResponses();
         if (! canceller.coefficientsFinite())
             canceller.reset();
+        else
+            canceller.requestFullPass (false);   // IR readout over the next hops, not all in this callback
         snapshotValid = false;
+        learnRefValid = false;
         modelStep = 0;
         modelEpoch.fetch_add (1);
         convergedSec = 1.0f;   // a restored path is trusted
@@ -863,6 +910,14 @@ private:
     /** Copies one filter per hop into the outgoing model snapshot. */
     void publishModelStep() noexcept
     {
+        if (realignActive || canceller.isProjectionPending())
+        {
+            // Half shifted or half projected: consumers keep the last consistent snapshot (the sweep's
+            // end bumps the epoch; the projection only makes the frozen path canonical).
+            modelStep = 0;
+            return;
+        }
+
         auto& m = modelOut.back();
         const int P = canceller.getActivePartitions();
         if (modelStep == 0)
@@ -922,6 +977,7 @@ private:
         if (resetRequest.exchange (false))
         {
             canceller.reset();
+            clearRealign();   // nothing left to shift (and a half-shifted filter must not be written back)
             modelEpoch.fetch_add (1);
             snapshotValid = false;
             learnElapsed = 0.0f;
@@ -941,10 +997,12 @@ private:
                 plateauChecks = 0;
                 learnComplete.store (false);
                 learnRefValid = false;
+                plateauCursor = 0;
+                plateauDiff = plateauEnergy = 0.0;
                 learnGen = learnRequestedGen.load();
             }
             if (params.mode == GoboParams::hold)
-                canceller.constrainAll();   // canonical coefficients for an exact recall
+                canceller.requestFullPass (true);   // canonical coefficients for an exact recall (over the next hops)
             lastMode = params.mode;
         }
 
@@ -952,29 +1010,10 @@ private:
         const bool learning = params.mode == GoboParams::learn && ! learnComplete.load();
         const bool holding  = params.mode == GoboParams::hold || (params.mode == GoboParams::learn && learnComplete.load());
 
-        // Path re-alignment in progress: shift one filter per hop, adaptation frozen
-        const bool realigning = realignRemaining > 0;
+        // Path re-alignment in progress: a bounded part of the shift per hop, adaptation frozen
+        const bool realigning = realignActive;
         if (realigning)
-        {
-            const int idx = 4 - realignRemaining;
-            const int c = idx / 2, f = idx % 2;
-            const int shift = pendingShift[(size_t) idx];
-            pendingShift[(size_t) idx] = 0;
-            if (shift != 0 && c < numMain && f < canceller.numFiltersFor (c))
-            {
-                shiftFilter (c, f, shift);
-                largestShift = juce::jmax (largestShift, std::abs (shift));
-            }
-            if (--realignRemaining == 0)
-            {
-                // a large shift moves (part of) the path out of the window: re-open the
-                // uncertainty so the model re-settles quickly around its new alignment
-                if (largestShift > B)
-                    canceller.reopenUncertainty();
-                largestShift = 0;
-                modelEpoch.fetch_add (1);
-            }
-        }
+            realignStep();
 
         // Canceller
         BleedCanceller::Settings s;
@@ -990,6 +1029,7 @@ private:
         s.zeroTapsBelow  = params.source == GoboParams::closeMic ? appliedLa : 0;
         s.psiInflate     = inflateHops > 0 ? 4.0f : 1.0f;
         s.leakage        = (key == 2 && coherence > 0.85f) ? 2.0e-4f : 0.0f;
+        s.allowFullPass  = ! realigning;   // one whole-model job at a time
         s.muScale.fill (nullptr);
         if (params.source == GoboParams::closeMic && confidence > 0.5f)
         {
@@ -1015,6 +1055,7 @@ private:
         if (! canceller.coefficientsFinite())
         {
             canceller.clearCoefficients (BleedCanceller::kInitialP);
+            clearRealign();
             modelEpoch.fetch_add (1);
             snapshotValid = false;
             for (int c = 0; c < numMain; ++c)
@@ -1050,8 +1091,10 @@ private:
                 }
                 else
                 {
+                    // (no snapshot is taken during a re-alignment, so a valid one is aligned already)
                     if (snapshotValid) canceller.restoreCoefficientsFrom (snapshot, BleedCanceller::kInitialP * 0.1f);
                     else               canceller.clearCoefficients (BleedCanceller::kInitialP * 0.1f);
+                    clearRealign();
                     modelEpoch.fetch_add (1);
                     guardOverHops = 0;
                     guardErr = guardMic;
@@ -1081,10 +1124,13 @@ private:
         }
 
         const float erleNow = (float) (guardErr > 1.0e-20 ? 10.0 * std::log10 (guardMic / guardErr) : 0.0);
-        if (++snapshotTimer * hopSec >= 0.5f)
+        ++snapshotTimer;
+        if (learning)
+            plateauSweepStep (hopSec);
+        if (snapshotTimer * hopSec >= 0.5f)
         {
             snapshotTimer = 0;
-            if (erleNow > 6.0f && ! holding && refActive && guardQuietHops * hopSec > 1.0f)
+            if (erleNow > 6.0f && ! holding && ! realignActive && refActive && guardQuietHops * hopSec > 1.0f)
             {
                 canceller.copyCoefficientsTo (snapshot);
                 snapshotValid = true;
@@ -1093,6 +1139,8 @@ private:
             // Learn plateau detection (every 0.5 s of adapting time: bypass / realign pause it)
             if (learning && refActive && s.adapt)
                 checkLearnPlateau();
+            plateauCursor = 0;   // the next period's sweep
+            plateauDiff = plateauEnergy = 0.0;
         }
 
         if (learning && refActive && s.adapt)
@@ -1111,6 +1159,7 @@ private:
         updateLateTail (refActive);
         publishModelStep();
 
+
         // Feed the post stage
         const int mask = N - 1;
         const int base = (writePos - B) & mask;
@@ -1126,36 +1175,54 @@ private:
 
     void lockLearn() noexcept
     {
-        canceller.constrainAll();
+        canceller.requestFullPass (true);   // the projection runs over the next (holding) hops
         learnCompletedGen.store (learnGen);
         learnComplete.store (true);
         learnLockCount.fetch_add (1);
     }
 
-    void checkLearnPlateau() noexcept
+    /** Learn plateau, coefficient part: the change of every partition since its visit one period (0.5 s)
+        earlier, accumulated a few partitions per hop in the last hops before each check instead of over the
+        whole model in the check's callback. Each partition is visited at the same offset in every period. */
+    void plateauSweepStep (float hopSec) noexcept
     {
-        // relative coefficient change over 0.5 s and ERLE stability over 1.5 s
-        double diff = 0.0, energy = 0.0;
+        const int P = canceller.getActivePartitions();
+        const int per = BleedCanceller::kConstraintsPerHop;
+        const int sweepHops = (P + per - 1) / per;
+        const int periodHops = (int) std::ceil (0.5f / hopSec);
+        if (plateauCursor >= P || snapshotTimer < periodHops - sweepHops - 1)   // one hop of slack before the check
+            return;
+
+        const int end = juce::jmin (P, plateauCursor + per);
+        const size_t Kc = (size_t) B + 1;
         for (int c = 0; c < numMain; ++c)
             for (int f = 0; f < canceller.numFiltersFor (c); ++f)
             {
                 const auto& a = canceller.getFilter (c, f);
                 auto& b = learnRef[(size_t) c][(size_t) f];
-                const size_t n = (size_t) canceller.getActivePartitions() * (size_t) (B + 1);
-                for (size_t i = 0; i < n; ++i)
+                for (size_t i = (size_t) plateauCursor * Kc; i < (size_t) end * Kc; ++i)
                 {
                     const float dr = a.Wre[i] - b.Wre[i], di = a.Wim[i] - b.Wim[i];
-                    diff += dr * dr + di * di;
-                    energy += a.Wre[i] * a.Wre[i] + a.Wim[i] * a.Wim[i];
+                    plateauDiff += dr * dr + di * di;
+                    plateauEnergy += a.Wre[i] * a.Wre[i] + a.Wim[i] * a.Wim[i];
+                    b.Wre[i] = a.Wre[i];
+                    b.Wim[i] = a.Wim[i];
                 }
             }
-        canceller.copyCoefficientsTo (learnRef);
+        plateauCursor = end;
+    }
+
+    void checkLearnPlateau() noexcept
+    {
+        // relative coefficient change over 0.5 s (plateauSweepStep) and ERLE stability over 1.5 s
+        const bool sweepComplete = plateauCursor >= canceller.getActivePartitions();
 
         erleHistory[(size_t) (plateauChecks % 3)] = erleEst;
         ++plateauChecks;
 
-        const bool coeffStable = learnRefValid && energy > 0.0 && 10.0 * std::log10 ((diff + 1.0e-30) / energy) < -30.0;
-        learnRefValid = true;
+        const bool coeffStable = sweepComplete && learnRefValid && plateauEnergy > 0.0
+                              && 10.0 * std::log10 ((plateauDiff + 1.0e-30) / plateauEnergy) < -30.0;
+        learnRefValid = sweepComplete;   // the reference now holds this period's coefficients
         const float lo = juce::jmin (erleHistory[0], juce::jmin (erleHistory[1], erleHistory[2]));
         const float hi = juce::jmax (erleHistory[0], juce::jmax (erleHistory[1], erleHistory[2]));
         const bool erleStable = plateauChecks >= 3 && hi - lo < 0.5f && erleEst > 6.0f;
@@ -1164,42 +1231,91 @@ private:
             lockLearn();
     }
 
-    /** Shifts the learned path of filter (c, f) by delta samples (positive = later). */
-    void shiftFilter (int c, int f, int delta) noexcept
+    /** One hop of the re-alignment sweep. Every used filter with a pending shift is gathered into
+        shiftTemp (its impulse response, one inverse FFT per partition), shifted, and written back (one
+        forward FFT per partition). A hop spends at most the FFTs the gradient constraint spends in an
+        adapting hop, so a sweep never costs more per callback than tracking does; a 2-filter stereo
+        sweep of a 250 ms model takes 25 hops (133 ms at 48 kHz) instead of 4 hops of whole-model work. */
+    void realignStep() noexcept
     {
-        const int P = canceller.getActivePartitions();
-        const int L = P * B;
-        auto& fl = canceller.getFilter (c, f);
-
-        // Exact IR of the current coefficients
-        canceller.refreshImpulseResponses();
-        std::copy (fl.irTaps.begin(), fl.irTaps.begin() + L, shiftTemp.begin());
-        for (int i = 0; i < L; ++i)
+        int budget = 2 * BleedCanceller::kConstraintsPerHop * canceller.usedFilterCount();
+        while (budget > 0)
         {
-            const int src = i - delta;
-            fl.irTaps[(size_t) i] = (src >= 0 && src < L) ? shiftTemp[(size_t) src] : 0.0f;
-        }
-        rebuildFromTaps (fl, P);
-    }
-
-    void rebuildFromTaps (BleedCanceller::Filter& fl, int P) noexcept
-    {
-        const int M = 2 * B, Kc = B + 1;
-        float* w = specY[0].data();   // scratch, >= 2M floats (N = 4B)
-        for (int p = 0; p < P; ++p)
-        {
-            std::fill (w, w + 2 * M, 0.0f);
-            std::copy (fl.irTaps.begin() + (long) (p * B), fl.irTaps.begin() + (long) ((p + 1) * B), w);
-            cancFft()->forward (w);
-            for (int k = 0; k < Kc; ++k)
+            if (realignFilter < 0)
             {
-                fl.Wre[(size_t) (p * Kc + k)] = w[2 * k];
-                fl.Wim[(size_t) (p * Kc + k)] = w[2 * k + 1];
+                realignFilter = nextFilterToShift();
+                if (realignFilter < 0)
+                {
+                    finishRealign();
+                    return;
+                }
+                realignShift = pendingShift[(size_t) realignFilter];
+                pendingShift[(size_t) realignFilter] = 0;   // a change arriving meanwhile is shifted afterwards
+                realignGathering = true;
+                realignPart = 0;
+            }
+
+            const int c = realignFilter / 2, f = realignFilter % 2;
+            const int P = canceller.getActivePartitions();   // never shrinks during a sweep (applyStructuralParams)
+            if (realignPart < P)
+            {
+                float* seg = shiftTemp.data() + (size_t) realignPart * (size_t) B;
+                if (realignGathering)
+                {
+                    canceller.refreshPartition (c, f, realignPart);
+                    const float* ir = canceller.getImpulseResponse (c, f) + (size_t) realignPart * (size_t) B;
+                    std::copy (ir, ir + B, seg);
+                }
+                else
+                {
+                    canceller.setPartitionTaps (c, f, realignPart, seg);
+                }
+                ++realignPart;
+                --budget;
+            }
+            else if (realignGathering)
+            {
+                shiftTaps (P * B, realignShift);   // taps moved out of the window are dropped
+                realignGathering = false;
+                realignPart = 0;
+            }
+            else
+            {
+                largestShift = juce::jmax (largestShift, std::abs (realignShift));
+                realignFilter = -1;
             }
         }
     }
 
-    RealFFT* cancFft() noexcept { return cancFftObj.get(); }   // created in prepare()
+    /** The next used filter (c * 2 + f) that still has a shift to apply, or -1. */
+    int nextFilterToShift() const noexcept
+    {
+        for (int i = 0; i < 4; ++i)
+            if (pendingShift[(size_t) i] != 0 && i / 2 < numMain && i % 2 < canceller.numFiltersFor (i / 2))
+                return i;
+        return -1;
+    }
+
+    /** Moves shiftTemp[0, L) by delta samples (positive = later) in place; zeroes the rest. */
+    void shiftTaps (int L, int delta) noexcept
+    {
+        float* t = shiftTemp.data();
+        if (delta > 0)
+            for (int i = L - 1; i >= 0; --i) t[i] = i - delta >= 0 ? t[i - delta] : 0.0f;
+        else if (delta < 0)
+            for (int i = 0; i < L; ++i) t[i] = (long) i - delta < (long) L ? t[i - delta] : 0.0f;
+        std::fill (shiftTemp.begin() + L, shiftTemp.end(), 0.0f);
+    }
+
+    void finishRealign() noexcept
+    {
+        // a large shift moves (part of) the path out of the window: re-open the
+        // uncertainty so the model re-settles quickly around its new alignment
+        if (largestShift > B)
+            canceller.reopenUncertainty();
+        clearRealign();
+        modelEpoch.fetch_add (1);
+    }
 
     void updateCoherence (bool refActive, int nrefs) noexcept
     {
@@ -1226,13 +1342,18 @@ private:
         cohLR_im = a * cohLR_im + (1 - a) * cim;
         coherence = (float) juce::jlimit (0.0, 1.0, (cohLR_re * cohLR_re + cohLR_im * cohLR_im) / (cohLL * cohRR + 1.0e-30));
 
-        // Auto reference mode: promote/demote with hysteresis and a 10 s minimum dwell
+        // Auto reference mode: promote/demote with hysteresis and a 10 s minimum dwell.
+        // The mono sum (L + R) / 2 has to carry the reference. It does not when L and R are decorrelated
+        // (low coherence), and it does not when they are mostly out of phase: L = -R (or a side-heavy M/S
+        // stem) reads as coherence 1, yet its sum cancels. midShare = |L + R|^2 / (2 (|L|^2 + |R|^2)) is
+        // 1 for L = R, 0.5 for unrelated channels and 0 for L = -R.
+        midShare = (float) ((cohLL + cohRR + 2.0 * cohLR_re) / (2.0 * (cohLL + cohRR) + 1.0e-30));
         if (params.refMode != GoboParams::autoRef)
             return;
         const float hopSec = (float) (B / sampleRate);
         autoDwell += hopSec;
-        if (! autoDual) autoTimer = coherence < 0.90f ? autoTimer + hopSec : 0.0f;
-        else            autoTimer = coherence > 0.97f ? autoTimer + hopSec : 0.0f;
+        if (! autoDual) autoTimer = (coherence < 0.90f || midShare < 0.45f) ? autoTimer + hopSec : 0.0f;
+        else            autoTimer = (coherence > 0.97f && midShare > 0.55f) ? autoTimer + hopSec : 0.0f;
         if (autoTimer >= 3.0f && autoDwell >= 10.0f)
         {
             autoDual = ! autoDual;
@@ -1677,8 +1798,7 @@ private:
     BleedCanceller canceller;
     BleedCanceller::Snapshot snapshot, learnRef;
     bool snapshotValid = false, learnRefValid = false;
-    std::unique_ptr<RealFFT> cancFftObj;
-    std::vector<float> shiftTemp;
+    std::vector<float> shiftTemp;   // the impulse response of the filter being re-aligned (Pmax * B taps)
 
     TripleBuffer<ModelSnapshot> modelOut;
     juce::CriticalSection consumerLock;
@@ -1722,21 +1842,31 @@ private:
     float bypassAmt = 0.0f, learnElapsed = 0.0f, cancelGate = 1.0f;
     int guardOverHops = 0, inflateHops = 0, guardLatchHops = 0, guardQuietHops = 0, snapshotTimer = 0, guardCount = 0;
     int hopsSincePublish = 0, hopsSincePath = 0, plateauChecks = 0;
+    int plateauCursor = 0;                       // next partition of this period's plateau sweep
+    double plateauDiff = 0.0, plateauEnergy = 0.0;
     std::array<float, 3> erleHistory {};
     int lastMode = -1, appliedLookaheadIdx = -1, appliedRefOffset = -1, appliedLa = 0, appliedTopologyKey = -1;
-    int realignRemaining = 0, largestShift = 0;
+    bool realignActive = false;           // a re-alignment sweep runs (adaptation frozen, see realignStep)
+    int largestShift = 0;
     std::array<int, 4> pendingShift {};   // per filter (c * 2 + f), samples still to apply
+    int realignFilter = -1, realignPart = 0, realignShift = 0;   // the filter being shifted, its progress
+    bool realignGathering = false;
+    int maxCallbackFfts = 0;              // the most canceller FFTs in one process() call (test hook)
 
     void clearRealign() noexcept
     {
-        realignRemaining = 0;
+        realignActive = false;
         largestShift = 0;
         pendingShift.fill (0);
+        realignFilter = -1;
+        realignPart = 0;
+        realignShift = 0;
+        realignGathering = false;
     }
     float lastFocusLo = -1.0f, lastFocusHi = -1.0f;
     bool refConnected = false, lastRefActive = false;
     double cohLL = 0, cohRR = 0, cohLR_re = 0, cohLR_im = 0;
-    float coherence = 1.0f, autoTimer = 0.0f, autoDwell = 0.0f;
+    float coherence = 1.0f, midShare = 1.0f, autoTimer = 0.0f, autoDwell = 0.0f;
     bool autoDual = false;
     unsigned frameCounter = 0;
 
