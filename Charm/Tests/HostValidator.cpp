@@ -446,9 +446,12 @@ int main (int argc, char** argv)
         std::printf ("  latency at 48k: %d samples (%.2f ms)\n", latency, latency / 48.0);
 
         // An impulse through processBlockBypassed must come out exactly `latency` samples later.
+        // Plugins may crossfade into bypass (click-free soft bypass), so the check is made on the
+        // steady bypassed state: a few bypassed blocks of silence first.
         const int total = latency + 4096;
         juce::AudioBuffer<float> io (totalChannels (*plugin), 512);
         juce::MidiBuffer midi;
+        for (int w = 0; w < 8; ++w) { io.clear(); plugin->processBlockBypassed (io, midi); }
         int foundAt = -1;
         float foundVal = 0.0f;
         for (int pos = 0; pos < total; pos += 512)

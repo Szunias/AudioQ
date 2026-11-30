@@ -435,7 +435,7 @@ public:
         // one-pole coefficients per control period
         cDrive = periodCoef (0.03f); cChar = periodCoef (0.05f); cBias = periodCoef (0.03f);
         cTone = periodCoef (0.03f);  cMix = periodCoef (0.02f);
-        cFast = periodCoef (0.05f);  cSlow = periodCoef (0.3f);  cTrim = periodCoef (1.0f);
+        cFast = periodCoef (0.02f);  cSlow = periodCoef (0.3f);  cTrim = periodCoef (1.0f);
         initPeriods = std::max (1, (int) std::lround (0.01f * sr / (float) kPeriod));
 
         for (int j = 0; j < kModelPoints; ++j)
@@ -548,6 +548,7 @@ private:
         saturator_detail::FuzzCurve::State fz;   // fuzz ADAA state (previous input and its terms)
         float m = 0, mPrev = 0;                   // tape memory (base rate; interpolated at 4x)
         float dcX = 0, dcY = 0;                   // DC blocker
+        float mX = 0, mY = 0;                     // identical DC blocker on the input, for level measurement only
     };
 
     float periodCoef (float seconds) const noexcept { return 1.0f - std::exp (-(float) kPeriod / (seconds * sr)); }
@@ -569,13 +570,18 @@ private:
     }
 
     /** Clears all filter / shaper states. The ADAA "previous input" states are primed to the silent
-        operating point u = b, so a non-zero bias does not produce a start-up step. */
-    void resetProcessingState (float b) noexcept
+        operating point u = b, so a non-zero bias does not produce a start-up step. keepInputMeter keeps the
+        input-measurement DC blocker, which runs continuously (bypassed or not), when only the engaged path
+        restarts. */
+    void resetProcessingState (float b, bool keepInputMeter = false) noexcept
     {
         up1.reset(); up2.reset(); down2.reset(); down1.reset();
         for (auto& ch : chans)
         {
+            const bool keep = keepInputMeter && std::isfinite (ch.mX) && std::isfinite (ch.mY);
+            const float mx = keep ? ch.mX : 0.0f, my = keep ? ch.mY : 0.0f;
             ch = Chan();
+            ch.mX = mx; ch.mY = my;
             ch.uPrev = ch.vtPrev = b;
             ch.stPrev = saturator_detail::softS (b);
             ch.sbPrev = saturator_detail::softS (b + kTubeBias);
@@ -686,7 +692,7 @@ private:
         {
             // (Re)start from clean states. Their start-up transient is hidden: the crossfade weight is
             // still ~0 while it rings out.
-            resetProcessingState (kBiasRange * sBias);
+            resetProcessingState (kBiasRange * sBias, true);
             eOutSlow = eInSlow;
         }
         periodBypassed = ! periodOn && engagePos <= 0.0f;
@@ -724,7 +730,7 @@ private:
     void endPeriod() noexcept
     {
         for (int i = 0; i < kNumRamps; ++i) rampCur[i] = rampEnd[i];   // no drift between periods
-        if (! std::isfinite (accOut) || ! std::isfinite (accPre))
+        if (! std::isfinite (accOut) || ! std::isfinite (accPre) || ! std::isfinite (accIn))
         {
             // Non-finite input reached the filters: recover instead of staying NaN forever.
             resetProcessingState (rampEnd[kB]);
@@ -734,14 +740,27 @@ private:
         trackLevels ((float) (accIn * norm), (float) (accPre * norm), (float) (accOut * norm));
     }
 
+    /** The input as the output's DC blocker would see it: subsonic content is not compared against an
+        output that has it removed, so a linear path measures exactly 0 dB. */
+    float measureDc (Chan& ch, float x) const noexcept
+    {
+        const float y = x - ch.mX + dcR * ch.mY;
+        ch.mX = x;
+        ch.mY = std::abs (y) < 1.0e-20f ? 0.0f : y;
+        return y;
+    }
+
     void bypassSamples (const float* left, const float* right, int len) noexcept
     {
         // Output == input (in place: nothing to write). Keep tracking the input level so the auto gain
         // is ready when the drive comes back.
+        Chan& cl = chans[0];
+        Chan& cr = chans[1];
         double e = 0.0;
         for (int n = 0; n < len; ++n)
         {
-            const double l = (double) left[n], r = (double) (right != nullptr ? right[n] : left[n]);
+            const float xL = left[n], xR = right != nullptr ? right[n] : xL;
+            const double l = (double) measureDc (cl, xL), r = (double) measureDc (cr, xR);
             e += l * l + r * r;
         }
         accIn += e; accPre += e; accOut += e;
@@ -826,7 +845,8 @@ private:
             cr.dcY = std::abs (yR) < 1.0e-20f ? 0.0f : yR;
 
             // squares in double: float squares of the ~1e-20 tails (or of tiny input) would be denormal
-            const double dxL = (double) xL, dxR = (double) xR, deL = (double) eL, deR = (double) eR;
+            const double dxL = (double) measureDc (cl, xL), dxR = (double) measureDc (cr, xR);
+            const double deL = (double) eL, deR = (double) eR;
             const double dyL = (double) yL, dyR = (double) yR;
             eIn += dxL * dxL + dxR * dxR;
             ePre += deL * deL + deR * deR;
@@ -920,14 +940,16 @@ private:
 
     /** Level envelopes for the auto gain (stereo-linked mean squares of input, pre-emphasised input and
         output, one value per control period).
-        Shaper level estimate L = min (L300, L50 + 3 dB):
-          * L300 is the 300 ms RMS (energy average) of the pre-emphasised input. An energy average is
-            dominated by the loudest recent material, so a jump from quiet to loud reaches the new level
-            within ~20 ms. No swell.
-          * Going from loud to quiet, an energy average keeps the loud history for seconds. Capping it at
-            3 dB above the 50 ms level stops the makeup from hanging high and boosting the quiet part.
+        Shaper level estimate L = clamp (L300, L20 - 6 dB, L20 + 3 dB):
+          * L300, the 300 ms RMS of the pre-emphasised input, is the estimate whenever the 20 ms level
+            stays within that window. Note-level dynamics then leave the makeup alone, so the curve keeps
+            its character: up to 6 dB of transient squash and up to 3 dB of sustain on decays.
+          * Big level jumps hit the window and converge with the 20 ms level instead of the slow one.
+            Without the window, an energy average needs ~0.3 s to catch up from quiet to loud (an audible
+            swell). From loud to quiet it keeps the loud history for seconds, so the makeup would hang
+            high and boost the quiet part (+20 dB at full fuzz).
         The trim compares the 300 ms RMS of input and output. It integrates only while the level is
-        steady (|L50 - L| < 3 dB), so transitions cannot wind it up. In silence every tracker holds, so
+        steady (|L20 - L| < 3 dB), so transitions cannot wind it up. In silence every tracker holds, so
         material that comes back at the same level needs no re-convergence. */
     void trackLevels (float msIn, float msPre, float msOut) noexcept
     {
@@ -952,9 +974,9 @@ private:
         eInSlow = std::max (eInSlow, 1.0e-12f);
         eOutSlow = std::max (eOutSlow, 1.0e-12f);
 
-        const float l50 = 10.0f * std::log10 (ePreFast);
-        lvlPreDb = std::min (10.0f * std::log10 (ePreSlow), l50 + 3.0f);
-        if (periodFullyOn && std::abs (l50 - lvlPreDb) < 3.0f)
+        const float l20 = 10.0f * std::log10 (ePreFast);
+        lvlPreDb = clampf (10.0f * std::log10 (ePreSlow), l20 - 6.0f, l20 + 3.0f);
+        if (periodFullyOn && std::abs (l20 - lvlPreDb) < 3.0f)
         {
             const float errDb = 10.0f * std::log10 (eInSlow / eOutSlow);
             trimDb = clampf (trimDb + errDb * cTrim, -kTrimRangeDb, kTrimRangeDb);

@@ -7,6 +7,7 @@
 #include <complex>
 #include <cstdio>
 #include <ctime>
+#include <limits>
 #include <random>
 
 using namespace testkit;
@@ -377,6 +378,37 @@ static void testLevelTracking()
                     }
         check (std::abs (worst) <= 1.5, "level within +-1.5 dB with tone/bias extremes (pink)", "worst %+.2f dB", worst);
     }
+    // dynamic behaviour on 21 dB level steps (band-limited noise -33 / -12 dBFS): the makeup must not swell
+    // or hang for long, and must never boost a quiet passage by more than the 3 dB window after 200 ms
+    {
+        Vec x = noise (sr, 6.0, 1.0f, 3);
+        float lp = 0;
+        for (size_t i = 0; i < x.size(); ++i)
+        {
+            lp += 0.2f * (x[i] - lp);
+            const double t = (double) i / sr;
+            x[i] = 2.0f * lp * ((t < 1.5 || (t >= 3.0 && t < 4.5)) ? 0.0316f : 0.398f);
+        }
+        for (float c : { 0.0f, 1.0f, 2.0f })
+            for (float d : { 0.5f, 1.0f })
+            {
+                const Vec y = render (sr, x, makeParams (d, c));
+                double worstLate = 0, worstEarly = 0;
+                for (double stepAt : { 1.5, 3.0, 4.5 })
+                {
+                    for (double t = stepAt; t < stepAt + 1.4; t += 0.05)
+                    {
+                        const size_t a = (size_t) (t * sr), b = a + (size_t) (0.05 * sr);
+                        const double dev = db (rms (y, a, b) / rms (x, a, b));
+                        if (t < stepAt + 0.2) worstEarly = std::max (worstEarly, std::abs (dev));
+                        else worstLate = std::max (worstLate, std::abs (dev));
+                    }
+                }
+                char what[96];
+                std::snprintf (what, sizeof (what), "21 dB level steps, character %.0f drive %.1f: settles (<= 3.5 dB after 200 ms)", c, d);
+                check (worstLate <= 3.5, what, "first 200 ms %.1f dB, after %.1f dB", worstEarly, worstLate);
+            }
+    }
     // extra: a hot master-bus level
     {
         const Vec hot = pinkNoise (sr, 5.0, 0.25, 11);    // -12 dBFS RMS
@@ -596,18 +628,36 @@ static void testStability()
         check (ok && rms (L, 24000, 48000) > 0.1, "recovers from a NaN input sample", "rms after %.3f", rms (L, 24000, 48000));
     }
 
-    // denormal-range input must not slow processing down (no denormal stall)
+    // No denormal stall: silence after a loud signal (and denormal-range input) must cost the same CPU as
+    // signal. That is the classic trap: recursive states decay into denormals and each op gets ~100x
+    // slower. Checked for every curve, with and without bias.
     {
-        Saturator s;
-        s.setParams (makeParams (0.5f, 1.0f, 0.2f, 0.3f, 0.7f));
-        s.prepare (48000, 256);
-        Vec Ln = noise (48000, 5.0, 0.3f), Rn = Ln, Ls (48000 * 5, 0.0f), Rs (48000 * 5, 0.0f);
-        // silence after a loud signal is the classic denormal trap
-        Vec warm = noise (48000, 1.0, 0.5f), warmR = warm;
-        runBlocks (s, warm, warmR, 256);
-        const double tSil = timeIt ([&] { runBlocks (s, Ls, Rs, 256); });
-        const double tSig = timeIt ([&] { runBlocks (s, Ln, Rn, 256); });
-        check (tSil < 1.5 * tSig, "no denormal stall in silence after signal", "silence %.1f ms vs signal %.1f ms", tSil * 1e3, tSig * 1e3);
+        double worstRatio = 0;
+        for (float c : { 0.0f, 1.0f, 2.0f })
+            for (float bias : { 0.0f, 0.4f })
+            {
+                Saturator s;
+                s.setParams (makeParams (0.5f, c, bias, 0.3f, 0.7f));
+                s.prepare (48000, 256);
+                Vec warm = noise (48000, 1.0, 0.5f), warmR = warm;
+                runBlocks (s, warm, warmR, 256);
+                double tSil = 1e9, tSig = 1e9;
+                for (int run = 0; run < 2; ++run)
+                {
+                    Vec Ls (48000 * 3, 0.0f), Rs = Ls;
+                    for (size_t i = 0; i < Ls.size(); i += 7) Ls[i] = Rs[i] = 1.0e-41f;   // denormal input
+                    Vec Ln = noise (48000, 3.0, 0.3f, (unsigned) run + 2), Rn = Ln;
+                    std::clock_t c0 = std::clock();
+                    runBlocks (s, Ls, Rs, 256);
+                    tSil = std::min (tSil, (double) (std::clock() - c0));
+                    c0 = std::clock();
+                    runBlocks (s, Ln, Rn, 256);
+                    tSig = std::min (tSig, (double) (std::clock() - c0));
+                    runBlocks (s, warm, warmR, 256);   // loud again before the next silence
+                }
+                worstRatio = std::max (worstRatio, tSil / std::max (tSig, 1.0));
+            }
+        check (worstRatio < 1.5, "no denormal stall in silence after signal (all curves, bias)", "silence / signal CPU = %.2f", worstRatio);
     }
 }
 

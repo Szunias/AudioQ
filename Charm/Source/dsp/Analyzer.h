@@ -502,7 +502,7 @@ public:
     static Suggestion suggest (const Report& r) noexcept;
 
     /** Normalised feature vector used by the classifier (exposed for tests / UI explanations). */
-    static constexpr int kNumFeatures = 10;
+    static constexpr int kNumFeatures = 16;
     static void featureVector (const Report& r, float v[kNumFeatures]) noexcept
     {
         const Features& f = r.features;
@@ -516,6 +516,12 @@ public:
         v[7] = clampf (f.dynamicRangeDb / 30.0f, 0.0f, 1.2f);
         v[8] = clampf (f.attackSteepness, 0.0f, 1.0f);
         v[9] = clampf ((r.crestDb - 6.0f) / 12.0f, 0.0f, 1.2f);                           // 6..18 dB peak-to-RMS
+        v[10] = clampf (f.upHarm, 0.0f, 1.0f);
+        v[11] = clampf (f.upperFlatness / 0.6f, 0.0f, 1.2f);
+        v[12] = clampf ((f.comod + 0.5f) / 1.5f, 0.0f, 1.0f);
+        v[13] = clampf ((f.specSpreadOct - 1.0f) / 1.2f, 0.0f, 1.2f);
+        v[14] = clampf ((f.balP90 - f.balP10) / 40.0f, 0.0f, 1.5f);
+        v[15] = clampf (f.noiseHitsPerSecond / 4.0f, 0.0f, 1.5f);
     }
 
 private:
@@ -937,21 +943,22 @@ inline void Analyzer::classify (Report& r) const noexcept
     // sustained keys and pads; percussive keys (piano, plucked synths) usually land in "guitar".
     //
     //               noisy  bright  low<250 onsets regular pitch  wobble dynamics attack crest
+    //               noisy  bright  low<250 onsets regular pitch  wobble dynamics attack crest  upHarm topNz  comod  extent motion hits
     static const float mu[kNumClasses][kNumFeatures] = {
-        /* vocal  */ { 0.15f, 0.55f, 0.05f, 0.35f, 0.15f, 0.88f, 0.45f, 1.00f, 0.30f, 0.55f },  // pitched, wobbly, phrased, soft attacks, no lows
-        /* drums  */ { 0.45f, 0.45f, 0.65f, 0.45f, 0.75f, 0.60f, 0.15f, 0.90f, 0.85f, 0.80f },  // noisy, punchy, periodic, gaps between hits
-        /* bass   */ { 0.05f, 0.15f, 0.85f, 0.40f, 0.60f, 0.88f, 0.03f, 0.80f, 0.70f, 0.20f },  // dark, energy < 250 Hz, steady pitch, sustained
-        /* pad    */ { 0.05f, 0.42f, 0.30f, 0.05f, 0.10f, 0.78f, 0.05f, 0.20f, 0.10f, 0.55f },  // tonal, sustained, few soft onsets, flat level
-        /* guitar */ { 0.25f, 0.68f, 0.12f, 0.30f, 0.55f, 0.80f, 0.03f, 0.25f, 0.50f, 0.70f },  // bright plucks/strums, steady pitch, ringing
-        /* mix    */ { 0.30f, 0.42f, 0.55f, 0.50f, 0.70f, 0.66f, 0.20f, 0.35f, 0.62f, 0.60f },  // everything at once: dense, broadband
+        /* vocal  */ { 0.15f, 0.55f, 0.05f, 0.35f, 0.15f, 0.88f, 0.45f, 1.00f, 0.30f, 0.55f, 0.93f, 0.18f, 0.25f, 0.30f, 0.80f, 0.30f },
+        /* drums  */ { 0.35f, 0.40f, 0.80f, 0.45f, 0.75f, 0.65f, 0.10f, 0.90f, 0.85f, 0.70f, 0.20f, 0.85f, 0.25f, 0.90f, 1.00f, 1.00f },
+        /* bass   */ { 0.05f, 0.15f, 0.85f, 0.40f, 0.60f, 0.88f, 0.03f, 0.80f, 0.70f, 0.20f, 0.92f, 0.25f, 0.80f, 0.45f, 0.12f, 0.10f },
+        /* pad    */ { 0.05f, 0.42f, 0.30f, 0.05f, 0.10f, 0.78f, 0.05f, 0.20f, 0.10f, 0.55f, 0.80f, 0.05f, 0.45f, 0.30f, 0.25f, 0.00f },
+        /* guitar */ { 0.25f, 0.68f, 0.12f, 0.30f, 0.55f, 0.80f, 0.03f, 0.25f, 0.50f, 0.70f, 0.76f, 0.10f, 0.60f, 0.65f, 0.18f, 0.05f },
+        /* mix    */ { 0.25f, 0.35f, 0.65f, 0.50f, 0.70f, 0.68f, 0.15f, 0.35f, 0.62f, 0.60f, 0.63f, 0.42f, 0.45f, 0.78f, 0.30f, 0.25f },
     };
     static const float sd[kNumClasses][kNumFeatures] = {
-        /* vocal  */ { 0.12f, 0.15f, 0.10f, 0.25f, 0.20f, 0.08f, 0.25f, 0.35f, 0.20f, 0.20f },
-        /* drums  */ { 0.15f, 0.20f, 0.25f, 0.25f, 0.25f, 0.12f, 0.20f, 0.40f, 0.15f, 0.20f },
-        /* bass   */ { 0.10f, 0.10f, 0.12f, 0.25f, 0.30f, 0.10f, 0.10f, 0.40f, 0.25f, 0.15f },
-        /* pad    */ { 0.10f, 0.15f, 0.20f, 0.15f, 0.20f, 0.12f, 0.10f, 0.20f, 0.25f, 0.20f },
-        /* guitar */ { 0.12f, 0.15f, 0.12f, 0.20f, 0.30f, 0.10f, 0.10f, 0.25f, 0.20f, 0.20f },
-        /* mix    */ { 0.12f, 0.15f, 0.15f, 0.25f, 0.25f, 0.08f, 0.20f, 0.20f, 0.20f, 0.20f },
+        /* vocal  */ { 0.12f, 0.15f, 0.10f, 0.25f, 0.20f, 0.08f, 0.25f, 0.35f, 0.20f, 0.20f, 0.08f, 0.15f, 0.25f, 0.15f, 0.35f, 0.25f },
+        /* drums  */ { 0.20f, 0.30f, 0.20f, 0.25f, 0.25f, 0.15f, 0.20f, 0.40f, 0.15f, 0.20f, 0.15f, 0.20f, 0.25f, 0.12f, 0.40f, 0.50f },
+        /* bass   */ { 0.10f, 0.10f, 0.12f, 0.25f, 0.30f, 0.10f, 0.10f, 0.40f, 0.25f, 0.15f, 0.07f, 0.25f, 0.15f, 0.20f, 0.10f, 0.20f },
+        /* pad    */ { 0.10f, 0.15f, 0.20f, 0.15f, 0.20f, 0.12f, 0.10f, 0.20f, 0.25f, 0.20f, 0.08f, 0.12f, 0.20f, 0.12f, 0.10f, 0.15f },
+        /* guitar */ { 0.12f, 0.15f, 0.12f, 0.20f, 0.30f, 0.10f, 0.10f, 0.25f, 0.20f, 0.20f, 0.08f, 0.12f, 0.20f, 0.12f, 0.10f, 0.15f },
+        /* mix    */ { 0.15f, 0.25f, 0.20f, 0.25f, 0.25f, 0.10f, 0.20f, 0.20f, 0.20f, 0.20f, 0.10f, 0.15f, 0.20f, 0.10f, 0.15f, 0.25f },
     };
     static constexpr float kTemperature = 2.0f, kCap = 9.0f;
 
