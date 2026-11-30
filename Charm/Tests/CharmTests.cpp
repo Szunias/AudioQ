@@ -27,6 +27,9 @@ namespace alloc
     thread_local bool watching = false;
     std::atomic<long> count { 0 };
 }
+#if defined (__GNUC__) && ! defined (__clang__)
+ #pragma GCC diagnostic ignored "-Wmismatched-new-delete"   // replacement new/delete pair malloc/free on purpose
+#endif
 void* operator new (std::size_t n)
 {
     if (alloc::watching) alloc::count.fetch_add (1);

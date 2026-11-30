@@ -192,16 +192,15 @@ public:
                 frac = juce::jlimit (-0.5, 0.5, 0.5 * (ym - yp) / den);
         }
 
-        // Peak-to-sidelobe ratio, excluding +-2 ms around the peak
-        const int excl = (int) std::ceil (0.002 * rateD);
+        // Peak-to-sidelobe ratio. Room reflections arrive after the direct path and correlate with
+        // the reference too, so the window right after the peak (early reflections, 30 ms) is not
+        // counted as a rival; before the peak only +-2 ms is excluded.
+        const int exclBefore = (int) std::ceil (0.002 * rateD);
+        const int exclAfter  = (int) std::ceil (0.030 * rateD);
         double side = 0.0;
-        int cnt = 0;
         for (int lag = minLag; lag <= maxLag; ++lag)
-            if (std::abs (lag - best) > excl)
-            {
+            if (lag < best - exclBefore || lag > best + exclAfter)
                 side = juce::jmax (side, (double) std::abs (at (lag)));
-                ++cnt;
-            }
 
         const double psr = 20.0 * std::log10 (std::abs ((double) bestV) / juce::jmax (side, 1.0e-12));
         // Publish only if nobody cancelled, re-armed or re-prepared meanwhile.

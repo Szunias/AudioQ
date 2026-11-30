@@ -68,6 +68,7 @@ public:
     ListenButton() : juce::Button ("Listen")
     {
         setTitle ("Listen");
+        setMouseCursor (juce::MouseCursor::PointingHandCursor);
         setMode (State::idle);
     }
 
@@ -105,7 +106,7 @@ public:
         }
         progressShown = 0.0f;
         const float b = 0.5f + 0.5f * std::sin ((float) std::fmod (now, 4.8) * kTwoPi / 4.8f);   // slow breath
-        if (std::abs (b - breathDrawn) > 0.025f)
+        if (std::abs (b - breathDrawn) > 0.05f)   // a slow breath needs only ~10 repaints per second
         {
             breath = b;
             breathDrawn = b;
@@ -261,6 +262,7 @@ public:
     TextPill (const juce::String& caption, bool isPrimary) : juce::Button (caption), primary (isPrimary)
     {
         setTitle (caption);
+        setMouseCursor (juce::MouseCursor::PointingHandCursor);
     }
 
     void setAccent (juce::Colour c) { accent = c; repaint(); }
@@ -398,12 +400,14 @@ void ListenPanel::stateChanged()
     {
         case State::idle:
             hintText = "Press while your track plays";
+            setDescription (hintText);
             againButton->setVisible (false);
             undoButton->setVisible (false);
             break;
 
         case State::listening:
             hintText = "Keep it playing. Click to cancel.";
+            setDescription ("Listening to your track.");
             againButton->setButtonText ("Cancel");
             againButton->setTitle ("Cancel listening");
             againButton->setTooltip ("Stop listening and keep your current settings.");
@@ -417,6 +421,7 @@ void ListenPanel::stateChanged()
             classText = charm::Analyzer::className (report.sourceClass);
             tempoText = report.bpmConfidence >= 0.35f ? juce::String (juce::roundToInt (report.bpm)) + " BPM" : juce::String();
             brightnessText = brightnessName (report.brightness);
+            confidenceText = juce::String (juce::roundToInt (juce::jlimit (0.0f, 1.0f, report.classConfidence) * 100.0f)) + " % SURE";
             hintText = "Done. Here is what I heard.";
             againButton->setButtonText ("Listen again");
             againButton->setTitle ("Listen again");
@@ -449,6 +454,7 @@ void ListenPanel::pollMessage()
     auto m = proc.getListenMessage().trim();
     if (m == message) return;
     message = m;
+    setDescription (hintText + " " + message);   // screen readers get the explanation too
     rebuildMessageLayout();
     repaint (cardArea.getSmallestIntegerContainer());
 }
@@ -619,7 +625,7 @@ void ListenPanel::paintResult (juce::Graphics& g, juce::Rectangle<float> card)
     g.drawFittedText (classText, row.withRight (bar.getX() - 6.0f).toNearestInt(), juce::Justification::centredLeft, 1, 0.8f);
     g.setFont (caps (8.5f, 0.1f));
     g.setColour (Theme::textFaint);
-    g.drawText (juce::String (juce::roundToInt (conf * 100.0f)) + " % SURE",
+    g.drawText (confidenceText,
                 juce::Rectangle<float> (bar.getX() - 30.0f, row.getY() + 1.0f, bar.getWidth() + 30.0f, 10.0f), juce::Justification::centredRight, false);
     g.setColour (Theme::bg3);
     g.fillRoundedRectangle (bar, 2.0f);

@@ -21,7 +21,7 @@ namespace
     constexpr float kAuraMax    = 177.0f;
     constexpr float kGrabRadius = kTrackR + 18.0f;
     constexpr float kBloomTight = 3.5f, kBloomWide = 11.0f;            // blur sigmas
-    constexpr float kBloomInner = kTrackR - 34.0f, kBloomOuter = kTrackR + 40.0f;
+    constexpr float kBloomOuter = kTrackR + 40.0f;                    // bloom plane radius
     constexpr int   kContourStep = 2;                                    // aura contour: every 2nd bin (128 points)
     constexpr int   kRippleStep = 4;                                     // ripples: 64 points
 
@@ -754,21 +754,22 @@ void MagicKnob::rebuildText()
         taglineText.addFittedText (taglineFont, charm::flavourTagline (f),
                                    centre.x - 66.0f, centre.y + 47.0f, 132.0f, 30.0f,
                                    juce::Justification::centredTop, 2, 1.0f);
-        discImage = {};   // the static text is part of the disc cache
+        discImage = {};   // the static text is composed into the disc cache
     }
 }
 
 //==============================================================================
 // cached layers (rendered at the physical pixel scale)
 
-void MagicKnob::renderDiscCache (float scale)
+void MagicKnob::renderDiscBase (float scale)
 {
     const float extent = kTrackR + kTrackW * 0.5f + 6.0f;
     const int w = juce::jmax (8, (int) std::ceil (2.0f * extent * scale));
     discArea = squareAround (extent).withSize ((float) w / scale, (float) w / scale);
-    discImage = juce::Image (juce::Image::ARGB, w, w, true);
+    discBase = juce::Image (juce::Image::ARGB, w, w, true);
+    discImage = {};
 
-    juce::Graphics ig (discImage);
+    juce::Graphics ig (discBase);
     const auto toPx = juce::AffineTransform::translation (-discArea.getX(), -discArea.getY()).scaled (scale);
 
     // a soft dark channel the track sits in
@@ -819,8 +820,14 @@ void MagicKnob::renderDiscCache (float scale)
 
     ig.setColour (juce::Colours::black.withAlpha (0.65f));
     ig.drawEllipse (squareAround (kDiscR + 0.6f), 1.2f);
+}
 
-    // static text lives in the cache too (re-rendered when the flavour changes)
+void MagicKnob::composeDisc (float scale)
+{
+    // the base plus the static text (caption, flavour name, tagline); cheap, redone on flavour change
+    discImage = discBase.createCopy();
+    juce::Graphics ig (discImage);
+    ig.addTransform (juce::AffineTransform::translation (-discArea.getX(), -discArea.getY()).scaled (scale));
     ig.setColour (Theme::textFaint);
     captionText.draw (ig);
     ig.setColour (Theme::textDim);
@@ -831,8 +838,8 @@ void MagicKnob::renderDiscCache (float scale)
 
 void MagicKnob::renderBloomMask (float scale)
 {
-    // The bloom of the whole 270-degree sweep, rendered once per scale; paint() reveals it up to
-    // the arc head through an annular wedge clip, so dragging never re-renders anything.
+    // The bloom of the whole 270-degree sweep, blurred once per scale and split into angular tiles;
+    // paint() reveals the tiles up to the arc head, so dragging never re-renders anything.
     const float extent = kBloomOuter + 2.0f;
     const int w = juce::jmax (8, (int) std::ceil (2.0f * extent * scale));
     bloomArea = squareAround (extent).withSize ((float) w / scale, (float) w / scale);
@@ -960,19 +967,19 @@ juce::Colour MagicKnob::arcColourAt (float t) const noexcept
 
 void MagicKnob::paint (juce::Graphics& g)
 {
-   #ifdef KNOB_PROFILE
-    KNOB_PROFILE_BEGIN
-   #endif
     const float scale = juce::jlimit (0.25f, 8.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
     if (std::abs (scale - cacheScale) > 1.0e-3f)
     {
         cacheScale = scale;
-        discImage = {};
+        discBase = {};
         bloomReady = false;
     }
 
+    if (discBase.isNull())
+        renderDiscBase (scale);
+
     if (discImage.isNull())
-        renderDiscCache (scale);
+        composeDisc (scale);
 
     if (! bloomReady)
         renderBloomMask (scale);
@@ -980,9 +987,6 @@ void MagicKnob::paint (juce::Graphics& g)
     if (! bloomTinted || colourDistance (bloomPrimary, primary) > 2 || colourDistance (bloomSecondary, secondary) > 2)
         tintBloom();
 
-   #ifdef KNOB_PROFILE
-    KNOB_PROFILE_MARK(0)
-   #endif
     g.setImageResamplingQuality (juce::Graphics::lowResamplingQuality);
     const auto rot = juce::AffineTransform::rotation (rotation, centre.x, centre.y);
 
@@ -998,29 +1002,16 @@ void MagicKnob::paint (juce::Graphics& g)
             g.setColour (secondary.interpolatedWith (primary, 0.5f).withAlpha (rippleAlphaA * vis));
             g.strokePath (rippleA, juce::PathStrokeType (0.9f), rot);
         }
-       #ifdef KNOB_PROFILE
-        KNOB_PROFILE_MARK(10)
-       #endif
 
         g.setColour (primary.withAlpha ((0.075f + 0.05f * throwLevel) * vis));
         g.fillPath (auraFill, rot);
-       #ifdef KNOB_PROFILE
-        KNOB_PROFILE_MARK(11)
-       #endif
         g.setColour (primary.withAlpha ((0.55f + 0.3f * throwLevel) * vis));
         g.strokePath (auraPath, juce::PathStrokeType (1.25f), rot);
     }
 
-   #ifdef KNOB_PROFILE
-    KNOB_PROFILE_MARK(1)
-   #endif
     // 2. disc, groove and track (cached)
     drawCached (g, discImage, discArea, 1.0f);
 
-   #ifdef KNOB_PROFILE
-    KNOB_PROFILE_MARK(2)
-    KNOB_PROFILE_MARK(3)
-   #endif
     // 3. bloom: the cached glow of the whole sweep in angular tiles. Tiles behind the head are plain
     //    blits; only the one or two tiles at the head go through an exact wedge clip. It breathes with
     //    the wet signal; THROW lights the whole ring.
@@ -1034,28 +1025,12 @@ void MagicKnob::paint (juce::Graphics& g)
     if (reveal > 0.003f)
         drawBloomReveal (g, reveal);
 
-   #ifdef KNOB_PROFILE
-    KNOB_PROFILE_MARK(4)
-    KNOB_PROFILE_MARK(5)
-   #endif
     // 4. value arc, head, tempo dots, text
     drawValueArc (g);
-   #ifdef KNOB_PROFILE
-    KNOB_PROFILE_MARK(6)
-   #endif
     drawHead (g);
-   #ifdef KNOB_PROFILE
-    KNOB_PROFILE_MARK(7)
-   #endif
     drawOrbit (g);
-   #ifdef KNOB_PROFILE
-    KNOB_PROFILE_MARK(8)
-   #endif
     drawText (g);
 
-   #ifdef KNOB_PROFILE
-    KNOB_PROFILE_MARK(9)
-   #endif
     if (showFocusRing)
     {
         g.setColour (primary.withAlpha (0.55f));

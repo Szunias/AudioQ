@@ -28,6 +28,9 @@ namespace alloc
     std::atomic<long> count { 0 };
 }
 
+#if defined (__GNUC__) && ! defined (__clang__)
+ #pragma GCC diagnostic ignored "-Wmismatched-new-delete"   // replacement new/delete pair malloc/free on purpose
+#endif
 void* operator new (std::size_t n)
 {
     if (alloc::watching) alloc::count.fetch_add (1);
@@ -1105,6 +1108,145 @@ void t22bAutoOffset()
             "found " + juce::String (st.lagMs, 2) + " ms, automatic " + juce::String (rig.p->wasOffsetSearchAutomatic() ? "yes" : "no"));
 }
 
+//==============================================================================
+// T27: regressions for the multi-agent review findings
+Vec taps (double sr, std::initializer_list<std::pair<double, float>> msGain, int len)
+{
+    Vec h ((size_t) len, 0.0f);
+    for (auto [ms, g] : msGain) { const int i = (int) std::lround (ms * 0.001 * sr); if (i < len) h[(size_t) i] += g; }
+    return h;
+}
+
+GoboTelemetry latestTelemetry (Rig& rig)
+{
+    auto& tb = rig.p->getTelemetry();
+    tb.acquire();
+    return tb.front();
+}
+
+void t27Regressions()
+{
+    const double sr = 48000.0;
+    // (a) dragging REF_OFFSET in Hold, then back: the learned path must survive (no double shifts)
+    {
+        const int n = (int) (sr * 14.0);
+        auto ref = sig::pink (n, 301, 0.2f);
+        auto bleed = sig::convolve (ref, sig::roomPath (sr, 3.0, 0.2, 40.0, -14.0f, 31));
+        Rig rig (sr, 256, 1, 1);
+        rig.set (ids::residual, 0.0f);
+        rig.set (ids::pathLength, 60.0f);
+        const int learnN = (int) (sr * 6.0);
+        rig.run ({ Vec (bleed.begin(), bleed.begin() + learnN) }, { Vec (ref.begin(), ref.begin() + learnN) });
+        rig.set (ids::adaptMode, (float) GoboParams::hold);
+        const int segN = (int) (sr * 2.0);
+        auto before = rig.run ({ Vec (bleed.begin() + learnN, bleed.begin() + learnN + segN) }, { Vec (ref.begin() + learnN, ref.begin() + learnN + segN) });
+        const double e0 = erle (before[0], Vec (bleed.begin() + learnN, bleed.begin() + learnN + segN), {}, rig.latency(), sr, 0.5, 2.0);
+        // drag 0 -> 2 ms and back in 0.1 ms steps, one step per 256-sample block (faster than the 4-hop sweep)
+        int step = 0;
+        const int dragN = 41 * 256;
+        rig.run ({ Vec (bleed.begin() + learnN + segN, bleed.begin() + learnN + segN + dragN) },
+                 { Vec (ref.begin() + learnN + segN, ref.begin() + learnN + segN + dragN) }, nullptr,
+                 [&] (int) { const int k = step++; const float ms = (float) (k <= 20 ? k : 40 - k) * 0.1f; rig.set (ids::refOffset, juce::jmax (0.0f, ms)); });
+        const int a = learnN + segN + dragN;
+        auto after = rig.run ({ Vec (bleed.begin() + a, bleed.begin() + a + segN) }, { Vec (ref.begin() + a, ref.begin() + a + segN) });
+        const double e1 = erle (after[0], Vec (bleed.begin() + a, bleed.begin() + a + segN), {}, rig.latency(), sr, 0.5, 2.0);
+        report ("T27", "Hold: dragging Ref Offset away and back keeps the path", e1 >= e0 - 1.5 && e0 > 15.0,
+                "ERLE before " + dB (e0) + ", after " + dB (e1));
+    }
+    // (b) sample-rate change: the learned path is converted, not dropped, and Hold moves to Track
+    {
+        auto pathAt = [] (double rate) { return taps (rate, { { 4.0, 0.25f }, { 9.0, -0.12f }, { 17.0, 0.06f } }, (int) (0.05 * rate)); };
+        Rig rig (sr, 512, 1, 1);
+        rig.set (ids::residual, 0.0f);
+        rig.set (ids::pathLength, 40.0f);
+        const int n48 = (int) (sr * 8.0);
+        auto ref48 = sig::pink (n48, 302, 0.2f);
+        rig.run ({ sig::convolve (ref48, pathAt (sr)) }, { ref48 });
+        rig.set (ids::adaptMode, (float) GoboParams::hold);
+        rig.run ({ Vec ((size_t) 4096, 0.0f) }, { Vec ((size_t) 4096, 0.0f) });
+        rig.sr = 96000.0;
+        rig.prepare();
+        rig.p->housekeepingTick();
+        const int mode = juce::roundToInt (rig.p->getAPVTS().getRawParameterValue (ids::adaptMode)->load());
+        const int n96 = (int) (96000.0 * 1.0);
+        auto ref96 = sig::pink (n96, 303, 0.2f);
+        auto bl96 = sig::convolve (ref96, pathAt (96000.0));
+        auto out = rig.run ({ bl96 }, { ref96 });
+        const double eConv = erle (out[0], bl96, {}, rig.latency(), 96000.0, 0.1, 0.5);
+        Rig fresh (96000.0, 512, 1, 1);
+        fresh.set (ids::residual, 0.0f);
+        fresh.set (ids::pathLength, 40.0f);
+        auto outF = fresh.run ({ bl96 }, { ref96 });
+        const double eFresh = erle (outF[0], bl96, {}, fresh.latency(), 96000.0, 0.1, 0.5);
+        report ("T27", "48 -> 96 kHz: path converted (beats a fresh start), Hold -> Track", mode == GoboParams::track && eConv >= 15.0 && eConv > eFresh + 6.0,
+                "ERLE 0.1-0.5 s converted " + dB (eConv) + " vs fresh " + dB (eFresh) + ", mode " + juce::String (mode));
+    }
+    // (c) entering Learn from a preset / host after a finished pass is not flipped straight back to Hold
+    {
+        const int n = (int) (sr * 6.0);
+        auto ref = sig::pink (n, 304, 0.2f);
+        auto bleed = sig::convolve (ref, sig::roomPath (sr, 3.0, 0.2, 30.0, -14.0f, 32));
+        Rig rig (sr, 512, 1, 1);
+        rig.set (ids::learnTime, 2.0f);
+        rig.p->startLearn();
+        rig.run ({ bleed }, { ref });
+        rig.p->housekeepingTick();
+        const int afterPass = juce::roundToInt (rig.p->getAPVTS().getRawParameterValue (ids::adaptMode)->load());
+        rig.set (ids::adaptMode, (float) GoboParams::learn);   // like a preset or the host's generic UI
+        rig.p->housekeepingTick();                              // before any audio block
+        const int afterReentry = juce::roundToInt (rig.p->getAPVTS().getRawParameterValue (ids::adaptMode)->load());
+        report ("T27", "Learn entered from a preset stays in Learn", afterPass == GoboParams::hold && afterReentry == GoboParams::learn,
+                "after pass " + juce::String (afterPass) + ", after re-entry " + juce::String (afterReentry));
+    }
+    // (d) Hold keeps the local-source estimates live: confidence and the residual stage stay on while the performer plays
+    {
+        const int n = (int) (sr * 14.0);
+        auto ref = sig::pink (n, 305, 0.2f);
+        auto bleed = sig::convolve (ref, sig::roomPath (sr, 3.0, 0.3, 60.0, -14.0f, 33));
+        auto voice = sig::voice (sr, n, 306);
+        for (int i = 0; i < n / 2; ++i) voice[(size_t) i] = 0.0f;   // bleed-only first half (learn there)
+        auto mic = sig::add (bleed, voice, 2.0f);
+        Rig rig (sr, 512, 1, 1);
+        rig.set (ids::learnTime, 4.0f);
+        rig.p->startLearn();
+        rig.run ({ Vec (mic.begin(), mic.begin() + n / 2) }, { Vec (ref.begin(), ref.begin() + n / 2) });
+        rig.p->housekeepingTick();
+        rig.run ({ Vec (mic.begin() + n / 2, mic.end()) }, { Vec (ref.begin() + n / 2, ref.end()) });
+        const auto t = latestTelemetry (rig);
+        report ("T27", "Hold with the performer playing: confidence and estimates stay live", t.confidence >= 0.5f,
+                "confidence " + juce::String (t.confidence, 2) + ", ERLE est " + juce::String (t.erleDb, 1) + " dB");
+    }
+    // (e) A/B slots survive a save / restore
+    {
+        Rig a (sr, 512, 1, 1);
+        a.set (ids::reduction, -12.0f);
+        a.p->selectAbSlot (1);
+        a.set (ids::reduction, -30.0f);
+        juce::MemoryBlock st;
+        a.p->getStateInformation (st);
+        Rig b (sr, 512, 1, 1);
+        b.p->setStateInformation (st.getData(), (int) st.getSize());
+        const bool slotOk = b.p->getAbSlot() == 1;
+        b.p->selectAbSlot (0);
+        const float redA = b.p->getAPVTS().getRawParameterValue (ids::reduction)->load();
+        report ("T27", "A/B slots and the active slot are saved", slotOk && std::abs (redA + 12.0f) < 0.01f,
+                "slot " + juce::String (b.p->getAbSlot()) + ", A reduction " + juce::String (redA, 1));
+    }
+    // (f) offset search on a reverberant path (early reflections must not count as rivals)
+    {
+        const int n = (int) (sr * 16.0);
+        auto ref = sig::pink (n, 307, 0.2f);
+        auto bl = delayed (sig::convolve (ref, sig::roomPath (sr, 3.0, 0.35, 120.0, -14.0f, 34)), (int) std::lround (0.120 * sr));
+        Rig rig (sr, 512, 1, 1);
+        rig.p->startOffsetSearch();
+        rig.run ({ Vec (bl.begin(), bl.begin() + n / 2) }, { Vec (ref.begin(), ref.begin() + n / 2) });
+        for (int k = 0; k < 100 && rig.p->getOffsetStatus().stage == OffsetFinder::Stage::analysing; ++k) juce::Thread::sleep (20);
+        const auto st = rig.p->getOffsetStatus();
+        report ("T27", "offset search on a reverberant room (RT60 0.35 s, 120 ms)", st.stage == OffsetFinder::Stage::found && std::abs (st.lagMs - 123.0) <= 0.5,
+                "found " + juce::String (st.lagMs, 2) + " ms, PSR " + juce::String (st.psrDb, 1) + " dB");
+    }
+}
+
 void t23AnalyzeMode()
 {
     const double sr = 48000.0;
@@ -1408,7 +1550,7 @@ int main (int argc, char** argv)
         { "T12 adversarial", t12Adversarial },   { "T13 robustness", t13Robustness },
         { "T14 realtime safety", t14RealtimeSafety }, { "T15 state recall", t15StateRecall }, { "T15b param recall", t15bParamRecall }, { "T15c presets", t15cPresets },
         { "T19 nonlinear", t19Nonlinear },       { "T20 moving path", t20MovingPath },
-        { "T21 auto reference", t21AutoRef },    { "T22 offset finder", t22OffsetFinder },
+        { "T21 auto reference", t21AutoRef },    { "T22 offset finder", t22OffsetFinder }, { "T27 review regressions", t27Regressions },
         { "T22b auto offset", t22bAutoOffset }, { "T23 analyze", t23AnalyzeMode },        { "T24 correlated double talk", t24CorrelatedDoubleTalk },
         { "T25 identities", t25Identities },
         { "T17 performance", t17Performance },   { "T18 baselines", t18Baselines },

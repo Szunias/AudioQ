@@ -399,6 +399,7 @@ private:
             case Topology::dual:    return f;
             case Topology::monoSc:  return 0;
         }
+        return 0;
     }
 
     void resetFilter (Filter& f) noexcept

@@ -62,6 +62,7 @@ public:
     {
         setTitle (accessibleTitle);
         setTooltip (tip);
+        setMouseCursor (juce::MouseCursor::PointingHandCursor);
     }
 
     void setAccent (juce::Colour c) { accent = c; if (glyph == Glyph::power) repaint(); }
@@ -151,6 +152,7 @@ class HeaderBar::PresetButton : public juce::Button
 public:
     PresetButton() : juce::Button ("Preset")
     {
+        setMouseCursor (juce::MouseCursor::PointingHandCursor);
         setTooltip ("Presets: click to browse by category, save your own sound or open the preset folder.");
     }
 
@@ -158,8 +160,9 @@ public:
 
     void setPreset (const juce::String& categoryName, const juce::String& presetName, bool isModified)
     {
-        if (categoryName == category && presetName == name && isModified == modified) return;
-        category = categoryName.toUpperCase();
+        const auto cat = categoryName.toUpperCase();
+        if (cat == category && presetName == name && isModified == modified) return;
+        category = cat;
         name = presetName;
         modified = isModified;
         setTitle ("Preset: " + name + (modified ? " (modified)" : ""));
@@ -223,6 +226,7 @@ public:
 
     SurpriseButton() : juce::Button ("Surprise")
     {
+        setMouseCursor (juce::MouseCursor::PointingHandCursor);
         setTitle ("Surprise me");
         setTooltip ("Surprise me: a fresh variation of this sound. Shift-click (or right-click) to jump to a "
                     "different flavour as well. Undo brings the last one back.");

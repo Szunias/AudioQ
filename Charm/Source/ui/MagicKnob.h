@@ -3,7 +3,9 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "../dsp/Telemetry.h"
 #include <array>
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 /**
     MAGIC: the hero control (428 x 362 design units).
@@ -88,7 +90,8 @@ private:
     void updateAura (const charm::CharmTelemetry&, const float* wet, int n, float dt);
     void buildContour (juce::Path&, const float* offsets, float baseRadius, float maxRadius, int step) const;
     void rebuildText();
-    void renderDiscCache (float scale);
+    void renderDiscBase (float scale);
+    void composeDisc (float scale);
     void renderBloomMask (float scale);
     void tintBloom();
     void drawCached (juce::Graphics&, const juce::Image&, juce::Rectangle<float> area, float opacity) const;
@@ -137,7 +140,7 @@ private:
         juce::Rectangle<int> pixels;      // within the bloom plane
         juce::Rectangle<float> area;      // design units
     };
-    juce::Image discImage;
+    juce::Image discBase, discImage;   // disc + track; discImage adds the static text
     juce::Rectangle<float> discArea, bloomArea;
     std::array<BloomTile, kBloomTiles> bloomTiles;
     std::vector<uint8_t> bloomMask, bloomPosition, bloomTileIndex;   // per pixel: blurred sweep, position, tile

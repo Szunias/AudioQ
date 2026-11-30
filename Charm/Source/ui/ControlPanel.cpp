@@ -110,14 +110,13 @@ public:
 
     void setShowsMeter (bool shouldShow) { showsMeter = shouldShow; repaint(); }
 
-    /** 0..1 meter fill (repaints only the meter strip when it moved by more than ~0.3 units). */
+    /** 0..1 meter fill; repaints only the meter strip, and only when the number of lit segments changes. */
     void setMeter (float v)
     {
         v = juce::jlimit (0.0f, 1.0f, v);
-        if (juce::roundToInt (v * (float) kSegments) != juce::roundToInt (meterDrawn * (float) kSegments))
+        if (juce::roundToInt (v * (float) kSegments) != juce::roundToInt (meter * (float) kSegments))
         {
             meter = v;
-            meterDrawn = v;
             repaint (meterArea().toNearestInt().expanded (1));
         }
     }
@@ -280,7 +279,7 @@ private:
     const bool bipolar;
     juce::Colour accent { 0xffffb547 };
     juce::String valueText;
-    float norm = 0.0f, dragNorm = 0.0f, wheelNorm = 0.0f, meter = 0.0f, meterDrawn = 0.0f;
+    float norm = 0.0f, dragNorm = 0.0f, wheelNorm = 0.0f, meter = 0.0f;
     juce::Point<float> lastPos;
     bool dragging = false, gestureActive = false, wheelGesture = false, showsMeter = false;
     juce::Path track, fill;
@@ -300,6 +299,7 @@ public:
         setClickingTogglesState (true);
         setTitle (accessibleTitle);
         setTooltip (tip);
+        setMouseCursor (juce::MouseCursor::PointingHandCursor);
     }
 
     void setAccent (juce::Colour c) { accent = c; if (getToggleState()) repaint(); }
@@ -558,6 +558,7 @@ public:
         setDescription ("Hold to throw the current phrase into the echoes.");
         setTooltip ("Hold to throw the current phrase into the echoes (dub-style). Release and the tail rings out.");
         setRepaintsOnMouseActivity (true);
+        setMouseCursor (juce::MouseCursor::PointingHandCursor);
         attachment.sendInitialUpdate();
     }
 
@@ -577,7 +578,7 @@ public:
 
     void paint (juce::Graphics& g) override
     {
-        const auto r = getLocalBounds().toFloat().reduced (1.0f);
+        const auto r = padArea();
         const float lit = juce::jmax (level, pressed || held ? 0.45f : 0.0f);
         const bool over = isMouseOver();
 
@@ -633,6 +634,11 @@ public:
         g.drawText (pressed || held ? "THROWING" : "HOLD", juce::Rectangle<float> (r.getX(), cy + 11.0f, r.getWidth(), 12.0f),
                     juce::Justification::centred, false);
     }
+
+    /** The component is larger than the pad so its glow is not clipped; only the pad is clickable. */
+    static constexpr float kGlowMargin = 8.0f;
+    juce::Rectangle<float> padArea() const { return getLocalBounds().toFloat().reduced (kGlowMargin + 0.5f); }
+    bool hitTest (int x, int y) override { return padArea().contains ((float) x, (float) y); }
 
     void mouseDown (const juce::MouseEvent& e) override
     {
@@ -690,10 +696,11 @@ ControlPanel::ControlPanel (juce::AudioProcessorValueTreeState& s) : apvts (s)
     duckKnob   = std::make_unique<ArcKnob> (param (apvts, kDuck),   um, "MIX-READY", false);
     outputKnob = std::make_unique<ArcKnob> (param (apvts, kOutput), um, "OUTPUT", true);
 
-    toneKnob->setTooltip ("Tone: darker to the left, brighter to the right. Shapes the colour of the effect, not your dry sound.");
-    mixKnob->setTooltip ("Mix: how much of the effect you hear. 100 % is the full CHARM sound.");
+    toneKnob->setTooltip ("Tone: darker to the left, brighter to the right. Colours the echoes, the space and the drive. "
+                          "Double-click for neutral.");
+    mixKnob->setTooltip ("Mix: how much of the effect you hear. 100 % is the full CHARM sound (double-click to get back there).");
     duckKnob->setTooltip ("Mix-Ready: tucks the effect out of the way wherever your sound needs the space, so echoes and "
-                          "reverb never muddy it. The little meter shows how much it is ducking right now.");
+                          "reverb never muddy it. The little meter shows how much it is ducking right now (up to 12 dB).");
     outputKnob->setTooltip ("Output: final level trim (double-click for 0 dB).");
     duckKnob->setTitle ("Mix-Ready");
     duckKnob->setShowsMeter (true);
@@ -737,7 +744,8 @@ void ControlPanel::resized()
     gainTextArea = { 116, 262, 68, 24 };
     tempoField->setBounds (16, 294, 104, 26);
     syncPill->setBounds (124, 295, 60, 24);
-    throwPad->setBounds (16, 336, 168, 68);
+    const int m = (int) ThrowPad::kGlowMargin;
+    throwPad->setBounds (16 - m, 336 - m, 168 + 2 * m, 68 + 2 * m);   // pad 168 x 68, glow margin around it
 }
 
 void ControlPanel::paint (juce::Graphics& g)

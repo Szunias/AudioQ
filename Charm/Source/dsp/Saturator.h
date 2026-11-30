@@ -23,8 +23,8 @@
 //    over each sample interval. That box filter puts a sinc null at the oversampled rate, which takes
 //    another 17..40 dB off the harmonics that would otherwise fold back into the audio band.
 //  * drive == 0 (or mix == 0) switches the whole path off with a 20 ms crossfade, and the output is then
-//    the input bit for bit. From drive 0 to 0.1 the curve fades in from linear, so the distortion starts
-//    smoothly from zero rather than jumping in.
+//    the input bit for bit. From drive 0 to 0.25 the curve fades in from linear, so the distortion starts
+//    smoothly from zero rather than jumping in, and the bottom of the range stays subtle warmth.
 //  * Auto gain = model-predicted makeup + slow measured trim (see updateGain()).
 //
 // Real-time safety: prepare() does all the set-up work, and process() does no allocation, locking,
@@ -33,10 +33,12 @@
 
 #include "Common.h"
 
-#if defined (__SSE2__) || defined (_M_X64) || defined (_M_AMD64) || (defined (_M_IX86_FP) && _M_IX86_FP >= 2)
+// 4-lane SIMD for the hot loops: SSE2 (x86-64 baseline) or NEON (ARM64). Define CHARM_SAT_NO_SIMD to force
+// the portable scalar fallback, which gives the same results up to float rounding.
+#if ! defined (CHARM_SAT_NO_SIMD) && (defined (__SSE2__) || defined (_M_X64) || defined (_M_AMD64) || (defined (_M_IX86_FP) && _M_IX86_FP >= 2))
  #include <emmintrin.h>
  #define CHARM_SAT_SSE 1
-#elif defined (__aarch64__) || defined (_M_ARM64)
+#elif ! defined (CHARM_SAT_NO_SIMD) && (defined (__aarch64__) || defined (_M_ARM64))
  #include <arm_neon.h>
  #define CHARM_SAT_NEON 1
 #endif
@@ -143,6 +145,7 @@ inline V4 operator- (V4 a, V4 b) noexcept              { return { _mm_sub_ps (a.
 inline V4 operator* (V4 a, V4 b) noexcept              { return { _mm_mul_ps (a.v, b.v) }; }
 inline V4 operator/ (V4 a, V4 b) noexcept              { return { _mm_div_ps (a.v, b.v) }; }
 inline V4 vmin (V4 a, V4 b) noexcept                   { return { _mm_min_ps (a.v, b.v) }; }
+inline V4 vmax (V4 a, V4 b) noexcept                   { return { _mm_max_ps (a.v, b.v) }; }
 inline V4 vabs (V4 a) noexcept                         { return { _mm_andnot_ps (_mm_set1_ps (-0.0f), a.v) }; }
 inline M4 operator>= (V4 a, V4 b) noexcept             { return { _mm_cmpge_ps (a.v, b.v) }; }
 inline M4 operator< (V4 a, V4 b) noexcept              { return { _mm_cmplt_ps (a.v, b.v) }; }
@@ -160,6 +163,7 @@ inline V4 operator- (V4 a, V4 b) noexcept              { return { vsubq_f32 (a.v
 inline V4 operator* (V4 a, V4 b) noexcept              { return { vmulq_f32 (a.v, b.v) }; }
 inline V4 operator/ (V4 a, V4 b) noexcept              { return { vdivq_f32 (a.v, b.v) }; }
 inline V4 vmin (V4 a, V4 b) noexcept                   { return { vminq_f32 (a.v, b.v) }; }
+inline V4 vmax (V4 a, V4 b) noexcept                   { return { vmaxq_f32 (a.v, b.v) }; }
 inline V4 vabs (V4 a) noexcept                         { return { vabsq_f32 (a.v) }; }
 inline M4 operator>= (V4 a, V4 b) noexcept             { return { vcgeq_f32 (a.v, b.v) }; }
 inline M4 operator< (V4 a, V4 b) noexcept              { return { vcltq_f32 (a.v, b.v) }; }
@@ -177,6 +181,7 @@ inline V4 operator- (V4 a, V4 b) noexcept              { for (int i = 0; i < 4; 
 inline V4 operator* (V4 a, V4 b) noexcept              { for (int i = 0; i < 4; ++i) a.v[i] *= b.v[i]; return a; }
 inline V4 operator/ (V4 a, V4 b) noexcept              { for (int i = 0; i < 4; ++i) a.v[i] /= b.v[i]; return a; }
 inline V4 vmin (V4 a, V4 b) noexcept                   { for (int i = 0; i < 4; ++i) a.v[i] = std::min (a.v[i], b.v[i]); return a; }
+inline V4 vmax (V4 a, V4 b) noexcept                   { for (int i = 0; i < 4; ++i) a.v[i] = std::max (a.v[i], b.v[i]); return a; }
 inline V4 vabs (V4 a) noexcept                         { for (int i = 0; i < 4; ++i) a.v[i] = std::abs (a.v[i]); return a; }
 inline M4 operator>= (V4 a, V4 b) noexcept             { M4 r; for (int i = 0; i < 4; ++i) r.m[i] = a.v[i] >= b.v[i]; return r; }
 inline M4 operator< (V4 a, V4 b) noexcept              { M4 r; for (int i = 0; i < 4; ++i) r.m[i] = a.v[i] < b.v[i]; return r; }
@@ -282,6 +287,9 @@ inline void sqrt4 (float* x) noexcept
 struct FuzzCurve
 {
     float tp = 0.9f, tn = 1.2f, wp = 1.2f, wn = 1.6f, iwp = 1.0f / 1.2f, iwn = 1.0f / 1.6f;
+    /** q is floored at 1e-6 inside the polynomial so that q^2 .. q^9 never underflow into denormals
+        (an x86 denormal stall per sample near silence). The change in f and R is below 1e-12. */
+    static constexpr float kQFloor = 1.0e-6f;
 
     /** f(x). Branch-free: the side is picked by sign and the flat top is the knee at q = 1 (y = 3/4 w2 = t).
         Fuzz input is effectively random in sign and region, so branches would mispredict constantly. */
@@ -289,13 +297,14 @@ struct FuzzCurve
     {
         const bool p = x >= 0.0f;
         const float w2 = p ? wp : wn, q = std::min (std::abs (x) * (p ? iwp : iwn), 1.0f);
-        const float q2 = q * q, q6 = q2 * q2 * q2;
+        const float qf = std::max (q, kQFloor), q2 = qf * qf, q6 = q2 * q2 * q2;
         const float y = w2 * q * (1.0f - q6 * (1.0f - 0.75f * q));
         return p ? y : -y;
     }
     float slope (float x) const noexcept
     {
-        const float q = std::min (std::abs (x) * (x >= 0.0f ? iwp : iwn), 1.0f), q2 = q * q, q6 = q2 * q2 * q2;
+        const float q = std::max (std::min (std::abs (x) * (x >= 0.0f ? iwp : iwn), 1.0f), kQFloor);
+        const float q2 = q * q, q6 = q2 * q2 * q2;
         return 1.0f - q6 * (7.0f - 6.0f * q);
     }
 
@@ -308,7 +317,7 @@ struct FuzzCurve
     {
         State st;
         const bool p = x >= 0.0f;
-        const float w2 = p ? wp : wn, ax = std::abs (x), q = std::min (ax * (p ? iwp : iwn), 1.0f);
+        const float w2 = p ? wp : wn, ax = std::abs (x), q = std::max (std::min (ax * (p ? iwp : iwn), 1.0f), kQFloor);
         const float q2 = q * q, q6 = q2 * q2 * q2;
         st.x = x; st.s = p ? 1.0f : -1.0f; st.a = ax; st.t = p ? tp : tn;
         st.r = w2 * w2 * q2 * (0.5f - q6 * (0.125f - q * (1.0f / 12.0f))) - st.t * std::min (ax, w2);
@@ -331,7 +340,7 @@ struct FuzzCurve
         const M4 p1 = x1 >= zero;
         const V4 a1 = vabs (x1);
         const V4 t1 = select (p1, set4 (tp), set4 (tn)), w1 = select (p1, set4 (wp), set4 (wn));
-        const V4 q1 = vmin (a1 * select (p1, set4 (iwp), set4 (iwn)), one);
+        const V4 q1 = vmax (vmin (a1 * select (p1, set4 (iwp), set4 (iwn)), one), set4 (kQFloor));
         const V4 q1s = q1 * q1, q16 = q1s * q1s * q1s;
         const V4 r1 = w1 * w1 * q1s * (half - q16 * (set4 (0.125f) - q1 * set4 (1.0f / 12.0f))) - t1 * vmin (a1, w1);
         const V4 s1 = select (p1, one, zero - one);
@@ -354,7 +363,7 @@ struct FuzzCurve
             const V4 m = half * (x0 + x1);
             const M4 pm = m >= zero;
             const V4 qm = vmin (vabs (m) * select (pm, set4 (iwp), set4 (iwn)), one);
-            const V4 qms = qm * qm, qm6 = qms * qms * qms;
+            const V4 qmf = vmax (qm, set4 (kQFloor)), qms = qmf * qmf, qm6 = qms * qms * qms;
             const V4 ym = select (pm, set4 (wp), set4 (wn)) * qm * (one - qm6 * (one - set4 (0.75f) * qm));
             res = select (tiny, select (pm, ym, zero - ym), res);
         }
@@ -397,7 +406,7 @@ public:
         // Stage 2: the 2x signal only has content below fs/2 + transition, so its images sit above
         // 1.5 fs and a very wide transition (0.22) is enough.
         double c1[8], c2[8];
-        const double tbw1 = clampf ((float) (2.0 * (0.25 - 20000.0 / (2.0 * sr))), 0.04f, 0.22f);
+        const double tbw1 = std::min (0.22, std::max (0.04, 2.0 * (0.25 - 20000.0 / (2.0 * (double) sr))));
         const int n1 = saturator_detail::halfbandCoefsFor (100.0, tbw1, 8);
         const int n2 = 4;   // = halfbandCoefsFor (100, 0.22): 106.6 dB. processSamples() assumes 2 sections
         saturator_detail::designHalfband (n1, tbw1, c1);
@@ -514,6 +523,7 @@ private:
     static constexpr float kBiasRange = 0.5f;    // user bias -> offset in shaper units
     static constexpr float kFuzzGain = 2.0f;     // fuzz runs 6 dB hotter at the same drive
     static constexpr float kEngageSeconds = 0.02f;
+    static constexpr float kFadeInDrive = 0.25f; // the curve blends in from linear over drive 0..0.25
     static constexpr float kDcHz = 3.0f;         // -0.1 dB at 20 Hz, DC settles with tau = 53 ms
     static constexpr float kSilence = 1.0e-7f;   // -70 dBFS mean square: freeze level tracking below this
     static constexpr float kTrimRangeDb = 6.0f;
@@ -577,7 +587,7 @@ private:
         const float G = dbToGain (driveToDb (drive));
         d[kG] = G;
         d[kInvG] = 1.0f / G;
-        d[kK] = smoothstep (drive * 10.0f);               // curve fades in from linear over drive 0..0.1
+        d[kK] = smoothstep (drive * (1.0f / kFadeInDrive));   // curve fades in from linear over drive 0..0.25
 
         // Linear crossfade between neighbouring shapers. They are all driven by the same signal and so
         // strongly correlated, which means a linear (not equal-power) blend keeps the level steady.
@@ -726,7 +736,7 @@ private:
         double e = 0.0;
         for (int n = 0; n < len; ++n)
         {
-            const double l = left[n], r = right != nullptr ? right[n] : left[n];
+            const double l = (double) left[n], r = (double) (right != nullptr ? right[n] : left[n]);
             e += l * l + r * r;
         }
         accIn += e; accPre += e; accOut += e;
@@ -810,9 +820,12 @@ private:
             cl.dcY = std::abs (yL) < 1.0e-20f ? 0.0f : yL;
             cr.dcY = std::abs (yR) < 1.0e-20f ? 0.0f : yR;
 
-            eIn += (double) xL * xL + (double) xR * xR;
-            ePre += (double) eL * eL + (double) eR * eR;
-            eOut += (double) yL * yL + (double) yR * yR;
+            // squares in double: float squares of the ~1e-20 tails (or of tiny input) would be denormal
+            const double dxL = (double) xL, dxR = (double) xR, deL = (double) eL, deR = (double) eR;
+            const double dyL = (double) yL, dyR = (double) yR;
+            eIn += dxL * dxL + dxR * dxR;
+            ePre += deL * deL + deR * deR;
+            eOut += dyL * dyL + dyR * dyR;
 
             left[n] = xL + eng * (yL - xL);
             if (right != nullptr) right[n] = xR + eng * (yR - xR);
@@ -907,7 +920,7 @@ private:
         if (! levelInit && (initCount > 0 || msPre > kSilence))
         {
             // first audible signal after reset: average its first 10 ms and start the slow trackers there
-            initAccum += msPre;
+            initAccum += (double) msPre;
             if (++initCount >= initPeriods)
             {
                 levelInit = true;

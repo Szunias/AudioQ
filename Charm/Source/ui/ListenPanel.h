@@ -54,7 +54,7 @@ private:
     State state = State::idle;
     float progressShown = 0.0f;
     charm::Analyzer::Report report {};
-    juce::String message, classText, tempoText, brightnessText, hintText, progressText;
+    juce::String message, classText, tempoText, brightnessText, confidenceText, hintText, progressText;
     juce::TextLayout messageLayout;
     juce::Rectangle<float> cardArea, progressArea, hintArea;
     juce::Colour accent { 0xffffb547 };
