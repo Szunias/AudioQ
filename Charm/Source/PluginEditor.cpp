@@ -18,6 +18,7 @@ CharmAudioProcessorEditor::CharmAudioProcessorEditor (CharmAudioProcessor& p)
       header (p), listen (p), magic (p.getAPVTS()), flavours (p.getAPVTS()), controls (p.getAPVTS())
 {
     setLookAndFeel (&lnf);
+    setOpaque (true);
     addAndMakeVisible (canvas);
     canvas.setInterceptsMouseClicks (false, true);
     for (juce::Component* c : std::initializer_list<juce::Component*> { &header, &listen, &magic, &flavours, &controls, &bottom })
@@ -67,21 +68,20 @@ void CharmAudioProcessorEditor::resized()
     canvas.setTransform (juce::AffineTransform::scale (s));
     proc.setUiScale (s);
     backdrop = {};
+    composite = {};
 }
 
 void CharmAudioProcessorEditor::paint (juce::Graphics& g)
 {
-    g.fillAll (Theme::bg0);
-
-    const float s = (float) getWidth() / (float) kDesignW;
     const auto accent = mixAccent (accentPos, false);
 
     if (backdrop.isNull())
     {
-        // Grain + vignette, rendered once per size at the physical resolution.
+        // Base colour + vignette + grain, rendered once per size into an opaque image (a plain blit to draw).
         const int w = juce::jmax (1, getWidth()), h = juce::jmax (1, getHeight());
-        backdrop = juce::Image (juce::Image::ARGB, w, h, true);
+        backdrop = juce::Image (juce::Image::RGB, w, h, false);
         juce::Graphics bg (backdrop);
+        bg.fillAll (Theme::bg0);
         juce::ColourGradient vig (juce::Colours::transparentBlack, (float) w * 0.5f, (float) h * 0.42f,
                                   juce::Colours::black.withAlpha (0.55f), 0.0f, 0.0f, true);
         bg.setGradientFill (vig);
@@ -94,12 +94,32 @@ void CharmAudioProcessorEditor::paint (juce::Graphics& g)
         }
     }
 
-    // A wide, very soft accent bloom behind the knob takes the flavour's colour.
-    const auto c = juce::Point<float> ((226.0f + 214.0f) * s, (60.0f + 181.0f) * s);
-    juce::ColourGradient bloom (accent.withAlpha (0.11f), c.x, c.y, accent.withAlpha (0.0f), c.x + 360.0f * s, c.y, true);
-    g.setGradientFill (bloom);
-    g.fillRect (getLocalBounds());
-    g.drawImageAt (backdrop, 0, 0);
+    // A wide, very soft accent bloom behind the knob takes the flavour's colour. It is a smooth radial
+    // gradient, so it is rendered into a small image (1/8 of the design size) and drawn scaled up:
+    // a full-window gradient fill costs ~10 ms at 2x in the software renderer, the scaled image < 1 ms.
+    if (bloom.isNull() || bloomColour != accent)
+    {
+        bloomColour = accent;
+        constexpr int bw = kDesignW / 8, bh = kDesignH / 8;
+        if (bloom.isNull()) bloom = juce::Image (juce::Image::ARGB, bw, bh, true);
+        bloom.clear (bloom.getBounds());
+        juce::Graphics bg (bloom);
+        const float cx = (226.0f + 214.0f) / 8.0f, cy = (60.0f + 181.0f) / 8.0f;
+        juce::ColourGradient grad (accent.withAlpha (0.11f), cx, cy, accent.withAlpha (0.0f), cx + 360.0f / 8.0f, cy, true);
+        bg.setGradientFill (grad);
+        bg.fillAll();
+    }
+    if (composite.isNull() || compositeColour != accent)
+    {
+        // backdrop + bloom composited once per accent (only during a flavour cross-fade); steady-state
+        // painting is then a single opaque blit
+        compositeColour = accent;
+        composite = backdrop.createCopy();
+        juce::Graphics cg (composite);
+        cg.setImageResamplingQuality (juce::Graphics::mediumResamplingQuality);
+        cg.drawImage (bloom, composite.getBounds().toFloat());
+    }
+    g.drawImageAt (composite, 0, 0);
 }
 
 void CharmAudioProcessorEditor::refreshFromProcessor()
@@ -107,8 +127,8 @@ void CharmAudioProcessorEditor::refreshFromProcessor()
     proc.pullTelemetry (telemetry);
     proc.getVisTap().read (visDry.data(), visWet.data(), (int) visWet.size());
 
-    // flavour accent cross-fade (~150 ms)
-    const float target = (float) telemetry.flavour;
+    // flavour accent cross-fade (~150 ms); follows the parameter so it also works with audio stopped
+    const float target = (float) juce::jlimit (0, 5, (int) std::lround (proc.getAPVTS().getRawParameterValue (ParamIDs::flavour)->load()));
     const float prevPos = accentPos;
     accentPos += (target - accentPos) * 0.18f;
     if (std::abs (target - accentPos) < 0.002f) accentPos = target;

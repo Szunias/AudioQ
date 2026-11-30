@@ -590,29 +590,39 @@ void p15Editor()
         {
             auto f2 = save (*ed, "charm_dream_2x.png", 2.0f);
             report ("P15", "editor renders at 2x", f2.existsAsFile(), f2.getFullPathName());
-            const auto t0 = juce::Time::getMillisecondCounterHiRes();
+            // paint into one preallocated image, like a host's repaint (no per-frame image allocation)
+            juce::Image frame (juce::Image::ARGB, ed->getWidth(), ed->getHeight(), true);
             const int frames = 30;
+            double best = 1.0e9, sum = 0.0;
             for (int i = 0; i < frames; ++i)
             {
                 if (ce != nullptr) ce->refreshFromProcessor();
-                auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
-                juce::ignoreUnused (img);
+                const auto f0 = juce::Time::getMillisecondCounterHiRes();
+                {
+                    juce::Graphics g (frame);
+                    ed->paintEntireComponent (g, true);
+                }
+                const double ms = juce::Time::getMillisecondCounterHiRes() - f0;
+                best = std::min (best, ms);
+                sum += ms;
             }
-            const double avg = (juce::Time::getMillisecondCounterHiRes() - t0) / frames;
+            const double avg = sum / frames;
+            std::printf ("    editor frame: mean %.2f ms, best %.2f ms\n", avg, best);
             // per-component breakdown (children of the scaled canvas)
             if (auto* canvas = ed->getChildComponent (0))
                 for (auto* child : canvas->getChildren())
                 {
+                    juce::Image ci (juce::Image::ARGB, juce::jmax (1, child->getWidth()), juce::jmax (1, child->getHeight()), true);
                     const auto c0 = juce::Time::getMillisecondCounterHiRes();
                     for (int i = 0; i < 10; ++i)
                     {
                         if (ce != nullptr) ce->refreshFromProcessor();
-                        auto img = child->createComponentSnapshot (child->getLocalBounds(), true, 1.0f);
-                        juce::ignoreUnused (img);
+                        juce::Graphics g (ci);
+                        child->paintEntireComponent (g, true);
                     }
                     std::printf ("    paint %-16s %6.2f ms\n", typeid (*child).name(), (juce::Time::getMillisecondCounterHiRes() - c0) / 10.0);
                 }
-            report ("P15", "full editor repaint < 10 ms at 1x (software renderer)", avg < 10.0, juce::String (avg, 2) + " ms per frame");
+            report ("P15", "full editor repaint < 6 ms at 1x (software renderer)", avg < 6.0, juce::String (avg, 2) + " ms per frame");
         }
     }
 }

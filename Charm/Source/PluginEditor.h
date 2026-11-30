@@ -57,6 +57,11 @@ private:
     charm::CharmTelemetry telemetry;
     float accentPos = 0.0f;   // animated flavour index (cross-fade)
     juce::Image backdrop;     // cached background (grain + vignette), rebuilt on resize
+    juce::Image bloom;        // low-resolution radial accent bloom, re-tinted when the accent moves
+    juce::Colour bloomColour;
+    juce::Image composite;    // backdrop + bloom, rebuilt when the accent or the size changes
+    juce::Colour compositeColour;
+    juce::TooltipWindow tooltipWindow { this, 600 };
 
     std::unique_ptr<juce::ComponentBoundsConstrainer> constrainer;
 

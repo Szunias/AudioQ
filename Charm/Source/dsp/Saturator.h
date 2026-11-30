@@ -6,8 +6,9 @@
 //
 // Per channel (fs = host rate, everything between the up- and down-samplers runs at 4 fs):
 //
-//   x ─► P (tilt pre-emphasis) ─► 2x up ─► 2x up ─► shaper (ADAA) ─► tape HF loss ─► oversampled mix
-//     ─► 2x down ─► 2x down ─► D = exact inverse of P ─► DC blocker ─► engage crossfade with x ─► out
+//   x ─► P (tilt pre-emphasis) ─► 2x up ─► 2x up ─► HF-compensation FIR ─► shaper (ADAA) ─► dry/wet mix
+//     ─► 2x down ─► 2x down ─► D = exact inverse of P ─► tape HF loss ─► DC blocker ─► engage crossfade
+//     with x ─► out
 //
 // Design notes (details at each block):
 //  * Oversampling: two cascaded polyphase half-band IIR stages (elliptic, two allpass branches), designed
@@ -16,7 +17,7 @@
 //    between gives A0(z) A1(z) for each stage: a pure allpass (no ripple, no aliasing).
 //  * The dry part of the mix is blended inside the oversampled domain, so it goes through exactly the same
 //    filters (and the same P/D pair) as the wet part. Dry and wet are aligned in delay AND phase, so a parallel
-//    blend never comb-filters, whatever the filters' group delay (about 5.6 samples at 48 kHz, see
+//    blend never comb-filters, whatever the filters' group delay (5.1 samples at 48 kHz, see
 //    getGroupDelaySamples()).
 //  * Every shaper is a memoryless curve with a closed-form antiderivative, so first-order antiderivative
 //    anti-aliasing (ADAA) runs on top of the 4x oversampling. The ADAA output is the average of the curve
@@ -28,8 +29,12 @@
 //  * Auto gain = model-predicted makeup + slow measured trim (see updateGain()).
 //
 // Real-time safety: prepare() does all the set-up work, and process() does no allocation, locking,
-// I/O or exceptions. Denormals cannot build up: a -300 dBFS DC offset keeps every recursive state in the
-// normal float range, and the few states that can decay to zero are flushed.
+// I/O or exceptions. Denormals cannot build up: a -300 dBFS DC offset (injected before the up-sampler and
+// again after the shaper, where a bias would absorb it) keeps every recursive state in the normal float
+// range. The few states that can still decay to zero are flushed. Level energies are summed in double,
+// and the fuzz polynomial floors q so that its high powers never underflow.
+//
+// CPU (stereo, 48 kHz, x86-64 SSE2): about 0.55-0.7 % of one core (see Tests/unit/saturator_test.cpp).
 
 #include "Common.h"
 
@@ -444,13 +449,13 @@ public:
 
     void reset()
     {
-        snapToTargets();
-        ePreFast = eInSlow = eOutSlow = 0.0f;
+        ePreFast = ePreSlow = eInSlow = eOutSlow = 0.0f;
         lvlPreDb = kNominalDb;
-        levelInit = false; initCount = 0; initAccum = 0.0;
+        levelInit = false; initCount = 0; initAccum = initAccumIn = 0.0;
         trimDb = 0.0f;
         periodLeft = 0;
         accIn = accPre = accOut = 0.0;
+        snapToTargets();
         snapPending = true;
     }
 
@@ -639,12 +644,13 @@ private:
     }
 
     /** Auto gain = prediction x trim.
-        Prediction: evaluate the current static curve on a sine whose RMS is the slow (300 ms, dB-domain)
-        RMS of the pre-emphasised input, which is the signal the shaper actually sees. The makeup that
-        restores that RMS (DC removed, as the DC blocker will do) follows drive, character, bias and tone
-        changes with no lag, so automation never pumps.
-        Trim: an integrator on the measured 300 ms RMS of input vs. output corrects whatever the sine
-        model misses (crest factor, emphasis, memory, HF loss), clamped to +-6 dB and frozen in silence. */
+        Prediction: evaluate the current static curve on a sine whose RMS is the tracked level of the
+        pre-emphasised input (see trackLevels()), which is the signal the shaper actually sees. The makeup
+        that restores that RMS (DC removed, as the DC blocker will do) follows drive, character, bias and
+        tone changes with no lag, so automation never pumps.
+        Trim: an integrator (1 s) on the measured 300 ms RMS of input vs. output corrects whatever the sine
+        model misses (crest factor, emphasis, memory, HF loss). It is clamped to +-6 dB and frozen during
+        level transitions and in silence. */
     void updateGain (float* d) const noexcept
     {
         const float r = dbToGain (lvlPreDb);
@@ -681,7 +687,6 @@ private:
             // (Re)start from clean states. Their start-up transient is hidden: the crossfade weight is
             // still ~0 while it rings out.
             resetProcessingState (kBiasRange * sBias);
-            trimDb = 0.0f;
             eOutSlow = eInSlow;
         }
         periodBypassed = ! periodOn && engagePos <= 0.0f;
@@ -914,32 +919,45 @@ private:
     }
 
     /** Level envelopes for the auto gain (stereo-linked mean squares of input, pre-emphasised input and
-        output, one value per control period). */
+        output, one value per control period).
+        Shaper level estimate L = min (L300, L50 + 3 dB):
+          * L300 is the 300 ms RMS (energy average) of the pre-emphasised input. An energy average is
+            dominated by the loudest recent material, so a jump from quiet to loud reaches the new level
+            within ~20 ms. No swell.
+          * Going from loud to quiet, an energy average keeps the loud history for seconds. Capping it at
+            3 dB above the 50 ms level stops the makeup from hanging high and boosting the quiet part.
+        The trim compares the 300 ms RMS of input and output. It integrates only while the level is
+        steady (|L50 - L| < 3 dB), so transitions cannot wind it up. In silence every tracker holds, so
+        material that comes back at the same level needs no re-convergence. */
     void trackLevels (float msIn, float msPre, float msOut) noexcept
     {
-        if (! levelInit && (initCount > 0 || msPre > kSilence))
-        {
-            // first audible signal after reset: average its first 10 ms and start the slow trackers there
-            initAccum += (double) msPre;
-            if (++initCount >= initPeriods)
-            {
-                levelInit = true;
-                ePreFast = (float) (initAccum / initCount);
-                if (ePreFast > kSilence) lvlPreDb = 10.0f * std::log10 (ePreFast);
-            }
-        }
-        ePreFast = sanitize (ePreFast + (msPre - ePreFast) * cFast);
-        eInSlow = sanitize (eInSlow + (msIn - eInSlow) * cSlow);
-        eOutSlow = periodFullyOn ? sanitize (eOutSlow + (msOut - eOutSlow) * cSlow) : eInSlow;
+        if (msPre <= kSilence && msIn <= kSilence) return;   // silent period: hold everything
 
-        if (levelInit && ePreFast > kSilence && eInSlow > kSilence)
+        if (! levelInit)
         {
-            lvlPreDb += (10.0f * std::log10 (ePreFast) - lvlPreDb) * cSlow;   // 300 ms, in dB
-            if (periodFullyOn && eOutSlow > 1.0e-12f)
-            {
-                const float errDb = 10.0f * std::log10 (eInSlow / eOutSlow);
-                trimDb = clampf (trimDb + errDb * cTrim, -kTrimRangeDb, kTrimRangeDb);
-            }
+            // first audible signal after reset: average its first 10 ms and start the trackers there
+            initAccum += (double) msPre;
+            initAccumIn += (double) msIn;
+            if (++initCount < initPeriods) return;
+            levelInit = true;
+            ePreFast = ePreSlow = std::max ((float) (initAccum / initCount), kSilence);
+            eInSlow = eOutSlow = std::max ((float) (initAccumIn / initCount), kSilence);
+        }
+        ePreFast += (msPre - ePreFast) * cFast;
+        ePreSlow += (msPre - ePreSlow) * cSlow;
+        eInSlow += (msIn - eInSlow) * cSlow;
+        eOutSlow = periodFullyOn ? eOutSlow + (msOut - eOutSlow) * cSlow : eInSlow;
+        ePreFast = std::max (ePreFast, 1.0e-12f);
+        ePreSlow = std::max (ePreSlow, 1.0e-12f);
+        eInSlow = std::max (eInSlow, 1.0e-12f);
+        eOutSlow = std::max (eOutSlow, 1.0e-12f);
+
+        const float l50 = 10.0f * std::log10 (ePreFast);
+        lvlPreDb = std::min (10.0f * std::log10 (ePreSlow), l50 + 3.0f);
+        if (periodFullyOn && std::abs (l50 - lvlPreDb) < 3.0f)
+        {
+            const float errDb = 10.0f * std::log10 (eInSlow / eOutSlow);
+            trimDb = clampf (trimDb + errDb * cTrim, -kTrimRangeDb, kTrimRangeDb);
         }
     }
 
@@ -966,9 +984,9 @@ private:
     float engagePos = 0.0f;
 
     // ---- auto gain ----
-    double accIn = 0.0, accPre = 0.0, accOut = 0.0, initAccum = 0.0;
+    double accIn = 0.0, accPre = 0.0, accOut = 0.0, initAccum = 0.0, initAccumIn = 0.0;
     int initCount = 0;
-    float ePreFast = 0.0f, eInSlow = 0.0f, eOutSlow = 0.0f, lvlPreDb = kNominalDb, trimDb = 0.0f;
+    float ePreFast = 0.0f, ePreSlow = 0.0f, eInSlow = 0.0f, eOutSlow = 0.0f, lvlPreDb = kNominalDb, trimDb = 0.0f;
     bool levelInit = false;
 
     Chan chans[2];

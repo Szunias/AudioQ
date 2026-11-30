@@ -75,6 +75,14 @@ public:
         float dynamicRangeDb = 0;  ///< p90 - p10 of 10 ms block levels
         float attackSteepness = 0; ///< median largest-block share of onset rises (0 soft .. 1 instant)
         float onsetStrength = 0;   ///< median flux peak height of detected onsets
+        // experimental
+        float upperFlatness = 0;
+        float noiseHitsPerSecond = 0;
+        float upperHitsPerSecond = 0;
+        float balP10 = 0, balP50 = 0, balP90 = 0;
+        float centroidSpread = 0;
+        float fluxMedian = 0;
+        float occ25 = 0, specSpreadOct = 0, upperRe = 0, comod = 0, upHarm = 0;
     };
 
     struct Report
@@ -151,6 +159,7 @@ public:
         fft  = std::make_unique<RealFFT> (kOrder);
         fft2 = std::make_unique<RealFFT> (kOrder + 1);
         fbuf.assign ((size_t) (2 * kN + 2), 0.0f);
+        fbuf2.assign ((size_t) (2 * kN + 2), 0.0f);
         power.assign ((size_t) (kN / 2 + 1), 0.0f);
 
         win.resize ((size_t) kN);
@@ -185,10 +194,15 @@ public:
         }
         numBands = (int) bandEdges.size() - 1;
         bandHist.assign ((size_t) (numBands * (kFluxLag + 1)), 0.0f);
+        bandAcc.assign ((size_t) numBands, 0.0);
 
         maxFrames = maxSamples / kHop + 2;
         frameE.assign ((size_t) maxFrames, 0.0f);
         frameFlat.assign ((size_t) maxFrames, 0.0f);
+        frameLow.assign ((size_t) maxFrames, 0.0f);
+        frameUp.assign ((size_t) maxFrames, 0.0f);
+        frameUpFlat.assign ((size_t) maxFrames, 0.0f);
+        frameCent.assign ((size_t) maxFrames, 0.0f);
         flux.assign ((size_t) maxFrames, 0.0f);
         novelty.assign ((size_t) maxFrames, 0.0f);
         blockE.assign ((size_t) maxFrames, 0.0f);
@@ -314,12 +328,14 @@ public:
         const int kLow = (int) std::floor (250.0 / binHz);
         const int kFlat0 = std::max (1, (int) std::lround (60.0 / binHz));
         const int kFlat1 = std::min (kN / 2, (int) std::lround (std::min (5000.0, 0.45 * fa) / binHz));
+        const int kUp0 = (int) std::lround (1200.0 / binHz);
         double wsum2 = 0;
         for (int i = 0; i < kN; ++i) wsum2 += (double) win[(size_t) i] * win[(size_t) i];
         const double eRef = 0.5 * kN * meanSq * wsum2;                 // expected one-sided frame energy
         const double bandRef = eRef / numBands;
         double cNum = 0, cDen = 0, lowE = 0;
         std::fill (bandHist.begin(), bandHist.end(), 0.0f);
+        std::fill (bandAcc.begin(), bandAcc.end(), 0.0);
 
         for (int t = 0; t < F; ++t)
         {
@@ -342,6 +358,17 @@ public:
             const double am = ef / nk + floorP;
             frameFlat[(size_t) t] = (float) std::min (1.0, std::exp (lsum / nk) / am);
             frameE[(size_t) t] = (float) e;
+            {
+                double ue = 0, ul = 0;
+                for (int k = kUp0; k <= kFlat1; ++k) ue += power[(size_t) k];
+                const int nu = kFlat1 - kUp0 + 1;
+                const double fl = ue / nu * 1.0e-6 + 1e-30;
+                for (int k = kUp0; k <= kFlat1; ++k) ul += std::log (power[(size_t) k] + fl);
+                frameUp[(size_t) t] = (float) ue;
+                frameUpFlat[(size_t) t] = (float) std::min (1.0, std::exp (ul / nu) / (ue / nu + fl));
+                frameLow[(size_t) t] = (float) lowe;
+                frameCent[(size_t) t] = (float) (e > 0 ? num / e : 0.0);
+            }
             cNum += num; cDen += e; lowE += lowe;
 
             // banded log-magnitude flux
@@ -352,6 +379,7 @@ public:
             {
                 double be = 0;
                 for (int k = bandEdges[(size_t) bnd]; k < bandEdges[(size_t) bnd + 1]; ++k) be += power[(size_t) k];
+                bandAcc[(size_t) bnd] += be;
                 const float lv = (float) std::log1p (10.0 * std::sqrt (be / bandRef));
                 if (t >= kFluxLag) fx += std::max (0.0f, lv - old[bnd]);
                 cur[bnd] = lv;
@@ -373,6 +401,7 @@ public:
             }
             ft.flatness = (float) (wsum > 0 ? fsum / wsum : 0.0);
         }
+        experimental (F, eRef, len, r);
 
         // ------------------------------------------------------------ onsets
         const double frameRate = fa / kHop;
@@ -682,6 +711,7 @@ private:
             maxE = std::max (maxE, e);
         }
         double salSum = 0; int salCnt = 0;
+        upHarmSum = 0; upHarmW = 0;
         for (int t = 0; t < P; ++t)
         {
             const bool use = pitchSal[(size_t) t] > maxE * 1.0e-3;   // within 30 dB of the loudest frame
@@ -692,10 +722,31 @@ private:
             for (int i = 0; i < kN; ++i) b[i] = fr[i] * win[(size_t) i];
             for (int i = kN; i < 2 * kN + 2; ++i) b[i] = 0.0f;
             fft2->forward (b);
-            for (int k = 0; k <= kN; ++k)
+            double upE = 0;
             {
-                const float p = b[2 * k] * b[2 * k] + b[2 * k + 1] * b[2 * k + 1];
-                b[2 * k] = p; b[2 * k + 1] = 0.0f;
+                const int kc = (int) std::lround (300.0 / (fa / (2.0 * kN)));
+                float* c = fbuf2.data();
+                for (int k = 0; k <= kN; ++k)
+                {
+                    const float p = b[2 * k] * b[2 * k] + b[2 * k + 1] * b[2 * k + 1];
+                    b[2 * k] = p; b[2 * k + 1] = 0.0f;
+                    c[2 * k] = k >= kc ? p : 0.0f; c[2 * k + 1] = 0.0f;
+                    if (k >= kc) upE += p;
+                }
+                fft2->inverse (c);
+                if (c[0] > 1e-20f)
+                {
+                    float bv = 0;
+                    for (int tau = tauMin; tau <= tauMax; ++tau)
+                    {
+                        const float v = (c[tau] / c[0]) / winAcf[(size_t) tau];
+                        const float vm = (c[tau - 1] / c[0]) / winAcf[(size_t) (tau - 1)];
+                        const float vp = (c[tau + 1] / c[0]) / winAcf[(size_t) (tau + 1)];
+                        if (v > vm && v >= vp && v > bv) bv = v;
+                    }
+                    const double w = std::sqrt (upE);
+                    upHarmSum += w * clampf (bv, 0.0f, 1.0f); upHarmW += w;
+                }
             }
             fft2->inverse (b);
             const float r0 = b[0];
@@ -729,6 +780,7 @@ private:
             salSum += sal; ++salCnt;
         }
         ft.pitchSalience = salCnt > 0 ? (float) (salSum / salCnt) : 0.0f;
+        ft.upHarm = upHarmW > 0 ? (float) (upHarmSum / upHarmW) : 0.0f;
 
         // wobble: |delta f0| inside sustained voiced segments (>= 5 frames ~ 100 ms of salient pitch in the
         // 85..1000 Hz singing range, steps < 100 cents). Note changes, octave errors, kick-drum glides
@@ -754,6 +806,88 @@ private:
 
     void classify (Report& r) const noexcept;
 
+    void experimental (int F, double eRef, int len, Report& r) noexcept
+    {
+        Features& ft = r.features;
+        double maxE = 0;
+        for (int t = 0; t < F; ++t) maxE = std::max (maxE, (double) frameE[(size_t) t]);
+        // upper flatness weighted by sqrt upper energy, frames where upper >= -45 dB re eRef
+        double fs = 0, ws = 0;
+        for (int t = 0; t < F; ++t)
+            if (frameUp[(size_t) t] > eRef * 3.0e-5)
+            { const double w = std::sqrt ((double) frameUp[(size_t) t]); fs += w * frameUpFlat[(size_t) t]; ws += w; }
+        ft.upperFlatness = (float) (ws > 0 ? fs / ws : 0.0);
+        // upper-band bursts
+        const double frameRate = fa / kHop;
+        const int back = (int) std::lround (0.08 * frameRate);
+        const int minGap = (int) std::lround (0.05 * frameRate);
+        int hits = 0, nhits = 0, last = -1000;
+        for (int t = 1; t + 1 < F; ++t)
+        {
+            const double u = frameUp[(size_t) t];
+            if (! (u >= frameUp[(size_t) (t - 1)] && u > frameUp[(size_t) (t + 1)])) continue;
+            if (u < eRef * 3.0e-5) continue;
+            double mn = u;
+            for (int j = std::max (0, t - back); j < t; ++j) mn = std::min (mn, (double) frameUp[(size_t) j]);
+            if (10.0 * std::log10 ((u + 1e-30) / (mn + 1e-30)) < 9.0) continue;
+            if (t - last < minGap) continue;
+            last = t; ++hits;
+            if (frameUpFlat[(size_t) t] >= 0.25f) ++nhits;
+        }
+        const double secs = std::max (0.25, len / fa);
+        ft.upperHitsPerSecond = (float) (hits / secs);
+        ft.noiseHitsPerSecond = (float) (nhits / secs);
+        // balance
+        int n = 0;
+        for (int t = 0; t < F; ++t)
+            if (frameE[(size_t) t] > maxE * 1.0e-3)
+            {
+                const double lo = frameLow[(size_t) t] + frameE[(size_t) t] * 1e-4, hi = std::max (0.0, (double) frameE[(size_t) t] - frameLow[(size_t) t]) + frameE[(size_t) t] * 1e-4;
+                scratch[(size_t) n++] = (float) (10.0 * std::log10 ((hi + 1e-30) / (lo + 1e-30)));
+            }
+        ft.balP10 = percentile (scratch.data(), n, 0.1f);
+        ft.balP50 = percentile (scratch.data(), n, 0.5f);
+        ft.balP90 = percentile (scratch.data(), n, 0.9f);
+        double s1 = 0, s2 = 0; int m = 0;
+        for (int t = 0; t < F; ++t)
+            if (frameE[(size_t) t] > maxE * 1.0e-3 && frameCent[(size_t) t] > 0)
+            { const double l = std::log2 (frameCent[(size_t) t]); s1 += l; s2 += l * l; ++m; }
+        ft.centroidSpread = m > 1 ? (float) std::sqrt (std::max (0.0, s2 / m - (s1 / m) * (s1 / m))) : 0.0f;
+        for (int t = 0; t < F; ++t) scratch[(size_t) t] = flux[(size_t) t];
+        ft.fluxMedian = median (scratch.data(), F);
+        // long-term band spectrum
+        double bmax = 0; for (int b = 0; b < numBands; ++b) bmax = std::max (bmax, bandAcc[(size_t) b]);
+        int occ = 0; double wsum = 0, m1 = 0, m2 = 0, upS = 0;
+        const double binHz = fa / kN;
+        for (int b = 0; b < numBands; ++b)
+        {
+            const double L = 10.0 * std::log10 ((bandAcc[(size_t) b] + 1e-30) / (bmax + 1e-30));
+            if (L >= -25.0) ++occ;
+            const double w = std::max (0.0, L + 40.0);
+            const double lf = std::log2 (0.5 * (bandEdges[(size_t) b] + bandEdges[(size_t) b + 1]) * binHz);
+            wsum += w; m1 += w * lf; m2 += w * lf * lf;
+            if (bandEdges[(size_t) b] * binHz >= 1200.0) upS += bandAcc[(size_t) b];
+        }
+        ft.occ25 = (float) occ / (float) numBands;
+        ft.specSpreadOct = wsum > 0 ? (float) std::sqrt (std::max (0.0, m2 / wsum - (m1 / wsum) * (m1 / wsum))) : 0.0f;
+        ft.upperRe = (float) (10.0 * std::log10 ((upS + 1e-30) / (bmax + 1e-30)));
+        {
+            double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0; int c = 0;
+            for (int t = 0; t < F; ++t)
+                if (frameE[(size_t) t] > maxE * 1.0e-3)
+                {
+                    const double a = 10.0 * std::log10 (frameLow[(size_t) t] + maxE * 1e-6);
+                    const double b = 10.0 * std::log10 (frameUp[(size_t) t] + maxE * 1e-6);
+                    sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b; ++c;
+                }
+            if (c > 2)
+            {
+                const double va = saa / c - (sa / c) * (sa / c), vb = sbb / c - (sb / c) * (sb / c), cv = sab / c - (sa / c) * (sb / c);
+                ft.comod = (va > 1e-9 && vb > 1e-9) ? (float) (cv / std::sqrt (va * vb)) : 0.0f;
+            }
+        }
+    }
+
     static constexpr double kMinBpm = 60.0, kMaxBpm = 190.0, kPriorCentre = 110.0, kPriorSigma = 0.6;
 
     // ---- configuration
@@ -777,6 +911,10 @@ private:
     int maxSamples = 0, maxFrames = 0, maxPitchFrames = 0, numBands = 0;
     std::vector<float> xbuf, fbuf, power, win, winAcf, bandHist;
     std::vector<int> bandEdges, onsets;
+    std::vector<float> frameLow, frameUp, frameUpFlat, frameCent;
+    std::vector<double> bandAcc;
+    std::vector<float> fbuf2;
+    double upHarmSum = 0, upHarmW = 0;
     std::vector<float> frameE, frameFlat, flux, novelty, blockE, scratch, acf, pitchSal, pitchHz;
     std::unique_ptr<RealFFT> fft, fft2;
     float tempoSalience = 0;
