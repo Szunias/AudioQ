@@ -165,6 +165,7 @@ public:
             for (int j = 0; j < todo; ++j, ++i)
             {
                 const float fb = fbRamp.next(), pp = ppRamp.next(), wd = widthRamp.next(), g = apgRamp.next();
+                const float rc = rotC.next(), rs = rotS.next();   // linear between points on the unit circle: |.| <= 1
 
                 float play[2], fbk[2];
                 for (int c = 0; c < 2; ++c)
@@ -179,12 +180,19 @@ public:
                 }
 
                 const float xL = sanitize (inL[i]), xR = sanitize (inR[i]);
-                // Ping-pong: the input is folded to mono and recorded on the left only, and the feedback
-                // crosses over, so a centred source bounces L, R, L ... The matrix [[1-p, p], [p, 1-p]] has
-                // eigenvalues 1 (mid) and 1-2p (side): the loop gain never exceeds `feedback`.
+                // Ping-pong: the input is folded to mono and recorded on the left only, and the feedback is
+                // rotated between the channels by theta = pingPong * pi/2:
+                //     recL = c fbL - s fbR,   recR = s fbL + c fbR      (c = cos theta, s = sin theta)
+                // At 1 this is a swap, so a centred source bounces L, R, L, R ... Being orthogonal, the matrix
+                // is lossless for ANY correlation between the channels: the loop gain is exactly `feedback`
+                // (decay, runaway behaviour and stereo width do not depend on pingPong). A linear cross-blend
+                // [[1-p, p], [p, 1-p]] would instead damp the side signal by |1-2p| per repeat (mono collapse
+                // around 0.5) and lose energy whenever wow/diffusion decorrelate the two paths.
+                // (The price: at 1 every second pair of repeats is polarity-inverted, + + - - ..., which is
+                // inaudible for separated echoes.)
                 const float mono = 0.5f * (xL + xR);
-                const float recL = xL + pp * (mono - xL) + fb * (fbk[0] + pp * (fbk[1] - fbk[0]));
-                const float recR = xR * (1.0f - pp)      + fb * (fbk[1] + pp * (fbk[0] - fbk[1]));
+                const float recL = xL + pp * (mono - xL) + fb * (rc * fbk[0] - rs * fbk[1]);
+                const float recR = xR * (1.0f - pp)      + fb * (rs * fbk[0] + rc * fbk[1]);
                 record (ch[0], recL);
                 record (ch[1], recR);
 
@@ -325,6 +333,7 @@ private:
         diffS = tgt.diffusion; ageS = tgt.age; wowS = tgt.wow;
         logLc = logLcT; logHc = logHcT;
         fbRamp.reset (fbS); ppRamp.reset (ppS); widthRamp.reset (widthS); apgRamp.reset (kApMaxGain * diffS);
+        rotC.reset (std::cos (0.5f * kPi * ppS)); rotS.reset (std::sin (0.5f * kPi * ppS));
         for (int c = 0; c < 2; ++c)
         {
             Channel& k = ch[c];
@@ -352,6 +361,8 @@ private:
 
         fbRamp.setTarget (fbS, kCtrl);
         ppRamp.setTarget (ppS, kCtrl);
+        rotC.setTarget (std::cos (0.5f * kPi * ppS), kCtrl);
+        rotS.setTarget (std::sin (0.5f * kPi * ppS), kCtrl);
         widthRamp.setTarget (widthS, kCtrl);
         apgRamp.setTarget (kApMaxGain * diffS, kCtrl);
 
@@ -425,7 +436,7 @@ private:
     // smoothed (control-rate) values and per-sample ramps
     float fbS = 0.4f, ppS = 0, widthS = 1, diffS = 0, ageS = 0.3f, wowS = 0.2f;
     float logLc = std::log (120.0f), logHc = std::log (6000.0f);
-    Ramp fbRamp, ppRamp, widthRamp, apgRamp;
+    Ramp fbRamp, ppRamp, widthRamp, apgRamp, rotC, rotS;
     float cGain = 0, cTone = 0, cSlow = 0, cWow = 0;
     double glidePos = 0, glideRate = 0;
     float envRel = 0;

@@ -567,6 +567,9 @@ void dumpRow (const char* name, const Analyzer::Report& r)
                  Analyzer::className (r.sourceClass), r.classConfidence, r.bpm, r.bpmConfidence, r.brightness, f.flatness,
                  f.lowRatio, r.onsetsPerSecond, f.regularity, f.pitchSalience, f.pitchWobble, f.dynamicRangeDb, f.attackSteepness,
                  r.crestDb, r.levelDb, f.onsetStrength);
+    std::printf ("      p:");
+    for (int c = 0; c < Analyzer::kNumClasses; ++c) std::printf (" %s %.2f", Analyzer::className (c), r.classScores[c]);
+    std::printf ("\n");
 }
 } // namespace
 

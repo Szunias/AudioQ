@@ -20,10 +20,13 @@
 //   jumps on loop points, rate changes while synced): the trajectory is C1-continuous, so not even a
 //   kink (which a single one-pole leaves at the onset of a jump) reaches the gains or the cutoff. The
 //   smoother's group delay (2 a/(1-a) control ticks) is compensated by evaluating the LFO that far
-//   ahead, so the modulation stays exactly on the grid. A genuine phase discontinuity (host loop/locate,
-//   or a rate change while synced, detected as a transport phase error > 0.002 cycles) slows the
-//   smoother to 6 ms poles and eases the time constant back to 1.5 ms over 40 ms (quadratic), so the
-//   modulators glide to the new position instead of snapping, and the hand-back is itself kink-free.
+//   ahead, so the modulation stays exactly on the grid.
+// - Transport lock is a PLL, not a phase overwrite. The LFO phase is  base + offset, where `base`
+//   free-runs at the tempo and `offset` is a critically damped 2-pole (2 x 8 ms) smoothed copy of the
+//   offset the transport asks for. Steady playback has zero error (exact lock). A loop/locate jump, a
+//   rate change while synced, or a host tempo that disagrees with `bpm` only moves the offset target;
+//   the phase then bends there C1-continuously (~50 ms), so the modulators never step or kink (a phase
+//   jump through even the 2-pole modulator smoother would leave a curvature step = an HF tick).
 // - Depths/shape/phase are smoothed with a 40 ms one-pole at control rate (snapped when within 1e-6).
 // - Waveform. shape morphs sine -> soft square with  y = tanh(k sin x) / tanh(k),  k = 9 shape^1.5.
 //   k -> 0 is exactly the sine, so the morph is continuous; at k = 9 the edges still take ~8 % of the
@@ -77,7 +80,8 @@ public:
 
         aParam = std::exp (-(float) ctl / (0.040f * sr));
         aMod   = std::exp (-(float) ctl / (0.0015f * sr));
-        glideLen = (int) std::ceil (0.040 * (double) sr / (double) ctl);
+        aLead = std::exp (-(float) ctl / (0.020f * sr));
+        aOff = std::exp (-(double) ctl / (0.008 * (double) sr));
         modLeadSamples = 2.0 * (double) ctl * (double) aMod / (1.0 - (double) aMod);
         voiceLpA = std::exp (-kTwoPi * std::min (9000.0f, 0.4f * sr) / sr);
         fOpen = std::min (20000.0f, 0.45f * sr);
@@ -95,11 +99,12 @@ public:
         dPan = tgt.pan; dTrem = tgt.tremolo; dFilt = tgt.filter; dChor = tgt.chorus;
         shapeS = tgt.shape; phaseOff = tgt.phase;
         lfoPhase = 0.0;
-        glideTicks = 0;
+        offTarget = offS1 = offS = 0.0;
         for (int v = 0; v < 3; ++v) { cPh[v] = kTapPhase0[v]; sPh[v] = kSlowPhase0[v]; }
 
         // Initialise the de-click smoothers on the waveform itself so playback starts on the curve.
-        const double ph = lfoPhase + modLeadSamples * increment();
+        leadPhase = modLeadSamples * increment();
+        const double ph = lfoPhase + leadPhase;
         const float s = (float) std::sin (2.0 * kPiD * (ph + phaseOff));
         const float c = (float) std::cos (2.0 * kPiD * (ph + phaseOff));
         const float k = shapeK (shapeS);
@@ -141,13 +146,12 @@ public:
         if (transportPending)
         {
             transportPending = false;
-            // lfoPhase is defined as the raw phase at the next control tick, ctlCounter samples from now.
+            // Transport phase at the next control tick (ctlCounter samples from now), compared with where
+            // the PLL is heading (base + offset target); only the offset target moves.
             const double ph = transportBeats / (double) tgt.rateBeats + (double) ctlCounter * increment();
-            const double target = ph - std::floor (ph);
-            double err = target - lfoPhase;
+            double err = ph - (lfoPhase + offTarget);
             err -= std::round (err);
-            if (std::abs (err) > 0.002) glideTicks = glideLen;   // loop / locate / synced rate change
-            lfoPhase = target;
+            offTarget += err;
         }
 
         int i = 0;
@@ -162,7 +166,7 @@ public:
     }
 
     /** Current raw LFO phase in [0, 1) (for UI pulsing; audio-thread value, not synchronised). */
-    double getPhase() const noexcept { return lfoPhase; }
+    double getPhase() const noexcept { const double p = lfoPhase + offS; return p - std::floor (p); }
 
 private:
     static constexpr double kPiD = 3.14159265358979323846;
@@ -273,8 +277,15 @@ private:
         }
 
         const double inc = increment();
-        const double phaseEnd = lfoPhase + inc * (double) ctl;     // raw phase at the end of this span
-        lfoPhase = phaseEnd - std::floor (phaseEnd);
+        const double baseEnd = lfoPhase + inc * (double) ctl;      // free-running phase at the end of this span
+        lfoPhase = baseEnd - std::floor (baseEnd);
+        offS1 = offTarget + (offS1 - offTarget) * aOff;            // PLL offset: critically damped 2-pole
+        offS  = offS1 + (offS - offS1) * aOff;
+        {   // keep the offset bounded (shift all three by whole cycles: no audible effect)
+            const double k = std::floor (offTarget);
+            offTarget -= k; offS1 -= k; offS -= k;
+        }
+        const double phaseEnd = baseEnd + offS;
 
         const float dt = (float) ctl / sr;
         for (int v = 0; v < 3; ++v)
@@ -283,20 +294,17 @@ private:
             sPh[v] += kSlowRate[v] * dt; sPh[v] -= std::floor (sPh[v]);
         }
 
-        // Evaluate ahead by the de-click smoother's group delay so the result lands on the grid.
-        const double ph = phaseEnd + modLeadSamples * inc + (double) phaseOff;
+        // Evaluate ahead by the de-click smoother's group delay so the result lands on the grid. The lead
+        // (in cycles) scales with the rate, so it is itself smoothed (20 ms): a rate change then bends
+        // the phase instead of stepping it.
+        leadPhase = modLeadSamples * inc + (leadPhase - modLeadSamples * inc) * (double) aLead;
+        const double ph = phaseEnd + leadPhase + (double) phaseOff;
         const double w = 2.0 * kPiD * (ph - std::floor (ph));
         const float k = shapeK (shapeS);
         const float s = shaped ((float) std::sin (w), k);
         const float c = shaped ((float) std::cos (w), k);
-        float a = aMod;
-        if (glideTicks > 0)
-        {
-            const float t = (float) glideTicks-- / (float) glideLen;     // 1 -> 0 over the glide
-            a = std::exp (-(float) ctl / ((0.0015f + 0.0045f * t * t) * sr));
-        }
-        uPan1 = s + (uPan1 - s) * a;   uPan = uPan1 + (uPan - uPan1) * a;
-        uCos1 = c + (uCos1 - c) * a;   uCos = uCos1 + (uCos - uCos1) * a;
+        uPan1 = s + (uPan1 - s) * aMod;   uPan = uPan1 + (uPan - uPan1) * aMod;
+        uCos1 = c + (uCos1 - c) * aMod;   uCos = uCos1 + (uCos - uCos1) * aMod;
 
         computeTargets (next);
 
@@ -417,14 +425,16 @@ private:
     bool prepared = false;
 
     float aParam = 0.0f, aMod = 0.0f, voiceLpA = 0.0f, fOpen = 20000.0f, log2Open = 14.29f;
-    int glideLen = 1, glideTicks = 0;
+    float aLead = 0.0f;
+    double leadPhase = 0.0;
+    double aOff = 0.0, offTarget = 0.0, offS1 = 0.0, offS = 0.0;   // transport PLL offset (cycles)
     double modLeadSamples = 0.0;
 
     // smoothed parameters (+ value at the previous tick, for the bypass decision)
     float dPan = 0, dTrem = 0, dFilt = 0, dChor = 0, shapeS = 0, phaseOff = 0;
     float prevPan = 0, prevTrem = 0, prevFilt = 0, prevChor = 0;
 
-    double lfoPhase = 0.0;          // raw (transport) phase at the next control tick
+    double lfoPhase = 0.0;          // free-running base phase at the next control tick
     double transportBeats = 0.0;
     bool transportPending = false;
     float uPan = 0.0f, uCos = 1.0f; // de-click-smoothed shaped LFO (sin / cos references), 2nd stage

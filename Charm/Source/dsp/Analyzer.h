@@ -698,14 +698,24 @@ private:
         }
         ft.pitchSalience = salCnt > 0 ? (float) (salSum / salCnt) : 0.0f;
 
-        // wobble: |delta f0| between consecutive voiced frames (note changes / octave errors excluded)
+        // wobble: |delta f0| inside sustained voiced segments (>= 5 frames ~ 100 ms of salient pitch in the
+        // 85..1000 Hz singing range, steps < 100 cents). Note changes, octave errors, kick-drum glides
+        // (short and below the range) and noise frames never form such segments.
         int cnt = 0;
         const double toPer20ms = 0.02 / (kPitchHop / fa);
-        for (int t = 1; t < P; ++t)
+        auto voiced = [&] (int t) { return pitchSal[(size_t) t] >= 0.8f && pitchHz[(size_t) t] >= 85.0f && pitchHz[(size_t) t] <= 1000.0f; };
+        int segStart = -1;
+        for (int t = 0; t <= P; ++t)
         {
-            if (pitchSal[(size_t) t] < 0.75f || pitchSal[(size_t) (t - 1)] < 0.75f) continue;
-            const double d = std::abs (1200.0 * std::log2 (pitchHz[(size_t) t] / pitchHz[(size_t) (t - 1)]));
-            if (d < 100.0) scratch[(size_t) cnt++] = (float) (d * toPer20ms);
+            bool cont = t < P && voiced (t);
+            if (cont && segStart >= 0 && t > segStart)
+                cont = std::abs (1200.0 * std::log2 (pitchHz[(size_t) t] / pitchHz[(size_t) (t - 1)])) < 100.0;
+            if (cont && segStart < 0) { segStart = t; continue; }
+            if (cont) continue;
+            if (segStart >= 0 && t - segStart >= 5)
+                for (int u = segStart + 1; u < t; ++u)
+                    scratch[(size_t) cnt++] = (float) (std::abs (1200.0 * std::log2 (pitchHz[(size_t) u] / pitchHz[(size_t) (u - 1)])) * toPer20ms);
+            segStart = (t < P && voiced (t)) ? t : -1;
         }
         ft.pitchWobble = cnt >= 8 ? median (scratch.data(), cnt) : 0.0f;
     }
@@ -743,12 +753,51 @@ private:
 //======================================================================================================
 inline void Analyzer::classify (Report& r) const noexcept
 {
+    // Nearest prototype in the normalised feature space (featureVector), with a per-class tolerance
+    // for every feature (a diagonal Gaussian per class, hand-specified from what each source typically
+    // looks like - not fitted to the test material). Each squared z-score is capped at 3^2 so one odd
+    // feature cannot veto a class. Probabilities = softmax (-d^2 / 2T).
+    //
+    //               noisy  bright  low<250  onsets  regular  pitch  wobble  dynamics  attack
+    static const float mu[kNumClasses][kNumFeatures] = {
+        /* vocal  */ { 0.15f, 0.55f, 0.05f, 0.35f, 0.15f, 0.88f, 0.45f, 1.00f, 0.30f },  // pitched, wobbly, phrased, soft attacks, no lows
+        /* drums  */ { 0.45f, 0.45f, 0.65f, 0.45f, 0.75f, 0.60f, 0.15f, 0.90f, 0.85f },  // noisy, punchy, periodic, gaps between hits
+        /* bass   */ { 0.05f, 0.15f, 0.85f, 0.40f, 0.60f, 0.88f, 0.03f, 0.80f, 0.70f },  // dark, almost all energy < 250 Hz, steady pitch
+        /* pad    */ { 0.05f, 0.42f, 0.30f, 0.05f, 0.10f, 0.78f, 0.05f, 0.20f, 0.10f },  // tonal, sustained, few soft onsets, flat level
+        /* guitar */ { 0.25f, 0.68f, 0.12f, 0.30f, 0.55f, 0.80f, 0.03f, 0.25f, 0.50f },  // bright plucks/strums, steady pitch, ringing
+        /* mix    */ { 0.30f, 0.42f, 0.55f, 0.50f, 0.70f, 0.66f, 0.20f, 0.35f, 0.62f },  // everything at once: dense, broadband, compressed
+    };
+    static const float sd[kNumClasses][kNumFeatures] = {
+        /* vocal  */ { 0.12f, 0.15f, 0.10f, 0.25f, 0.20f, 0.08f, 0.25f, 0.35f, 0.20f },
+        /* drums  */ { 0.15f, 0.20f, 0.25f, 0.25f, 0.25f, 0.12f, 0.20f, 0.40f, 0.15f },
+        /* bass   */ { 0.10f, 0.10f, 0.12f, 0.25f, 0.30f, 0.10f, 0.10f, 0.40f, 0.25f },
+        /* pad    */ { 0.10f, 0.15f, 0.20f, 0.15f, 0.20f, 0.12f, 0.10f, 0.20f, 0.25f },
+        /* guitar */ { 0.12f, 0.15f, 0.12f, 0.20f, 0.30f, 0.10f, 0.10f, 0.25f, 0.20f },
+        /* mix    */ { 0.12f, 0.15f, 0.15f, 0.25f, 0.25f, 0.08f, 0.20f, 0.20f, 0.20f },
+    };
+    static constexpr float kTemperature = 2.0f, kCap = 9.0f;
+
     float v[kNumFeatures];
     featureVector (r, v);
-    // placeholder: filled in after measuring the synthetic set
-    r.sourceClass = kFullMix;
-    r.classConfidence = 0.0f;
-    for (int c = 0; c < kNumClasses; ++c) r.classScores[c] = 1.0f / kNumClasses;
+    float d2[kNumClasses];
+    float best = 1e30f;
+    int bestC = kFullMix;
+    for (int c = 0; c < kNumClasses; ++c)
+    {
+        float s = 0;
+        for (int f = 0; f < kNumFeatures; ++f)
+        {
+            const float z = (v[f] - mu[c][f]) / sd[c][f];
+            s += std::min (z * z, kCap);
+        }
+        d2[c] = s;
+        if (s < best) { best = s; bestC = c; }
+    }
+    float sum = 0;
+    for (int c = 0; c < kNumClasses; ++c) { r.classScores[c] = std::exp (-0.5f * (d2[c] - best) / kTemperature); sum += r.classScores[c]; }
+    for (int c = 0; c < kNumClasses; ++c) r.classScores[c] /= sum;
+    r.sourceClass = bestC;
+    r.classConfidence = r.classScores[bestC];
 }
 
 inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept

@@ -428,7 +428,7 @@ int main()
             Stereo o { x, x };
             std::mt19937 rng (seed);
             std::uniform_real_distribution<float> u01 (0, 1);
-            const float rates[] = { 1.0f / 16.0f, 0.25f, 0.5f, 1.0f, 4.0f };
+            const float rates[] = { 0.25f, 0.5f, 1.0f, 2.0f, 4.0f };   // 1/16 note .. 1 bar
             size_t nextChange = (size_t) (0.1 * sr);
             double beat = 0;
             for (size_t i = 0; i < n; i += 256)

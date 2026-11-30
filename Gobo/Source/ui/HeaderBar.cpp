@@ -153,9 +153,8 @@ public:
         {
             // 12 x 12 design box, centred
             const auto box = juce::Rectangle<float> (12.0f, 12.0f).withCentre (r.getCentre());
-            const auto path = glyphPath().createPathWithRoundedCorners (0.0f);
             g.setColour (ink);
-            g.strokePath (path, juce::PathStrokeType (1.35f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded),
+            g.strokePath (glyphPath(), juce::PathStrokeType (1.35f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded),
                           juce::AffineTransform::translation (box.getX(), box.getY()));
         }
 
@@ -572,9 +571,8 @@ HeaderBar::HeaderBar (GoboAudioProcessor& p)
     undoButton->setDescription ("Undo the last parameter change");
     redoButton->setDescription ("Redo the last undone change");
 
-    auto& presets = processor.getPresets();
-    prevButton->onClick = [&presets] { presets.previous(); };
-    nextButton->onClick = [&presets] { presets.next(); };
+    prevButton->onClick = [this] { processor.getPresets().previous(); };
+    nextButton->onClick = [this] { processor.getPresets().next(); };
     presetName->onClick = [this] { showPresetMenu(); };
 
     abSwitch->onSelect = [this] (int slot)
