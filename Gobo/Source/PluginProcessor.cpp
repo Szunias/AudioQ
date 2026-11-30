@@ -627,7 +627,7 @@ void GoboAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
     }
 
     setUiScale ((float) xml->getDoubleAttribute ("uiScale", 1.0));
-    presets.setCurrentIndexFromState (xml->getIntAttribute ("preset", 0));
+    presets.setCurrentIndexFromState (xml->getIntAttribute ("preset", -1));
 
     apvts.replaceState (juce::ValueTree::fromXml (*xml));
     undoManager.clearUndoHistory();

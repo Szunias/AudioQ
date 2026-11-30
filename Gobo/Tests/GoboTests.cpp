@@ -1321,6 +1321,19 @@ void t15cPresets()
 {
     GoboAudioProcessor p;
     auto& pm = p.getPresets();
+    {
+        // a fresh instance has chosen no preset: the header says "Default", not an edited factory preset
+        const bool fresh = pm.getCurrentIndex() == -1 && pm.getCurrentName() == "Default";
+        juce::MemoryBlock st;
+        p.getStateInformation (st);
+        GoboAudioProcessor q;
+        q.setStateInformation (st.getData(), (int) st.getSize());
+        report ("T15", "fresh instance shows Default (no preset), and keeps it through a state round trip",
+                fresh && q.getPresets().getCurrentIndex() == -1, pm.getCurrentName());
+        GoboAudioProcessor r;
+        r.getPresets().next();
+        report ("T15", "Next from Default loads the first preset", r.getPresets().getCurrentIndex() == 0, r.getPresets().getCurrentName());
+    }
     int bad = 0;
     for (int i = 0; i < pm.getNumFactoryPresets(); ++i)
     {

@@ -774,8 +774,10 @@ bool HeaderBar::isCurrentPresetModified() const
     if (pm.getNumPresets() == 0)
         return false;
 
-    // A preset lists plain values; anything it does not list sits at its default.
-    const auto& preset = pm.getPreset (pm.getCurrentIndex());
+    // A preset lists plain values; anything it does not list sits at its default. With no preset chosen
+    // ("Default") every parameter is compared with its default.
+    static const PresetManager::Preset defaults;
+    const auto& preset = pm.getCurrentIndex() < 0 ? defaults : pm.getPreset (pm.getCurrentIndex());
     for (auto* param : presetParams)
     {
         float target = param->getDefaultValue();
@@ -797,7 +799,7 @@ void HeaderBar::refreshPresetDisplay()
     auto& pm = processor.getPresets();
     const int count = pm.getNumPresets();
     const int index = pm.getCurrentIndex();
-    const auto name = count > 0 ? pm.getPreset (index).name : juce::String ("No presets");
+    const auto name = count == 0 ? juce::String ("No presets") : (index < 0 ? juce::String ("Default") : pm.getPreset (index).name);
     const bool modified = isCurrentPresetModified();
 
     if (index == shownPresetIndex && count == shownPresetCount && modified == shownPresetModified && name == shownPresetName)
@@ -813,7 +815,9 @@ void HeaderBar::refreshPresetDisplay()
     nextButton->setEnabled (count > 1);
 
     juce::String tip;
-    if (count > 0)
+    if (count > 0 && index < 0)
+        tip << "Default settings" << (modified ? ", edited" : "") << ". Click for all presets.";
+    else if (count > 0)
     {
         const auto& preset = pm.getPreset (index);
         tip << name << "\n";
@@ -853,7 +857,7 @@ void HeaderBar::showPresetMenu()
 
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (presetName.get())
                                                   .withMinimumWidth (presetBox.getWidth())
-                                                  .withItemThatMustBeVisible (current + 1),
+                                                  .withItemThatMustBeVisible (juce::jmax (1, current + 1)),
                         [safe = juce::Component::SafePointer<HeaderBar> (this)] (int result)
                         {
                             if (safe != nullptr)
@@ -927,9 +931,10 @@ void HeaderBar::showSaveDialog()
 {
     auto& pm = processor.getPresets();
     const auto& current = pm.getPreset (pm.getCurrentIndex());
+    const bool userSelected = pm.getCurrentIndex() >= 0 && ! current.factory;
 
     auto w = makeDialog ("Save preset", "Stores the current settings as a user preset.");
-    w->addTextEditor ("name", current.factory ? juce::String() : current.name, "Name");
+    w->addTextEditor ("name", userSelected ? current.name : juce::String(), "Name");
     w->addButton ("Save", 1, juce::KeyPress (juce::KeyPress::returnKey));
     w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
 

@@ -81,13 +81,14 @@ void PresetManager::rescanUserPresets()
             presets.push_back (std::move (p));
         }
     }
-    current = juce::jlimit (0, juce::jmax (0, (int) presets.size() - 1), current);
+    current = juce::jlimit (-1, (int) presets.size() - 1, current);
     if (onChange) onChange();
 }
 
 juce::String PresetManager::getCurrentName() const
 {
     if (presets.empty()) return {};
+    if (current < 0) return "Default";
     return presets[(size_t) juce::jlimit (0, (int) presets.size() - 1, current)].name;
 }
 
@@ -127,8 +128,8 @@ void PresetManager::load (int index)
     if (onChange) onChange();
 }
 
-void PresetManager::next()     { load ((current + 1) % juce::jmax (1, (int) presets.size())); }
-void PresetManager::previous() { load ((current - 1 + (int) presets.size()) % juce::jmax (1, (int) presets.size())); }
+void PresetManager::next()     { load (current < 0 ? 0 : (current + 1) % juce::jmax (1, (int) presets.size())); }
+void PresetManager::previous() { load (current < 0 ? (int) presets.size() - 1 : (current - 1 + (int) presets.size()) % juce::jmax (1, (int) presets.size())); }
 
 bool PresetManager::saveUser (const juce::String& rawName)
 {

@@ -44,8 +44,8 @@ public:
     /** Called on the message thread after a preset was loaded or the list changed. */
     std::function<void()> onChange;
 
-    /** Restores the 'current preset' index from saved state. */
-    void setCurrentIndexFromState (int index) noexcept { current = index; }
+    /** Restores the 'current preset' index from saved state (-1: no preset chosen, "Default"). */
+    void setCurrentIndexFromState (int index) noexcept { current = juce::jlimit (-1, (int) presets.size() - 1, index); }
 
 private:
     void addFactoryPresets();
@@ -53,5 +53,5 @@ private:
     juce::AudioProcessorValueTreeState& apvts;
     std::vector<Preset> presets;
     int numFactory = 0;
-    int current = 0;
+    int current = -1;   // -1: no preset chosen yet; the header shows "Default" (a fresh instance is not 'edited')
 };
