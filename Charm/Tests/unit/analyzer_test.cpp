@@ -876,7 +876,8 @@ int main (int argc, char** argv)
     // A voice 6..12 dB above a bass line or a drum loop is a mix, not a vocal; a bass 6..12 dB above a drum loop is
     // not a bass; a voice with plosive pops (transient sub-bass) is still a voice. The bass lines differ on purpose:
     // sig::bass reaches 30..60 Hz (sub-bass evidence), synth::bass plays in the voice's own register (only the
-    // low band's own pitch gives it away).
+    // low band's own pitch gives it away). Regression checks for the round-2 layering rules, written with them
+    // (not held out: the held-out arrangements and risk cases are in analyzer_heldout_test.cpp).
     std::printf ("  layering (stem-forward material):\n");
     {
         const double sr = 48000.0;

@@ -45,8 +45,14 @@ public:
     std::function<void (const juce::String& presetName)> onEndLoad;
 
     /** Restores the selection saved with a session: by name and kind (the list order can change between
-        sessions as user presets are added); falls back to the clamped legacy index. */
-    void restoreCurrent (const juce::String& name, bool factory, int legacyIndex) noexcept;
+        sessions as user presets are added). If that preset is not on this machine, nothing is selected
+        ("detached": the header shows the session's name, Save never assumes an existing file). An old session
+        without a name is trusted by index only inside the factory list. */
+    void restoreCurrent (const juce::String& name, bool factory, int legacyIndex);
+    bool isDetached() const noexcept                { return detached; }
+    bool getDetachedFactory() const noexcept        { return detachedFactory; }
+    /** The session's preset name while detached ("" for an old session that only stored an index). */
+    juce::String getDetachedName() const            { return detachedName; }
     void setCurrentIndexFromState (int index) noexcept { current = juce::jlimit (0, juce::jmax (0, (int) presets.size() - 1), index); }
     /** True if a user preset file with this (sanitised) name already exists. */
     static bool userPresetExists (const juce::String& name);
@@ -58,4 +64,6 @@ private:
     std::vector<Preset> presets;
     int numFactory = 0;
     int current = 0;
+    bool detached = false, detachedFactory = false;
+    juce::String detachedName;
 };

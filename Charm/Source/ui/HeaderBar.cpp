@@ -450,6 +450,11 @@ void HeaderBar::updatePresetDisplay()
 {
     auto& pm = proc.getPresets();
     if (pm.getNumPresets() == 0) { presetButton->setPreset ({}, "No presets", false); return; }
+    if (pm.isDetached())   // the session's preset is not on this machine (or an old session): no reference to compare
+    {
+        presetButton->setPreset ("SESSION", pm.getCurrentName(), false);
+        return;
+    }
     const auto& preset = pm.getPreset (pm.getCurrentIndex());
     presetButton->setPreset (preset.category, preset.name, soundDiffersFromPreset());
 }
@@ -457,6 +462,7 @@ void HeaderBar::updatePresetDisplay()
 bool HeaderBar::soundDiffersFromPreset() const
 {
     auto& pm = proc.getPresets();
+    if (pm.isDetached()) return false;
     const auto& preset = pm.getPreset (pm.getCurrentIndex());
     for (auto* prm : soundParams)
     {
@@ -480,7 +486,7 @@ void HeaderBar::showPresetMenu()
 {
     auto& pm = proc.getPresets();
     const int numFactory = pm.getNumFactoryPresets();
-    const int current = pm.getCurrentIndex();
+    const int current = pm.isDetached() ? -1 : pm.getCurrentIndex();
 
     juce::PopupMenu menu;
     juce::StringArray categories;
@@ -581,7 +587,8 @@ void HeaderBar::showSaveDialog()
 {
     auto& pm = proc.getPresets();
     const auto& current = pm.getPreset (pm.getCurrentIndex());
-    const auto suggestion = current.factory ? current.name + " (mine)" : current.name;
+    const auto suggestion = pm.isDetached() ? (pm.getDetachedName().isNotEmpty() ? pm.getDetachedName() : juce::String ("My sound"))
+                                            : (current.factory ? current.name + " (mine)" : current.name);
 
     auto aw = std::make_unique<juce::AlertWindow> ("Save preset", "Name your sound. It will show up under User.",
                                                    juce::MessageBoxIconType::NoIcon, nullptr);
@@ -590,7 +597,8 @@ void HeaderBar::showSaveDialog()
     aw->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
     auto* raw = aw.get();
 
-    const juce::String loadedUserName = current.factory ? juce::String() : current.name;
+    // only a user preset this instance actually has selected may be overwritten without asking
+    const juce::String loadedUserName = (pm.isDetached() || current.factory) ? juce::String() : current.name;
     openDialog (std::move (aw), [this, raw, loadedUserName] (int result)
     {
         if (result != 1) return;

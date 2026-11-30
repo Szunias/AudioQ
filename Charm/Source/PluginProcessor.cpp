@@ -309,6 +309,13 @@ void CharmAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
         else if (engine.clearPending()) engine.clearSome (kClearSlice + 64 * (size_t) n);
         return;   // dry passes through untouched
     }
+    if (bypassMix >= 1.0f && engine.clearPending())
+    {
+        // bypass released before the engine's memory was fully zeroed: keep passing the dry signal (a few ms
+        // at most) and keep clearing in bounded slices, then fade in; never the whole remainder in one callback
+        engine.clearSome (kClearSlice + 64 * (size_t) n);
+        return;
+    }
     wasFullyBypassed = false;
 
     bool fading = std::abs (bypassTarget - bypassMix) > 0.0f;
@@ -431,8 +438,9 @@ void CharmAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
     std::unique_ptr<juce::XmlElement> xml (state.createXml());
     xml->setAttribute ("uiScale", (double) uiScale);
     const auto& current = presets->getPreset (presets->getCurrentIndex());
-    xml->setAttribute ("presetName", current.name);         // by identity: the list order can change
-    xml->setAttribute ("presetFactory", current.factory);
+    // by identity (the list order can change); a detached session keeps the name it came with
+    xml->setAttribute ("presetName", presets->isDetached() ? presets->getDetachedName() : current.name);
+    xml->setAttribute ("presetFactory", presets->isDetached() ? presets->getDetachedFactory() : current.factory);
     xml->setAttribute ("preset", presets->getCurrentIndex());   // legacy
     xml->setAttribute ("version", CHARM_VERSION_STRING);
     copyXmlToBinary (*xml, dest);

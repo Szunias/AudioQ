@@ -28,7 +28,7 @@ public:
             if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (prm))
                 if (! excludedIDs.contains (r->getParameterID()))
                 {
-                    tracked.push_back ({ r, r->getValue(), false });
+                    tracked.push_back ({ r, r->getValue(), r->getValue(), false });
                     r->addListener (this);
                 }
     }
@@ -69,7 +69,9 @@ public:
     };
 
 private:
-    struct Tracked { juce::RangedAudioParameter* param; float before; bool inGesture; };
+    // `before`: snapshot for a compound edit; `gestureBefore`: start of the user's own gesture. Kept apart so a
+    // Listen/Surprise/preset load landing in the middle of a knob drag cannot erase where the drag started.
+    struct Tracked { juce::RangedAudioParameter* param; float before, gestureBefore; bool inGesture; };
     struct Change  { juce::RangedAudioParameter* param; float from, to; };
 
     class Action : public juce::UndoableAction
@@ -94,7 +96,9 @@ private:
     void record (std::vector<Change> changes, const juce::String& name)
     {
         if (changes.empty()) return;
-        undo.perform (new Action (*this, std::move (changes)), name);
+        // perform (action, name) only renames the current transaction: open a new one so every edit is its own step
+        undo.beginNewTransaction (name);
+        undo.perform (new Action (*this, std::move (changes)));
     }
 
     void apply (const std::vector<Change>& changes, bool forward)
@@ -125,15 +129,15 @@ private:
         if (t == nullptr) return;
         if (starting)
         {
-            t->before = t->param->getValue();
+            t->gestureBefore = t->param->getValue();
             t->inGesture = true;
             return;
         }
         if (! t->inGesture) return;
         t->inGesture = false;
         const float now = t->param->getValue();
-        if (std::abs (now - t->before) > 1.0e-6f)
-            record ({ { t->param, t->before, now } }, "Change " + t->param->getName (32));
+        if (std::abs (now - t->gestureBefore) > 1.0e-6f)
+            record ({ { t->param, t->gestureBefore, now } }, "Change " + t->param->getName (32));
     }
 
     juce::UndoManager& undo;

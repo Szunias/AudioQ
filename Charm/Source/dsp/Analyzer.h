@@ -1083,7 +1083,7 @@ inline void Analyzer::classify (Report& r) const noexcept
     // features restate parts of the spectral ones), so T is wider than the original T = 2. With the round-2
     // rules, 3.2 is still the sharpest value with no unacceptable answer at or above kSureEnough on the held-out
     // test (T = 2.8 and 2.4 give one each); a larger T only adds unsure fallbacks on its 400-item --stress sweep
-    // (T = 3.6: 11, T = 4.0: 14, against 9 at 3.2). Clear cases still come out above 0.9.
+    // (T = 3.6: 16, T = 4.0: 17, against 14 at 3.2). Clear cases still come out above 0.9.
     static constexpr float kTemperature = 3.2f, kCap = 9.0f;
 
     float v[kNumFeatures];
@@ -1107,8 +1107,9 @@ inline void Analyzer::classify (Report& r) const noexcept
 
     // An implicit "unlike any known source" outcome at a mean squared z-score of 2.6 keeps its share of the
     // normalisation: material far from every prototype (white noise, a sine) cannot reach kSureEnough, and the
-    // confidence falls where the evidence says the nearest prototype stops being trustworthy (on the held-out and
-    // stress material, answers at atypicality < 1.75 are 99 % acceptable, at 2.0 .. 2.5 only 8 of 18).
+    // confidence falls where the evidence says the nearest prototype stops being trustworthy (on the unit, held-out
+    // and stress material, the best guess at atypicality < 1.75 is acceptable for 660 of 666 items, at 2.0 .. 2.6
+    // for only 8 of 13).
     static constexpr float kUnknownD2 = 2.6f * (float) kNumFeatures;
     float sum = std::exp (-0.5f * (kUnknownD2 - best) / kTemperature);
     for (int c = 0; c < kNumClasses; ++c) sum += p[c];
@@ -1120,9 +1121,9 @@ inline void Analyzer::classify (Report& r) const noexcept
     //    explainable: "it sounds like a voice, but there is a bass line under it".
     //      vocal          a low band with its own pitch under the top: where the low band carries energy (in
     //                     >= 60 .. 90 % of the pitch frames) the top is not periodic at its pitch (coherence <=
-    //                     0.75 .. 0.50 of the upper harmonicity). A voice is one periodic source: its f0 region shares
-    //                     the period of its harmonics (solo voices <= 0.25 of this evidence, voices over a bass line
-    //                     mostly > 0.5); a bass line in the voice's own register gives no sub-bass, but this.
+    //                     0.82 .. 0.62 of the upper harmonicity). A voice is one periodic source: its f0 region shares
+    //                     the period of its harmonics (solo voices >= 0.77 of it, 95 % >= 0.83; voices 6..12 dB over a
+    //                     band mostly 0.4 .. 0.65); a bass line in the voice's own register gives no sub-bass, but this.
     //      vocal, guitar  energy at 30..60 Hz in >= 20 % of the frames (subBassDb >= -24 .. -18 dB): no voice
     //                     goes below ~80 Hz, a guitar's low E is 82 Hz; it is a bass line or a kick. A guitar-like
     //                     share whose top is periodic at the low band's pitch (one source spans both bands: a
@@ -1133,7 +1134,7 @@ inline void Analyzer::classify (Report& r) const noexcept
     //                     spectrum is wide (>= 1.80 .. 1.95 octaves) and the top is not periodic at the bass's pitch
     //                     (coherence <= 0.70 .. 0.55). A noise-like top (upper harmonicity < 0.55 .. 0.40: hats,
     //                     snare) moves the share to drums (a drums + bass loop), a harmonic top to mix.
-    //    The dense rule of round 1 and a register rule only rule classes out (their share stays in the
+    //    The dense rule of round 1, a register rule and a crest rule only rule classes out (their share stays in the
     //    normalisation, so the analyser is correspondingly less sure of the rest):
     //      vocal, bass    dense broadband material: wide extent (>= 1.65 .. 1.72 oct) with a noise-like top
     //                     (upper harmonicity <= 0.52 .. 0.48), or a polyphonic top (<= 0.77 .. 0.74) that moves on its
@@ -1141,13 +1142,15 @@ inline void Analyzer::classify (Report& r) const noexcept
     //                     (>= 1.8 .. 2.2 /s with upper flatness >= 0.33 .. 0.37) - the product rule "a drum loop or a
     //                     full mix is never bass or vocal"
     //      bass           less than 25 .. 13 % of the energy below 250 Hz (a lead or a guitar, not a bass)
+    //      vocal          a crest factor below 6.5 .. 4 dB (a voice is pulse-like and syllabic: >= 9 dB on all the
+    //                     test material; a clipped guitar lead has ~3 dB, a saw lead ~5.5 dB)
     //    a .. b denotes a linear ramp from no evidence at a to full evidence at b.
     const Features& f = r.features;
     auto ramp = [] (float x, float a, float b) { return clampf ((x - a) / (b - a), 0.0f, 1.0f); };
     const float oneSource = ramp (f.upperCoherence / std::max (0.05f, f.upperHarmonicity), 0.60f, 0.85f);
     const float noisyTop = ramp (0.55f - f.upperHarmonicity, 0.0f, 0.15f);
     const float subBass = ramp (f.subBassDb, -24.0f, -18.0f);
-    const float foreignLow = ramp (0.75f - f.upperCoherence / std::max (0.05f, f.upperHarmonicity), 0.0f, 0.25f)
+    const float foreignLow = ramp (0.82f - f.upperCoherence / std::max (0.05f, f.upperHarmonicity), 0.0f, 0.20f)
                            * ramp (f.coherenceFrames, 0.6f, 0.9f);   // a low band with its own pitch under the top
     const float subBassStrong = ramp (f.subBassDb, -12.0f, -6.0f);
     const float independentTop = ramp (-f.bandComodulation, 0.30f, 0.55f) * ramp (f.upperShareDb, -34.0f, -26.0f);
@@ -1167,7 +1170,7 @@ inline void Analyzer::classify (Report& r) const noexcept
     moveShare (kGuitar, subBass, kBass, oneSource, kFullMix);
     moveShare (kKeysPad, subBassStrong, kBass, oneSource, kFullMix);
     moveShare (kBass, std::max (independentTop, foreignTop), kDrums, noisyTop, kFullMix);
-    p[kVocal] *= 1.0f - dense;
+    p[kVocal] *= 1.0f - std::max (dense, ramp (6.5f - r.crestDb, 0.0f, 2.5f));
     p[kBass] *= 1.0f - std::max (dense, ramp (0.25f - f.lowRatio, 0.0f, 0.12f));
     const float layered[kNumClasses] = { std::max (subBass, foreignLow), 0.0f, std::max (independentTop, foreignTop), subBassStrong, subBass, 0.0f };
 
@@ -1199,7 +1202,7 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
     //             best guess is a melodic source (vocal, guitar, keys) on a steady, confidently detected tempo
     //   probable  (kSureEnough .. kFullySure) the class flavour, MAGIC blended from the safe 0.28 towards the class
     //             value as the confidence grows; evidence of other instruments under / over the source (layering)
-    //             counts as half a step of doubt. Below the midpoint the reason says "probably" and "safe start".
+    //             counts as half a step of doubt. Below the midpoint the reason starts with "Probably".
     //   sure      the class MAGIC; levels at or below the safe one (bass, full mix) are scaled by 0.75 + 0.25 * conf.
     // tone (-1..1) counteracts brightness relative to what is typical for that source:
     //   tone = clamp (-0.6 * log2 (centroid / typicalCentroid), -0.7, 0.7)   (typical values in kTypical)

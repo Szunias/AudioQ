@@ -137,7 +137,7 @@ private:
         sideLp = 0;
         magicSmooth.reset (lastMagic);
         widthRamp.reset (1.0f); echoGain.reset (0.0f); spaceGain.reset (0.0f); sendRamp.reset (0.0f);
-        outGain.reset (1.0f); throwSend.reset (1.0f); spaceSend.reset (1.0f); throwHold = 0;
+        outGain.reset (1.0f); throwSend.reset (1.0f); spaceSend.reset (1.0f); throwHold = 0; decayHold = 0;
         echoFold = 1.0f;
         first = true;
     }
@@ -225,7 +225,10 @@ private:
             ep.feedback = p.feedback;
             spaceRet = std::max (p.spaceLevel, 0.4f * throwHold);
             spaceIn = std::max (p.spaceLevel, 0.4f * thr) * (1.0f + 1.5f * thr) / std::max (spaceRet, 1.0e-6f);
-            decayBoost = 2.5f * throwHold;
+            // the longer decay has its own short hold (tau 0.5 s): long enough to let the thrown phrase bloom,
+            // short enough that a phrase sung a second later gets the flavour's normal reverb, not the throw's
+            decayHold = std::max (thr, decayHold * std::exp (-(float) n / (0.5f * sr)));
+            decayBoost = 2.5f * decayHold;
         }
         ep.pingPong = p.pingPong; ep.lowCut = p.echoLowCut; ep.highCut = clampf (p.echoHighCut, 800.0f, 16000.0f);
         ep.age = p.age; ep.wow = p.wow; ep.diffusion = p.echoDiffusion; ep.width = p.echoWidth;
@@ -310,7 +313,9 @@ private:
             const bool gliding = std::abs (tiltTarget - tiltSm) > 0.0f;
             if (gliding)
             {
-                tiltSm += (tiltTarget - tiltSm) * tiltCoef;
+                // a partial sub-block advances the glide by its own length (glide time independent of block size)
+                const float c = (i1 - i0) == kTiltStep ? tiltCoef : 1.0f - std::exp (-(float) (i1 - i0) / (0.02f * sr));
+                tiltSm += (tiltTarget - tiltSm) * c;
                 if (std::abs (tiltTarget - tiltSm) < 0.005f) tiltSm = tiltTarget;
                 tiltCoefs (tiltSm, endLo, endHi);
                 const float inv = 1.0f / (float) (i1 - i0);
@@ -350,12 +355,16 @@ private:
         const float ag = s.autoGain ? autoGain.gain() : 1.0f;
         outGain.glideTo (ag * dbToGain (s.outputDb), ramp);
 
+        // The knee's dry reference follows the user's Output gain, and auto gain may only lower it: an automatic
+        // boost never raises the ceiling (a boosted hot dry signal is limited like any other over).
+        const float userG = dbToGain (s.outputDb);
         double inE = 0, outE = 0;
         for (int i = 0; i < n; ++i)
         {
             const float g = outGain.next();
-            L[i] = safety (L[i] * g, std::abs (dL[i] * g));
-            bR[i] = safety (bR[i] * g, std::abs (dR[i] * g));
+            const float gr = std::min (g, userG);
+            L[i] = safety (L[i] * g, std::abs (dL[i] * gr));
+            bR[i] = safety (bR[i] * g, std::abs (dR[i] * gr));
             inE += (double) dL[i] * dL[i] + (double) dR[i] * dR[i];
             outE += (double) L[i] * L[i] + (double) bR[i] * bR[i];
             vis.push (0.5f * (dL[i] + dR[i]), 0.5f * (wL[i] + wR[i]));
@@ -385,9 +394,10 @@ private:
         telemetry.publish();
     }
 
-    /** Safety soft knee against runaway feedback, relative to the dry level at the same sample: the dry
-        programme itself is never shaped (MAGIC 0 is an identity at any level, hot float signals pass), only
-        what the effect adds on top of it is limited. With the dry below -1 dBFS the result stays <= 0 dBFS. */
+    /** Safety soft knee against runaway feedback, relative to the dry level at the same sample (scaled by the
+        user's Output gain, never raised by auto gain): the dry programme itself is never shaped (MAGIC 0 is an
+        identity at any level, hot float signals pass), only what the effect adds on top of it is limited.
+        With the (Output-scaled) dry below -1 dBFS the result stays <= 0 dBFS. */
     static float safety (float x, float dryAbs) noexcept
     {
         const float knee = std::max (0.891f, dryAbs);           // -1 dBFS, or the dry sample itself if hotter
@@ -419,7 +429,7 @@ private:
     float lastMagic = 0;
     int rampLen = 960;
     Ramp widthRamp, echoGain, spaceGain, sendRamp, outGain, throwSend, spaceSend;
-    float throwHold = 0, echoFold = 1.0f;
+    float throwHold = 0, decayHold = 0, echoFold = 1.0f;
     ClearSpans clearer;
     bool first = true;
     double freeBeats = 0;

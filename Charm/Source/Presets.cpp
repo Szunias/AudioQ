@@ -89,6 +89,7 @@ void PresetManager::rescanUserPresets()
 
 juce::String PresetManager::getCurrentName() const
 {
+    if (detached) return detachedName.isNotEmpty() ? detachedName : juce::String ("Unsaved");
     if (presets.empty()) return {};
     return presets[(size_t) juce::jlimit (0, (int) presets.size() - 1, current)].name;
 }
@@ -120,20 +121,36 @@ void PresetManager::load (int index)
     }
 
     current = index;
+    detached = false;
     if (onEndLoad) onEndLoad (p.name);
     if (onChange) onChange();
 }
 
-void PresetManager::restoreCurrent (const juce::String& name, bool factory, int legacyIndex) noexcept
+void PresetManager::restoreCurrent (const juce::String& name, bool factory, int legacyIndex)
 {
+    detached = false;
+    detachedName = {};
+    detachedFactory = false;
     if (name.isNotEmpty())
+    {
+        int match = -1;
         for (int i = 0; i < (int) presets.size(); ++i)
-            if (presets[(size_t) i].factory == factory && presets[(size_t) i].name == name)
-            {
-                current = i;
-                return;
-            }
-    setCurrentIndexFromState (legacyIndex);
+        {
+            const auto& p = presets[(size_t) i];
+            if (p.factory != factory || p.name != name) continue;
+            // two user files can carry the same name: prefer the one whose file is named after it (what Save writes)
+            if (match < 0 || (! p.factory && p.file.getFileNameWithoutExtension() == name)) match = i;
+        }
+        if (match >= 0) { current = match; return; }
+        detached = true;
+        detachedName = name;
+        detachedFactory = factory;
+        current = 0;
+        return;   // (no onChange: hosts may restore state off the message thread; the header polls)
+    }
+    if (legacyIndex >= 0 && legacyIndex < numFactory) { current = legacyIndex; return; }
+    detached = true;   // an old session pointing into the user list: that position means nothing here
+    current = 0;
 }
 
 bool PresetManager::userPresetExists (const juce::String& rawName)
@@ -166,9 +183,11 @@ bool PresetManager::saveUser (const juce::String& rawName)
     if (! folder.createDirectory()) return false;
     if (! xml.writeTo (folder.getChildFile (name + ".charmPreset"))) return false;
 
+    const auto written = folder.getChildFile (name + ".charmPreset");
     rescanUserPresets();
     for (int i = numFactory; i < (int) presets.size(); ++i)
-        if (presets[(size_t) i].name == name) current = i;
+        if (presets[(size_t) i].file == written) current = i;   // by file: names inside files can repeat
+    detached = false;
     if (onChange) onChange();
     return true;
 }

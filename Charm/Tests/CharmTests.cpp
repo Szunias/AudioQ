@@ -832,13 +832,31 @@ void p16Review()
                 "redo '" + um.getRedoDescription() + "'");
         um.clearUndoHistory();
         rig.p->surprise (false);
+        const float vFirst = rig.p->getAPVTS().getRawParameterValue (ParamIDs::variation)->load();
         rig.set (ParamIDs::output, -3.0f);
         rig.p->surprise (false);
         rig.set (ParamIDs::output, -9.0f);
-        um.undo(); um.undo();
+        um.undo();
+        const float vAfterOne = rig.p->getAPVTS().getRawParameterValue (ParamIDs::variation)->load();
+        um.undo();
         const float v1 = rig.p->getAPVTS().getRawParameterValue (ParamIDs::variation)->load();
-        report ("P16", "two Surprises under automation undo in two steps", std::abs (v1 - v0) < 1e-6f,
-                "variation " + juce::String (v1, 4) + " vs " + juce::String (v0, 4));
+        report ("P16", "two Surprises under automation undo one step at a time",
+                std::abs (vAfterOne - vFirst) < 1e-6f && std::abs (v1 - v0) < 1e-6f,
+                "after one undo " + juce::String (vAfterOne, 4) + " (first Surprise " + juce::String (vFirst, 4)
+                    + "), after two " + juce::String (v1, 4) + " vs " + juce::String (v0, 4));
+
+        // separate user edits are separate steps (a knob, then Surprise: one undo only reverts Surprise)
+        um.clearUndoHistory();
+        auto* toneP = rig.p->getAPVTS().getParameter (ParamIDs::tone);
+        const float toneBefore = toneP->getValue();
+        toneP->beginChangeGesture(); toneP->setValueNotifyingHost (toneP->convertTo0to1 (0.5f)); toneP->endChangeGesture();
+        rig.p->surprise (false);
+        um.undo();
+        report ("P16", "a knob edit and a Surprise are two undo steps", std::abs (toneP->getValue() - toneP->convertTo0to1 (0.5f)) < 1e-6f
+                && um.canUndo() && um.getUndoDescription() == "Change Tone",
+                "undo now '" + um.getUndoDescription() + "'");
+        um.undo();
+        report ("P16", "...and the knob edit undoes on its own", std::abs (toneP->getValue() - toneBefore) < 1e-6f);
         auto* magicP = rig.p->getAPVTS().getParameter (ParamIDs::magic);
         um.clearUndoHistory();
         magicP->beginChangeGesture();
@@ -1047,6 +1065,94 @@ void p16Review()
         }
         report ("P16", "a restored instance renders identically to the original", err < 1e-6,
                 "max difference " + juce::String (err, 7) + (first >= 0 ? ", first at sample " + juce::String (first) : juce::String()));
+    }
+
+    // ---- second review round
+    {
+        // auto gain may not raise the safety knee: a boosted hot signal still stays <= 0 dBFS
+        Rig rig (sr);
+        rig.set (ParamIDs::flavour, (float) charm::dream);
+        rig.set (ParamIDs::magic, 0.5f);
+        rig.set (ParamIDs::duck, 0.0f);
+        const auto in = sine (sr, 8.0, 400.0, 0.85f);
+        auto out = rig.run (in, in);
+        double pk = 0;
+        for (size_t i = (size_t) (2.0 * sr); i < out[0].size(); ++i) pk = std::max ({ pk, (double) std::abs (out[0][i]), (double) std::abs (out[1][i]) });
+        report ("P16", "auto gain boost cannot lift the safety ceiling (-1.4 dBFS sine, Dream)", pk <= 1.0 + 1e-6,
+                "peak " + juce::String (dbOf (pk), 2) + " dBFS");
+    }
+    {
+        // Wide: a phrase sung after a throw gets the flavour's normal reverb, not the throw's long decay
+        const auto bPhrase = sig::vocal (sr, 0.3, 11);
+        for (float magic : { 0.25f, 1.0f })
+        {
+            double tailE[2] {};
+            for (int withThrow = 0; withThrow < 2; ++withThrow)
+            {
+                Rig rig (sr);
+                rig.set (ParamIDs::flavour, (float) charm::wide);
+                rig.set (ParamIDs::magic, magic);
+                rig.set (ParamIDs::autoGain, 0.0f);
+                rig.set (ParamIDs::duck, 0.0f);
+                const Vec silence ((size_t) (0.75 * sr), 0.0f);
+                if (withThrow) rig.set (ParamIDs::throwFx, 1.0f);
+                rig.run (silence, silence);
+                rig.set (ParamIDs::throwFx, 0.0f);
+                const Vec gap ((size_t) (2.0 * sr), 0.0f);
+                rig.run (gap, gap);
+                Vec x (bPhrase); x.resize ((size_t) (3.0 * sr), 0.0f);
+                auto out = rig.run (x, x);
+                tailE[withThrow] = rms (out[0], (size_t) (0.6 * sr), (size_t) (3.0 * sr));
+            }
+            const double d = dbOf (tailE[1] / std::max (tailE[0], 1e-12));
+            report ("P16", "Wide: the next phrase's reverb is not lengthened by an earlier THROW (MAGIC " + juce::String (magic, 2) + ")",
+                    std::abs (d) < 3.0, juce::String (d, 1) + " dB tail vs no throw");
+        }
+    }
+    {
+        // a Surprise landing in the middle of a knob drag keeps the drag's start reachable by undo
+        Rig rig (sr);
+        auto& um = rig.p->getUndoManager();
+        um.clearUndoHistory();
+        auto* mixP = rig.p->getAPVTS().getParameter (ParamIDs::mix);
+        const float start = mixP->getValue();
+        mixP->beginChangeGesture();
+        mixP->setValueNotifyingHost (0.6f);
+        rig.p->surprise (false);
+        mixP->setValueNotifyingHost (0.5f);
+        mixP->endChangeGesture();
+        while (um.canUndo()) um.undo();
+        report ("P16", "a compound edit during a knob drag keeps the drag undoable", std::abs (mixP->getValue() - start) < 1e-6f,
+                "Mix " + juce::String (mixP->getValue(), 3) + " vs " + juce::String (start, 3));
+    }
+    {
+        // a session naming a preset that is not on this machine selects nothing (and keeps the name)
+        Rig a;
+        juce::MemoryBlock st;
+        a.p->getStateInformation (st);
+        auto xml = juce::AudioProcessor::getXmlFromBinary (st.getData(), (int) st.getSize());
+        xml->setAttribute ("presetName", "Somebody Else's Sound");
+        xml->setAttribute ("presetFactory", false);
+        xml->setAttribute ("preset", 13);
+        juce::MemoryBlock st2;
+        juce::AudioProcessor::copyXmlToBinary (*xml, st2);
+        Rig b;
+        b.p->setStateInformation (st2.getData(), (int) st2.getSize());
+        auto& pm = b.p->getPresets();
+        juce::MemoryBlock st3;
+        b.p->getStateInformation (st3);
+        auto back = juce::AudioProcessor::getXmlFromBinary (st3.getData(), (int) st3.getSize());
+        report ("P16", "a missing preset is shown by name, not replaced by another one",
+                pm.isDetached() && pm.getCurrentName() == "Somebody Else's Sound" && back->getStringAttribute ("presetName") == "Somebody Else's Sound",
+                pm.getCurrentName());
+        xml->removeAttribute ("presetName");
+        juce::AudioProcessor::copyXmlToBinary (*xml, st2);
+        Rig c;
+        c.p->setStateInformation (st2.getData(), (int) st2.getSize());
+        report ("P16", "an old session's index into the user list is not trusted", c.p->getPresets().isDetached(),
+                c.p->getPresets().getCurrentName());
+        c.p->getPresets().load (2);
+        report ("P16", "loading a preset ends the detached state", ! c.p->getPresets().isDetached());
     }
 
     report ("P16", "reported tail covers the worst case (>= 60 s)", Rig().p->getTailLengthSeconds() >= 60.0);
