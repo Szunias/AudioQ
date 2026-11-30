@@ -127,14 +127,15 @@ inline Vec snare (double sr, Rand& rnd, float vel)
 inline Vec hat (double sr, Rand& rnd, float vel, bool open)
 {
     Vec v ((size_t) ((open ? 0.4 : 0.12) * sr));
-    charm::Biquad hp1, hp2;
-    hp1.set (charm::Biquad::Type::highpass, 6500.0f, 0.7f, 0.0f, (float) sr);
-    hp2.set (charm::Biquad::Type::highpass, 4500.0f, 0.7f, 0.0f, (float) sr);
-    const double d = open ? 0.13 : 0.025;
+    charm::Biquad hp1, hp2, pk;
+    hp1.set (charm::Biquad::Type::highpass, 3000.0f, 0.7f, 0.0f, (float) sr);
+    hp2.set (charm::Biquad::Type::highpass, 2500.0f, 0.6f, 0.0f, (float) sr);
+    pk.set (charm::Biquad::Type::peak, rnd.uni (7000.0f, 9500.0f), 1.0f, 8.0f, (float) sr);
+    const double d = open ? 0.13 : rnd.uni (0.025f, 0.04f);
     for (size_t i = 0; i < v.size(); ++i)
     {
         const double t = (double) i / sr;
-        v[i] = vel * 0.9f * (float) (hp2.process (hp1.process (rnd.gauss())) * std::exp (-t / d));
+        v[i] = vel * 0.7f * (float) (pk.process (hp2.process (hp1.process (rnd.gauss()))) * std::exp (-t / d));
     }
     return v;
 }
@@ -225,7 +226,7 @@ inline Vec vocal (double sr, double seconds, unsigned seed, double lowHz = 110.0
     static const float formants[5][4] = { { 730, 1090, 2440, 3400 }, { 530, 1840, 2480, 3500 }, { 270, 2290, 3010, 3500 },
                                           { 570, 840, 2410, 3300 }, { 300, 870, 2240, 3300 } };
     static const float bws[4] = { 80, 100, 140, 180 };
-    static const float gains[4] = { 1.0f, 0.55f, 0.3f, 0.15f };
+    static const float gains[4] = { 1.0f, 0.7f, 0.45f, 0.3f };
     charm::Biquad fb[4];
     float fcur[4] = { 730, 1090, 2440, 3400 };
     charm::Biquad fric;
@@ -501,6 +502,38 @@ inline void addNoise (Vec& v, float relDb, unsigned seed)
 }
 
 inline void scale (Vec& v, float g) { for (auto& s : v) s *= g; }
+
+/** Small room (Schroeder: 4 damped combs + 2 allpasses), mixed in at wetDb re the dry RMS. */
+inline void addRoom (Vec& v, double sr, float rt60, float wetDb)
+{
+    const double combMs[4] = { 29.7, 37.1, 41.1, 43.7 };
+    charm::DelayLine comb[4];
+    float lp[4] = {};
+    float g[4];
+    for (int k = 0; k < 4; ++k)
+    {
+        comb[k].prepare ((int) (combMs[k] * 1e-3 * sr) + 4);
+        g[k] = (float) std::pow (10.0, -3.0 * combMs[k] * 1e-3 / rt60);
+    }
+    charm::Allpass ap[2];
+    ap[0].prepare ((int) (0.006 * sr)); ap[0].delay = (float) (0.005 * sr); ap[0].g = 0.7f;
+    ap[1].prepare ((int) (0.003 * sr)); ap[1].delay = (float) (0.0017 * sr); ap[1].g = 0.7f;
+    Vec wet (v.size());
+    for (size_t i = 0; i < v.size(); ++i)
+    {
+        float s = 0;
+        for (int k = 0; k < 4; ++k)
+        {
+            const float y = comb[k].read ((float) (combMs[k] * 1e-3 * sr));
+            lp[k] = y + 0.3f * (lp[k] - y);
+            comb[k].push (charm::sanitize (v[i] + g[k] * lp[k]));
+            s += y;
+        }
+        wet[i] = ap[1].process (ap[0].process (0.25f * s));
+    }
+    const float gw = (float) (testkit::rms (v) / std::max (1e-12, testkit::rms (wet)) * std::pow (10.0, wetDb / 20.0));
+    for (size_t i = 0; i < v.size(); ++i) v[i] += gw * wet[i];
+}
 } // namespace synth
 
 //======================================================================================================
@@ -561,7 +594,9 @@ int main (int argc, char** argv)
         testkit::check (std::abs (r.brightness - 1000.0f) < 30.0f, "centroid of a 1 kHz sine", "%.1f Hz", r.brightness);
         testkit::check (r.features.pitchSalience > 0.95f && r.features.flatness < 0.01f, "sine: salient pitch, not flat", "salience %.3f, flatness %.4f",
                         r.features.pitchSalience, r.features.flatness);
-        const auto r8 = analyseSignal (testkit::sine (48000.0, 8000.0, 4.0, 1.0f), 48000.0);
+        Vec s8k = testkit::sine (48000.0, 8000.0, 4.0, 1.0f);
+        for (int i = 0; i < 480; ++i) s8k[(size_t) i] *= (float) i / 480.0f;   // 10 ms fade-in (no switch-on click)
+        const auto r8 = analyseSignal (s8k, 48000.0);
         testkit::check (r8.levelDb < -60.0f, "8 kHz tone rejected by the decimation filter", "%.1f dBFS after decimation", r8.levelDb);
 
         const auto rs = analyseSignal (Vec ((size_t) (48000 * 4), 0.0f), 48000.0);
@@ -595,8 +630,9 @@ int main (int argc, char** argv)
                 const char* vn[] = { "clean", "noise -30 dB", "44.1 kHz seed2", "2x level, other pattern" };
                 char what[128];
                 std::snprintf (what, sizeof (what), "%3.0f BPM loop (%s)", L.bpm, vn[variant]);
-                testkit::check (ok || (octave && r.bpmConfidence < 0.5f), what, "%.2f BPM, confidence %.2f%s%.1f", r.bpm, r.bpmConfidence,
-                                r.bpmAlternative > 0 ? ", alt " : "", r.bpmAlternative);
+                char alt[32] = "";
+                if (r.bpmAlternative > 0) std::snprintf (alt, sizeof (alt), ", alt %.1f", r.bpmAlternative);
+                testkit::check (ok || (octave && r.bpmConfidence < 0.5f), what, "%.2f BPM, confidence %.2f%s", r.bpm, r.bpmConfidence, alt);
             }
         std::printf ("    tempo exact (+-1 BPM): %d / %d\n", exact, total);
     }
@@ -605,8 +641,8 @@ int main (int argc, char** argv)
     std::printf ("  classes:\n");
     {
         int confusion[Analyzer::kNumClasses][Analyzer::kNumClasses] = {};
-        const char* variants[] = { "base", "noise-30", "0.5x", "2x", "seed2@44k1", "seed3@96k", "seed4+noise", "seed5" };
-        const int numVariants = 8;
+        const char* variants[] = { "base", "noise-30", "0.5x", "2x", "seed2@44k1", "seed3@96k", "seed4+noise", "seed5", "seed6+room", "seed7+room+n" };
+        const int numVariants = 10;
         if (gDump) dumpHeader();
         int correct = 0, total = 0;
         for (int cls = 0; cls < Analyzer::kNumClasses; ++cls)
@@ -616,7 +652,8 @@ int main (int argc, char** argv)
                 const unsigned seed = v < 4 ? 1u : (unsigned) v * 17u + 3u;
                 const double sr = v == 4 ? 44100.0 : v == 5 ? 96000.0 : 48000.0;
                 Vec x = synth::make (cls, sr, 10.0, seed + (unsigned) cls * 1000u);
-                if (v == 1 || v == 6) synth::addNoise (x, -30.0f, 1234u + (unsigned) v);
+                if (v >= 8) synth::addRoom (x, sr, 0.9f, -9.0f);
+                if (v == 1 || v == 6 || v == 9) synth::addNoise (x, -30.0f, 1234u + (unsigned) v);
                 if (v == 2) synth::scale (x, 0.5f);
                 if (v == 3) synth::scale (x, 2.0f);
                 const auto r = analyseSignal (x, sr);

@@ -101,8 +101,9 @@ public:
         decim = std::max (1, (int) std::lround (inRate / kTargetRate));
         fa = inRate / decim;
 
-        // ---- anti-alias FIR (Kaiser windowed sinc, linear phase), 16 taps per output phase
-        taps = decim == 1 ? 1 : 16 * decim + 1;
+        // ---- anti-alias FIR (Kaiser windowed sinc, linear phase), 20 taps per output phase:
+        //      -0.1 dB at 4 kHz, -5.5 dB at 5 kHz, < -80 dB from 7 kHz (fa = 12 kHz)
+        taps = decim == 1 ? 1 : 20 * decim + 1;
         fir.assign ((size_t) taps, 0.0f);
         if (taps == 1) fir[0] = 1.0f;
         else
@@ -347,10 +348,15 @@ public:
         Features& ft = r.features;
         ft.lowRatio = (float) (cDen > 0 ? lowE / cDen : 0.0);
         {
-            double fs = 0; int cnt = 0;
+            // sqrt(energy)-weighted: quiet frames (pauses, noise floor, tails) barely count
+            double fsum = 0, wsum = 0;
             for (int t = 0; t < F; ++t)
-                if (frameE[(size_t) t] > maxFrameE * 1.0e-4) { fs += frameFlat[(size_t) t]; ++cnt; }
-            ft.flatness = (float) (cnt > 0 ? fs / cnt : 0.0);
+            {
+                const double wt = std::sqrt ((double) frameE[(size_t) t]);
+                fsum += wt * frameFlat[(size_t) t]; wsum += wt;
+            }
+            ft.flatness = (float) (wsum > 0 ? fsum / wsum : 0.0);
+            (void) maxFrameE;
         }
 
         // ------------------------------------------------------------ onsets
@@ -376,7 +382,7 @@ public:
                 if (isPeak && t - last >= minGap) { onsets[(size_t) numOnsets++] = t; last = t; }
             }
         }
-        r.onsetsPerSecond = (float) (numOnsets / std::max (0.25, (double) r.seconds));
+        r.onsetsPerSecond = (float) (numOnsets / std::max (0.25, len / fa));   // per second of the trimmed excerpt
         {
             for (int i = 0; i < numOnsets; ++i) scratch[(size_t) i] = flux[(size_t) onsets[(size_t) i]];
             ft.onsetStrength = numOnsets > 0 ? median (scratch.data(), numOnsets) : 0.0f;
