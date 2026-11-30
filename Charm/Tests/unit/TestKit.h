@@ -4,9 +4,11 @@
 //   CHECK(cond, "what", detailPrintfFormat, ...)  -> prints PASS/FAIL line, counts failures
 //   return testkit::summary();                   -> process exit code
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -55,10 +57,54 @@ inline Vec sine (double sr, double hz, double seconds, float amp = 0.5f)
     return v;
 }
 
+/** Portable distributions for test material. std::mt19937 is fully specified by the standard, but
+    std::*_distribution is implementation-defined: MSVC and libstdc++ turn the same seed into different noise, so
+    CI on Windows would test different audio than Linux. These drop-in replacements (same call syntax: d (rng))
+    give identical sequences on every compiler. */
+template <typename G> inline double canonical53 (G& g)   // [0, 1) with 53 random bits from two 32-bit draws
+{
+    const uint64_t a = (uint64_t) (g() & 0xFFFFFFFFu) >> 5, b = (uint64_t) (g() & 0xFFFFFFFFu) >> 6;
+    return (double) (a * 67108864ull + b) * (1.0 / 9007199254740992.0);
+}
+template <typename T> struct UniformReal
+{
+    T lo, hi;
+    UniformReal (T a, T b) : lo (a), hi (b) {}
+    template <typename G> T operator() (G& g) { return lo + (hi - lo) * (T) canonical53 (g); }
+};
+template <typename T> struct UniformInt
+{
+    T lo, hi;
+    UniformInt (T a, T b) : lo (a), hi (b) {}
+    template <typename G> T operator() (G& g)
+    {
+        const double span = (double) hi - (double) lo + 1.0;
+        return (T) std::min ((double) hi, (double) lo + std::floor (canonical53 (g) * span));
+    }
+};
+template <typename T> struct Normal   // Box-Muller, both outputs used
+{
+    T mean, sd;
+    Normal (T m, T s) : mean (m), sd (s) {}
+    template <typename G> T operator() (G& g)
+    {
+        if (haveSpare) { haveSpare = false; return mean + sd * spare; }
+        double u1 = canonical53 (g);
+        while (u1 <= 1.0e-300) u1 = canonical53 (g);
+        const double u2 = canonical53 (g);
+        const double r = std::sqrt (-2.0 * std::log (u1)), ang = 6.283185307179586 * u2;
+        spare = (T) (r * std::sin (ang)); haveSpare = true;
+        return mean + sd * (T) (r * std::cos (ang));
+    }
+private:
+    T spare {};
+    bool haveSpare = false;
+};
+
 inline Vec noise (double sr, double seconds, float amp = 0.3f, unsigned seed = 1)
 {
     std::mt19937 rng (seed);
-    std::normal_distribution<float> nd (0.0f, 1.0f);
+    Normal<float> nd (0.0f, 1.0f);
     Vec v ((size_t) (sr * seconds));
     for (auto& x : v) x = amp * nd (rng);
     return v;

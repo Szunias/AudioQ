@@ -238,7 +238,7 @@ int main()
         const size_t n = (size_t) (secs * sr);
         const Vec w = sine (sr, 110, secs, 0.3f);
         std::mt19937 rng (5);
-        std::uniform_real_distribution<float> u01 (0, 1);
+        testkit::UniformReal<float> u01 (0, 1);
         // dry: hard-gated (rectangular) noise and tone bursts, the worst case for a ducker
         Vec d = noise (sr, secs, 0.3f, 6);
         const Vec tone = sine (sr, 220, secs, 0.6f);
@@ -268,7 +268,7 @@ int main()
     {
         MixReady m; m.prepare (rate, 1024);
         std::mt19937 rng ((unsigned) rate + 1);
-        std::uniform_real_distribution<float> u01 (0, 1);
+        testkit::UniformReal<float> u01 (0, 1);
         const double secs = 5.0;
         const size_t n = (size_t) (secs * rate);
         Vec wL = noise (rate, secs, 0.3f, 1), wR = noise (rate, secs, 0.3f, 2), dL = noise (rate, secs, 0.3f, 3), dR = noise (rate, secs, 0.3f, 4);

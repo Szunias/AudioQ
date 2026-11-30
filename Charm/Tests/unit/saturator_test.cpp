@@ -48,7 +48,7 @@ Vec render (double sr, const Vec& in, const Saturator::Params& p, int block = 25
 Vec pinkNoise (double sr, double seconds, double targetRms, unsigned seed = 7)
 {
     std::mt19937 rng (seed);
-    std::normal_distribution<double> nd (0.0, 1.0);
+    testkit::Normal<double> nd (0.0, 1.0);
     Vec v ((size_t) (sr * seconds));
     double b0 = 0, b1 = 0, b2 = 0;   // Paul Kellet's economy pink filter (-3 dB/oct, +-0.5 dB)
     for (auto& x : v)
@@ -396,9 +396,11 @@ static void testLevelTracking()
                 double worstLate = 0, worstEarly = 0;
                 for (double stepAt : { 1.5, 3.0, 4.5 })
                 {
-                    for (double t = stepAt; t < stepAt + 1.4; t += 0.05)
+                    // 100 ms windows (in 50 ms steps): 50 ms of saturated noise has ~0.5 dB of estimation noise of its
+                    // own, which made the result depend on the noise realisation rather than on the makeup gain
+                    for (double t = stepAt; t < stepAt + 1.35; t += 0.05)
                     {
-                        const size_t a = (size_t) (t * sr), b = a + (size_t) (0.05 * sr);
+                        const size_t a = (size_t) (t * sr), b = a + (size_t) (0.1 * sr);
                         const double dev = db (rms (y, a, b) / rms (x, a, b));
                         if (t < stepAt + 0.2) worstEarly = std::max (worstEarly, std::abs (dev));
                         else worstLate = std::max (worstLate, std::abs (dev));
@@ -566,10 +568,10 @@ static void testStability()
         Saturator s;
         s.prepare (sr, 1024);
         std::mt19937 rng (1234);
-        std::uniform_real_distribution<float> u01 (0.0f, 1.0f);
+        testkit::UniformReal<float> u01 (0.0f, 1.0f);
         const size_t total = (size_t) (sr * 6.0);
         Vec L (total), R (total);
-        std::normal_distribution<float> nd (0.0f, 1.0f);
+        testkit::Normal<float> nd (0.0f, 1.0f);
         // test signal: segments of noise, sines, bursts, silence and overs
         for (size_t i = 0; i < total; ++i)
         {

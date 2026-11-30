@@ -175,7 +175,7 @@ double cpuPercent (double rate, const Space::Params& p, double seconds = 4.0, do
 
 Space::Params randomParams (std::mt19937& rng)
 {
-    std::uniform_real_distribution<float> u (0.0f, 1.0f);
+    testkit::UniformReal<float> u (0.0f, 1.0f);
     Space::Params p;
     p.size = u (rng);
     p.decay = 0.2f * std::pow (100.0f, u (rng));           // 0.2 .. 20 s
@@ -453,7 +453,7 @@ int main()
             setup (s, rate, defaults());
             const Vec nl = noise (rate, 6.0, 0.3f, 41), nr = noise (rate, 6.0, 0.3f, 42);
             Stereo o { Vec (nl.size()), Vec (nl.size()) };
-            std::uniform_int_distribution<int> bs (1, 700);
+            testkit::UniformInt<int> bs (1, 700);
             for (size_t i = 0; i < nl.size();)
             {
                 const int n = (int) std::min<size_t> ((size_t) bs (rng), nl.size() - i);

@@ -69,7 +69,7 @@ float measure (double sr, const Vec& x, int mode)
 void pinkish (double sr, double seconds, unsigned seed, float rmsDb, Vec& l, Vec& r)
 {
     std::mt19937 rng (seed);
-    std::normal_distribution<float> nd (0.0f, 1.0f);
+    testkit::Normal<float> nd (0.0f, 1.0f);
     const size_t n = (size_t) (sr * seconds);
     l.assign (n, 0.0f); r.assign (n, 0.0f);
     for (int ch = 0; ch < 2; ++ch)
@@ -243,7 +243,7 @@ int main()
         charm::AutoGain ag;
         ag.prepare (sr, 512);
         std::mt19937 rng (5);
-        std::uniform_int_distribution<int> bs (1, 1024);
+        testkit::UniformInt<int> bs (1, 1024);
         maxAbsDb = 0;
         size_t off = 0;
         gainAt5 = 0;

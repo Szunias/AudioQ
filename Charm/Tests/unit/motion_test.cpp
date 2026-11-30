@@ -475,7 +475,7 @@ int main()
             Motion m; m.prepare (sr, 512); m.setParams (depths (0.5f, 0.5f, 0.5f, 0.5f)); m.reset();
             Stereo o { x, x };
             std::mt19937 rng (seed);
-            std::uniform_real_distribution<float> u01 (0, 1);
+            testkit::UniformReal<float> u01 (0, 1);
             const float rates[] = { 0.25f, 0.5f, 1.0f, 2.0f, 4.0f };   // 1/16 note .. 1 bar
             size_t nextChange = (size_t) (0.1 * sr);
             double beat = 0;
@@ -509,7 +509,7 @@ int main()
     {
         Motion m; m.prepare (rate, 1024);
         std::mt19937 rng ((unsigned) rate);
-        std::uniform_real_distribution<float> u01 (0, 1);
+        testkit::UniformReal<float> u01 (0, 1);
         const size_t n = (size_t) (6.0 * rate);
         Vec L = noise (rate, 6.0, 0.35f, 41), R = noise (rate, 6.0, 0.35f, 42);
         for (size_t i = 0; i < n; ++i)

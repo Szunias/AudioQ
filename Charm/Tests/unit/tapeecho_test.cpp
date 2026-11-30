@@ -418,7 +418,7 @@ void testRunaway()
 
 P randomParams (std::mt19937& rng, bool allowNonFinite)
 {
-    std::uniform_real_distribution<float> u (0.0f, 1.0f);
+    testkit::UniformReal<float> u (0.0f, 1.0f);
     const auto pickV = [&] (float lo, float hi) {
         const float r = u (rng);
         if (r < 0.12f) return lo;
@@ -459,7 +459,7 @@ void testRandomAutomation()
         inL[len / 3] = std::numeric_limits<float>::quiet_NaN();
         inR[len / 2] = std::numeric_limits<float>::infinity();
         Out o { Vec (len), Vec (len) };
-        std::uniform_int_distribution<int> blk (1, 512), seg (1, 10);
+        testkit::UniformInt<int> blk (1, 512), seg (1, 10);
         size_t i = 0, nextChange = 0;
         while (i < len)
         {
@@ -485,7 +485,7 @@ void testSmoothing()
     for (double sr : { 48000.0, 96000.0 })
     {
         std::mt19937 rng (77);
-        std::uniform_real_distribution<float> u (0.0f, 1.0f);
+        testkit::UniformReal<float> u (0.0f, 1.0f);
         TapeEcho fx;
         fx.prepare (sr, 512);
         const double f0 = 220.0;
