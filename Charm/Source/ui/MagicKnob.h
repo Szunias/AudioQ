@@ -88,10 +88,8 @@ private:
     void buildContour (juce::Path&, const float* offsets, float baseRadius, float maxRadius) const;
     void rebuildText();
     void renderDiscCache (float scale);
-    void renderBloomCache (float scale);
-    void renderFlashCache (float scale);
-    void renderGlowLayer (juce::Image& dest, juce::Rectangle<float>& area, const juce::Path& source,
-                          float strokeWidth, float tightRadius, float wideRadius, float scale, bool gradient);
+    void renderBloomMask (float scale);
+    void tintBloom();
     void drawCached (juce::Graphics&, const juce::Image&, juce::Rectangle<float> area, float opacity) const;
     void drawValueArc (juce::Graphics&);
     void drawHead (juce::Graphics&);
@@ -121,7 +119,7 @@ private:
 
     // geometry
     juce::Point<float> centre { 214.0f, 181.0f };
-    juce::Path trackPath, arcPiece, trailPath, auraPath, auraFill, rippleA, rippleB, scratch;
+    juce::Path trackPath, arcPiece, trailPath, auraPath, auraFill, rippleA, rippleB, discClip, bloomClip;
     juce::ColourGradient arcGradient, headGlow, trailGradient;
 
     // fonts + text (rebuilt only when the number or flavour changes)
@@ -131,10 +129,12 @@ private:
 
     // caches at physical scale
     float cacheScale = 0.0f;
-    juce::Image discImage, bloomImage, flashImage, maskImage;
-    juce::Rectangle<float> discArea, bloomArea, flashArea;
-    float bloomValue = -1.0f;
-    juce::Colour bloomPrimary, bloomSecondary, flashColour;
+    juce::Image discImage, bloomImage;
+    juce::Rectangle<float> discArea, bloomArea;
+    std::vector<uint8_t> bloomMask, bloomPosition;   // blurred sweep (alpha) and position along it, per pixel
+    int bloomSize = 0;
+    bool bloomTinted = false;
+    juce::Colour bloomPrimary, bloomSecondary;
 
     // animation state
     double lastFrameMs = 0.0;

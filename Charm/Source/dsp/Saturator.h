@@ -33,6 +33,14 @@
 
 #include "Common.h"
 
+#if defined (__SSE2__) || defined (_M_X64) || defined (_M_AMD64) || (defined (_M_IX86_FP) && _M_IX86_FP >= 2)
+ #include <emmintrin.h>
+ #define CHARM_SAT_SSE 1
+#elif defined (__aarch64__) || defined (_M_ARM64)
+ #include <arm_neon.h>
+ #define CHARM_SAT_NEON 1
+#endif
+
 namespace charm
 {
 namespace saturator_detail
@@ -151,14 +159,26 @@ struct Polyphase4
     /** In place. Each section is y[n] = a (x[n] - y[n-1]) + x[n-1], i.e. (a + z^-1) / (1 + a z^-1). */
     void process (float* v) noexcept
     {
-        for (int j = 0; j < sections; ++j)
+        switch (sections)
+        {
+            case 4:  run<4> (v); break;
+            case 3:  run<3> (v); break;
+            case 2:  run<2> (v); break;
+            default: run<1> (v); break;
+        }
+    }
+
+private:
+    template <int S> void run (float* v) noexcept   // fixed trip count: fully unrolled, 4-wide SIMD
+    {
+        for (int j = 0; j < S; ++j)
             for (int l = 0; l < 4; ++l)
             {
                 const float y = c[j][l] * (v[l] - z[j + 1][l]) + z[j][l];
                 z[j][l] = v[l];
                 v[l] = y;
             }
-        for (int l = 0; l < 4; ++l) z[sections][l] = v[l];
+        for (int l = 0; l < 4; ++l) z[S][l] = v[l];
     }
 };
 
@@ -176,6 +196,19 @@ constexpr float kSoftC2 = 2.0f / 3.0f;
 inline float softS (float v) noexcept       { return std::sqrt (1.0f + kSoftC2 * v * v); }
 inline float softF (float v) noexcept       { return v / softS (v); }
 inline float softSlope (float v) noexcept   { const float s = softS (v); return 1.0f / (s * s * s); }
+
+/** In-place sqrt of 4 floats, packed when the target has SIMD. A plain std::sqrt loop does not vectorise
+    under the default math-errno semantics of GCC / Clang, and these sqrts are the shaper's main cost. */
+inline void sqrt4 (float* x) noexcept
+{
+#if defined (CHARM_SAT_SSE)
+    _mm_storeu_ps (x, _mm_sqrt_ps (_mm_loadu_ps (x)));
+#elif defined (CHARM_SAT_NEON)
+    vst1q_f32 (x, vsqrtq_f32 (vld1q_f32 (x)));
+#else
+    for (int i = 0; i < 4; ++i) x[i] = std::sqrt (x[i]);
+#endif
+}
 
 /** One side of the fuzz clipper: a polynomial knee of order p = 6 that leaves zero at slope 1 and reaches
     the ceiling t at x = 2w (2w = 4t/3). Its slope is 1 - h(q) with h = 7 q^6 - 6 q^7 and q = x / 2w: an
@@ -291,7 +324,7 @@ public:
 
         aTilt = std::exp (-kTwoPi * kTiltHz / sr);
         cTilt = 1.0f - aTilt;
-        cTapeHf = 1.0f - std::exp (-kTwoPi * kTapeHfHz / osr);
+        cTapeHf = 1.0f - std::exp (-kTwoPi * std::min (kTapeHfHz, 0.4f * sr) / sr);
         cMemory = 1.0f - std::exp (-kTwoPi * kMemoryHz / sr);
         engageStep = 1.0f / (kEngageSeconds * sr);
         dcR = std::exp (-kTwoPi * kDcHz / sr);
@@ -377,7 +410,7 @@ private:
     static constexpr float kTiltDb = 6.0f;       // emphasis per tone unit at each end of the tilt
     static constexpr float kTapeTone = -0.4f;    // tape adds HF pre-emphasis (HF saturates first)
     static constexpr float kTapeHfHz = 9000.0f;  // tape gentle HF loss (one-pole blend)
-    static constexpr float kTapeHfAmount = 0.35f;
+    static constexpr float kTapeHfAmount = 0.22f; // -1.5 dB @ 20 kHz, -1 dB @ 10 kHz at full tape drive
     static constexpr float kMemoryHz = 250.0f;   // tape "memory" low-pass
     static constexpr float kMemoryAmount = -0.25f; // < 0: remanence-like (the field lags the drive)
     static constexpr float kTubeBias = 0.45f;    // tube operating point on the soft curve
@@ -390,11 +423,12 @@ private:
     static constexpr float kNominalDb = -18.0f;  // assumed level before the first audible signal
 
     enum Ramp { kG, kInvG, kK, kWT, kWB, kWF, kB, kOff, kSlopeInv, kOffT, kSlopeInvT,
-                kMix, kGain, kGH, kDL, kInvDen, kHTape, kNumRamps };
+                kMix, kGain, kGH, kDL, kInvDen, kHTape, kPad0, kPad1, kPad2,
+                kNumRamps };   // padded to a multiple of 4 so the per-sample ramp update vectorises
 
     struct Chan
     {
-        float lpP = 0, lpD = 0, lpH = 0;          // tilt pre/de-emphasis and tape HF one-pole states
+        float lpP = 0, lpD = 0, lpH = 0;          // tilt pre/de-emphasis and tape HF one-pole states (base rate)
         float fir1 = 0, fir2 = 0;                 // HF compensation FIR history (oversampled)
         float uPrev = 0;                          // previous oversampled shaper input (u domain)
         float vtPrev = 0, stPrev = 1;             // tape ADAA state (input incl. memory, sqrt term)
@@ -480,7 +514,8 @@ private:
         d[kGH] = gH;
         d[kDL] = gL - gH;
         d[kInvDen] = 1.0f / (gH * aTilt + gL * cTilt);    // denominator of the exact inverse
-        d[kHTape] = kTapeHfAmount * wT * d[kK];
+        d[kHTape] = kTapeHfAmount * wT * std::sqrt (drive) * d[kK] * sMix;   // grows with the tape drive
+        d[kPad0] = d[kPad1] = d[kPad2] = 0.0f;
     }
 
     /** Static curve (no ADAA, no memory) in signal units, for the gain model. */
@@ -565,7 +600,7 @@ private:
         {
             if (useT && ! flagT)
             {
-                ch.m = ch.mPrev = 0.0f; ch.lpH = 0.0f;
+                ch.m = ch.mPrev = 0.0f;
                 ch.vtPrev = ch.uPrev; ch.stPrev = saturator_detail::softS (ch.vtPrev);
             }
             if (useB && ! flagB) ch.sbPrev = saturator_detail::softS (ch.uPrev + kTubeBias);
@@ -655,11 +690,20 @@ private:
             cl.lpD = cTilt * xdL + aTilt * cl.lpD;
             cr.lpD = cTilt * xdR + aTilt * cr.lpD;
 
+            // ---- tape: gentle HF loss, x + h (LP9k(x) - x), with h = tape share x drive x mix. Applied
+            //      to the blend, it equals "wet through the loss, dry untouched" on everything but the
+            //      distortion residual: (1-m) d + m (w + h (LP-1) w) vs. the blend + m h (LP-1) blend ----
+            const float hT = rampCur[kHTape];
+            cl.lpH += cTapeHf * (xdL - cl.lpH);
+            cr.lpH += cTapeHf * (xdR - cr.lpH);
+            const float xhL = xdL + hT * (cl.lpH - xdL);
+            const float xhR = xdR + hT * (cr.lpH - xdR);
+
             // ---- DC blocker (one zero at DC, pole at 3 Hz). The input carries the -300 dBFS offset, so
             //      only the output state can decay towards zero: flush it ----
-            const float yL = xdL - cl.dcX + dcR * cl.dcY;
-            const float yR = xdR - cr.dcX + dcR * cr.dcY;
-            cl.dcX = xdL; cr.dcX = xdR;
+            const float yL = xhL - cl.dcX + dcR * cl.dcY;
+            const float yR = xhR - cr.dcX + dcR * cr.dcY;
+            cl.dcX = xhL; cr.dcX = xhR;
             cl.dcY = std::abs (yL) < 1.0e-20f ? 0.0f : yL;
             cr.dcY = std::abs (yR) < 1.0e-20f ? 0.0f : yR;
 
@@ -674,8 +718,9 @@ private:
     }
 
     /** Shapes one base-rate sample worth of 4 oversampled values in place, then does the oversampled-domain
-        mix and level normalisation. Works in the "u domain", u = G e + b (shaper units). Each step is a
-        fixed 4-wide loop, so sqrt / divide run as packed SIMD. */
+        mix and level normalisation. Works in the "u domain", u = G e + b (shaper units). Every step is a
+        fixed 4-wide loop over the sub-samples, with "previous" values in shifted copies, so the
+        arithmetic, the divides and (via sqrt4) the square roots all run as packed SIMD. */
     void shape4 (Chan& ch, float* v) noexcept
     {
         using namespace saturator_detail;
@@ -683,40 +728,42 @@ private:
         const float wT = rampCur[kWT], wB = rampCur[kWB], wF = rampCur[kWF];
         const float off = rampCur[kOff], slopeInv = rampCur[kSlopeInv];
         const float mix = rampCur[kMix], gain = rampCur[kGain];
-
         // ADAA returns the mean over one oversampled interval, and so does the aligned linear part.
         // For the linear part that is the 2-tap average (1 + z^-1)/2, |H| = cos(w/2): -0.47 dB at
         // 20 kHz (fs 48k). The symmetric FIR [-1/8, 5/4, -1/8] gives 1 + (1 - cos w)/4 ~ 1 + w^2/8,
         // the series of 1/cos(w/2). Together they stay flat within 0.04 dB up to 20 kHz.
-        float xs[6] = { ch.fir2, ch.fir1, v[0], v[1], v[2], v[3] };
+        const float x1[4] = { ch.fir1, v[0], v[1], v[2] };      // x[n-1]
+        const float x2[4] = { ch.fir2, ch.fir1, v[0], v[1] };   // x[n-2]
+        float u[4];
+        for (int i = 0; i < 4; ++i) u[i] = G * (1.25f * x1[i] - 0.125f * (v[i] + x2[i])) + b;
         ch.fir2 = v[2]; ch.fir1 = v[3];
-        float us[5];
-        us[0] = ch.uPrev;
-        for (int i = 0; i < 4; ++i) us[i + 1] = G * (1.25f * xs[i + 1] - 0.125f * (xs[i] + xs[i + 2])) + b;
-        ch.uPrev = us[4];
+        const float uP[4] = { ch.uPrev, u[0], u[1], u[2] };
+        ch.uPrev = u[3];
 
-        float lin[4], y[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        for (int i = 0; i < 4; ++i) lin[i] = 0.5f * (us[i] + us[i + 1]) - b;   // half-sample aligned
+        float lin[4], y[4];
+        for (int i = 0; i < 4; ++i) { lin[i] = 0.5f * (u[i] + uP[i]) - b; y[i] = 0.0f; }   // half-sample aligned
 
         if (useT)
         {
             // tape: soft curve on u + memory (memory interpolated linearly across the 4 sub-samples)
             const float m0 = kMemoryAmount * ch.mPrev, dm = 0.25f * kMemoryAmount * (ch.m - ch.mPrev);
-            float vt[5], st[5];
-            vt[0] = ch.vtPrev; st[0] = ch.stPrev;
-            for (int i = 0; i < 4; ++i) vt[i + 1] = us[i + 1] + m0 + dm * (float) (i + 1);
-            for (int i = 1; i < 5; ++i) st[i] = std::sqrt (1.0f + kSoftC2 * vt[i] * vt[i]);
+            float vt[4], st[4];
+            for (int i = 0; i < 4; ++i) vt[i] = u[i] + m0 + dm * (float) (i + 1);
+            for (int i = 0; i < 4; ++i) st[i] = 1.0f + kSoftC2 * vt[i] * vt[i];
+            sqrt4 (st);
+            const float vtP[4] = { ch.vtPrev, vt[0], vt[1], vt[2] };
+            const float stP[4] = { ch.stPrev, st[0], st[1], st[2] };
             float yt[4];
-            for (int i = 0; i < 4; ++i) yt[i] = (vt[i] + vt[i + 1]) / (st[i] + st[i + 1]);
+            for (int i = 0; i < 4; ++i) yt[i] = (vt[i] + vtP[i]) / (st[i] + stP[i]);
             for (int i = 0; i < 4; ++i) y[i] += wT * yt[i];
-            ch.vtPrev = vt[4]; ch.stPrev = st[4];
+            ch.vtPrev = vt[3]; ch.stPrev = st[3];
 
             // Tape memory: low-passed, soft-limited saturation error, fed back into the tape input.
             // e = (normalised tape output) - (its linear part). It is zero while the curve is linear, so
             // the clean signal is untouched. Under saturation it acts like remanence: recent large
             // excursions bend the operating point slightly. The result is level-dependent low-mid
             // thickening and the phase lag of a hysteresis loop.
-            const float err = (yt[3] - rampCur[kOffT]) * rampCur[kSlopeInvT] - (0.5f * (vt[3] + vt[4]) - b);
+            const float err = (yt[3] - rampCur[kOffT]) * rampCur[kSlopeInvT] - (0.5f * (vt[3] + vt[2]) - b);
             const float el = err / (1.0f + std::abs (err));
             ch.mPrev = ch.m;
             ch.m += cMemory * (el - ch.m);
@@ -725,39 +772,32 @@ private:
         if (useB)
         {
             // tube: the same soft curve, biased to an asymmetric operating point
-            float vb[5], sb[5];
-            for (int i = 0; i < 5; ++i) vb[i] = us[i] + kTubeBias;
-            sb[0] = ch.sbPrev;
-            for (int i = 1; i < 5; ++i) sb[i] = std::sqrt (1.0f + kSoftC2 * vb[i] * vb[i]);
-            for (int i = 0; i < 4; ++i) y[i] += wB * ((vb[i] + vb[i + 1]) / (sb[i] + sb[i + 1]) - tubeOff) * tubeSlopeInv;
-            ch.sbPrev = sb[4];
+            float vb[4], sb[4];
+            for (int i = 0; i < 4; ++i) { vb[i] = u[i] + kTubeBias; sb[i] = 1.0f + kSoftC2 * vb[i] * vb[i]; }
+            sqrt4 (sb);
+            const float vbP[4] = { uP[0] + kTubeBias, vb[0], vb[1], vb[2] };
+            const float sbP[4] = { ch.sbPrev, sb[0], sb[1], sb[2] };
+            for (int i = 0; i < 4; ++i) y[i] += wB * ((vb[i] + vbP[i]) / (sb[i] + sbP[i]) - tubeOff) * tubeSlopeInv;
+            ch.sbPrev = sb[3];
         }
         if (useF)
         {
             double w = ch.wPrev;
             for (int i = 0; i < 4; ++i)
             {
-                const double wn = (double) (kFuzzGain * us[i + 1] - b);
+                const double wn = (double) (kFuzzGain * u[i] - b);
                 y[i] += wF * 0.5f * (float) fuzz.adaa (w, wn);
                 w = wn;
             }
             ch.wPrev = w;
         }
 
-        float wet[4];
-        for (int i = 0; i < 4; ++i) wet[i] = lin[i] + k * ((y[i] - off) * slopeInv - lin[i]) + kAntiDenormal;
-        if (useT)
-        {
-            // tape: gentle HF loss (blend towards a 9 kHz one-pole low-pass), weight ramps with the tape share
-            const float hT = rampCur[kHTape];
-            for (int i = 0; i < 4; ++i)
-            {
-                ch.lpH += cTapeHf * (wet[i] - ch.lpH);
-                wet[i] += hT * (ch.lpH - wet[i]);
-            }
-        }
         // dry/wet blend in the oversampled domain: both go through the same filters (and P / D)
-        for (int i = 0; i < 4; ++i) v[i] = (lin[i] + mix * (gain * wet[i] - lin[i])) * invG + kAntiDenormal;
+        for (int i = 0; i < 4; ++i)
+        {
+            const float wet = lin[i] + k * ((y[i] - off) * slopeInv - lin[i]);
+            v[i] = (lin[i] + mix * (gain * wet - lin[i])) * invG + kAntiDenormal;
+        }
     }
 
     /** Level envelopes for the auto gain (stereo-linked mean squares of input, pre-emphasised input and

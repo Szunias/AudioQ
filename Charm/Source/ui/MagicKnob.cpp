@@ -20,6 +20,9 @@ namespace
     constexpr float kRippleA    = 6.0f, kRippleB = 12.0f;
     constexpr float kAuraMax    = 177.0f;
     constexpr float kGrabRadius = kTrackR + 18.0f;
+    constexpr float kBloomTight = 3.5f, kBloomWide = 11.0f;            // blur sigmas
+    constexpr float kBloomInner = kTrackR - 34.0f, kBloomOuter = kTrackR + 40.0f;
+    constexpr int   kContourStep = 2;                                    // draw every 2nd aura bin (128 points)
 
     // interaction
     constexpr float kDragPixelsFullRange = 260.0f;
@@ -87,6 +90,81 @@ namespace
         ga.createPath (ink);
         const auto b = ink.getBounds();
         ga.moveRangeOfGlyphs (0, -1, cx - b.getCentreX(), centreOnInk ? y - b.getCentreY() : y);
+    }
+
+    /** Single-channel image <-> float plane (0..1). */
+    void readPlane (const juce::Image& img, std::vector<float>& plane)
+    {
+        const juce::Image::BitmapData bd (img, juce::Image::BitmapData::readOnly);
+        plane.resize ((size_t) bd.width * (size_t) bd.height);
+        for (int y = 0; y < bd.height; ++y)
+            for (int x = 0; x < bd.width; ++x)
+                plane[(size_t) y * (size_t) bd.width + (size_t) x] = (float) *bd.getPixelPointer (x, y) * (1.0f / 255.0f);
+    }
+
+    void writePlane (const std::vector<float>& plane, juce::Image& img)
+    {
+        const juce::Image::BitmapData bd (img, juce::Image::BitmapData::writeOnly);
+        for (int y = 0; y < bd.height; ++y)
+            for (int x = 0; x < bd.width; ++x)
+                *bd.getPixelPointer (x, y) = (juce::uint8) juce::roundToInt (255.0f * juce::jlimit (0.0f, 1.0f,
+                                                    plane[(size_t) y * (size_t) bd.width + (size_t) x]));
+    }
+
+    /** Three passes of a separable running-sum box blur: close to a Gaussian with sigma ~= radius,
+        and O(pixels) whatever the radius (JUCE's built-in single-channel blur is O(pixels x radius)). */
+    void blurPlane (std::vector<float>& plane, int w, int h, int radius)
+    {
+        if (radius < 1 || w < 2 || h < 2)
+            return;
+
+        std::vector<float> tmp (plane.size()), column ((size_t) w);
+        const float norm = 1.0f / (float) (2 * radius + 1);
+        const auto row = [w] (std::vector<float>& v, int y) { return v.data() + (size_t) y * (size_t) w; };
+
+        for (int pass = 0; pass < 3; ++pass)
+        {
+            for (int y = 0; y < h; ++y)   // horizontal: plane -> tmp
+            {
+                const float* src = row (plane, y);
+                float* dst = row (tmp, y);
+                float sum = 0.0f;
+                for (int x = 0; x < juce::jmin (radius, w); ++x)
+                    sum += src[x];
+                for (int x = 0; x < w; ++x)
+                {
+                    if (x + radius < w)  sum += src[x + radius];
+                    dst[x] = sum * norm;
+                    if (x - radius >= 0) sum -= src[x - radius];
+                }
+            }
+
+            std::fill (column.begin(), column.end(), 0.0f);   // vertical: tmp -> plane, row by row
+            for (int y = 0; y < juce::jmin (radius, h); ++y)
+            {
+                const float* src = row (tmp, y);
+                for (int x = 0; x < w; ++x)
+                    column[(size_t) x] += src[x];
+            }
+            for (int y = 0; y < h; ++y)
+            {
+                if (y + radius < h)
+                {
+                    const float* add = row (tmp, y + radius);
+                    for (int x = 0; x < w; ++x)
+                        column[(size_t) x] += add[x];
+                }
+                float* dst = row (plane, y);
+                for (int x = 0; x < w; ++x)
+                    dst[x] = column[(size_t) x] * norm;
+                if (y - radius >= 0)
+                {
+                    const float* sub = row (tmp, y - radius);
+                    for (int x = 0; x < w; ++x)
+                        column[(size_t) x] -= sub[x];
+                }
+            }
+        }
     }
 
     /** In-place circular binomial (1 4 6 4 1) smoothing. */
@@ -636,10 +714,10 @@ void MagicKnob::buildContour (juce::Path& path, const float* offsets, float base
 
     // quadratic through the midpoints: a smooth closed curve with no corners
     auto prev = pointAt (0);
-    path.startNewSubPath ((pointAt (-1) + prev) * 0.5f);
-    for (int k = 0; k < kAuraPoints; ++k)
+    path.startNewSubPath ((pointAt (-kContourStep) + prev) * 0.5f);
+    for (int k = 0; k < kAuraPoints; k += kContourStep)
     {
-        const auto next = pointAt (k + 1);
+        const auto next = pointAt (k + kContourStep);
         path.quadraticTo (prev, (prev + next) * 0.5f);
         prev = next;
     }
@@ -683,19 +761,22 @@ void MagicKnob::rebuildText()
 
 void MagicKnob::renderDiscCache (float scale)
 {
-    const float extent = kTrackR + kTrackW * 0.5f + 8.0f;
-    const int w = juce::jmax (1, (int) std::ceil (2.0f * extent * scale));
+    const float extent = kTrackR + kTrackW * 0.5f + 6.0f;
+    const int w = juce::jmax (8, (int) std::ceil (2.0f * extent * scale));
     discArea = squareAround (extent).withSize ((float) w / scale, (float) w / scale);
     discImage = juce::Image (juce::Image::ARGB, w, w, true);
+
+    discClip.clear();
+    discClip.addEllipse (squareAround (extent));
 
     juce::Graphics ig (discImage);
     const auto toPx = juce::AffineTransform::translation (-discArea.getX(), -discArea.getY()).scaled (scale);
 
     // a soft dark channel the track sits in
-    scratch.clear();
-    scratch.addCentredArc (centre.x, centre.y, kTrackR, kTrackR, 0.0f, kStartAngle, kStartAngle + kSweep, true);
     ig.setColour (juce::Colours::black.withAlpha (0.55f));
-    ig.strokePath (scratch, juce::PathStrokeType (kTrackW + 3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded), toPx);
+    ig.strokePath (trackPath, juce::PathStrokeType (kTrackW + 3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded), toPx);
+    ig.setColour (Theme::bg3);
+    ig.strokePath (trackPath, juce::PathStrokeType (kTrackW, juce::PathStrokeType::curved, juce::PathStrokeType::rounded), toPx);
 
     // disc drop shadow, blurred at full resolution
     juce::Path disc;
@@ -705,9 +786,12 @@ void MagicKnob::renderDiscCache (float scale)
         {
             juce::Graphics sg (shadow);
             sg.setColour (juce::Colours::white);
-            sg.fillPath (disc, toPx.translated (0.0f, 5.0f * scale));
+            sg.fillPath (disc, toPx.translated (0.0f, 4.0f * scale));
         }
-        shadow.getPixelData()->applySingleChannelBoxBlurEffect (juce::jmax (1, juce::roundToInt (9.0f * scale)));
+        std::vector<float> plane;
+        readPlane (shadow, plane);
+        blurPlane (plane, w, w, juce::roundToInt (6.0f * scale));
+        writePlane (plane, shadow);
         ig.setColour (juce::Colours::black.withAlpha (0.9f));
         ig.drawImageAt (shadow, 0, 0, true);
     }
@@ -738,78 +822,87 @@ void MagicKnob::renderDiscCache (float scale)
     ig.drawEllipse (squareAround (kDiscR + 0.6f), 1.2f);
 }
 
-void MagicKnob::renderGlowLayer (juce::Image& dest, juce::Rectangle<float>& area, const juce::Path& source,
-                                 float strokeWidth, float tightRadius, float wideRadius, float scale, bool gradient)
+void MagicKnob::renderBloomMask (float scale)
 {
-    const float extent = kTrackR + strokeWidth + 2.2f * wideRadius;
-    const int w = juce::jmax (1, (int) std::ceil (2.0f * extent * scale));
-    area = squareAround (extent).withSize ((float) w / scale, (float) w / scale);
+    // The bloom of the whole 270-degree sweep, rendered once per scale; paint() reveals it up to
+    // the arc head through an annular wedge clip, so dragging never re-renders anything.
+    const float extent = kBloomOuter + 2.0f;
+    const int w = juce::jmax (8, (int) std::ceil (2.0f * extent * scale));
+    bloomArea = squareAround (extent).withSize ((float) w / scale, (float) w / scale);
+    bloomSize = w;
+    const auto toPx = juce::AffineTransform::translation (-bloomArea.getX(), -bloomArea.getY()).scaled (scale);
 
-    if (dest.getWidth() != w || dest.getFormat() != juce::Image::ARGB)
-        dest = juce::Image (juce::Image::ARGB, w, w, true);
-    else
-        dest.clear (dest.getBounds());
-
-    if (maskImage.getWidth() != w)
-        maskImage = juce::Image (juce::Image::SingleChannel, w, w, true);
-
-    const auto toPx = juce::AffineTransform::translation (-area.getX(), -area.getY()).scaled (scale);
-    const auto pathBounds = source.getBoundsTransformed (toPx).getSmallestIntegerContainer();
-
-    juce::Graphics dg (dest);
-    if (gradient)
+    juce::Image stroke (juce::Image::SingleChannel, w, w, true);
     {
-        // tinted like the arc: secondary at the start, primary at the head
-        const float head = kStartAngle + value * kSweep;
-        juce::ColourGradient tint (secondary, pointOnCircle (kTrackR, kStartAngle).transformedBy (toPx),
-                                   primary, pointOnCircle (kTrackR, head).transformedBy (toPx), false);
-        dg.setGradientFill (tint);
-    }
-    else
-    {
-        dg.setColour (primary);
+        juce::Graphics sg (stroke);
+        sg.setColour (juce::Colours::white);
+        sg.strokePath (trackPath, juce::PathStrokeType (kTrackW + 2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded), toPx);
     }
 
-    const std::pair<float, float> layers[] = { { tightRadius, 0.85f }, { wideRadius, 0.55f } };
-    for (const auto& [radius, alpha] : layers)
+    std::vector<float> tight, wide;
+    readPlane (stroke, tight);
+    wide = tight;
+    blurPlane (tight, w, w, juce::roundToInt (kBloomTight * scale));
+    blurPlane (wide, w, w, juce::roundToInt (kBloomWide * scale));
+
+    const size_t n = (size_t) w * (size_t) w;
+    bloomMask.assign (n, 0);
+    bloomPosition.assign (n, 0);
+
+    for (int y = 0; y < w; ++y)
     {
-        const int r = juce::jmax (1, juce::roundToInt (radius * scale));
-        const auto blurArea = pathBounds.expanded (3 * r).getIntersection (maskImage.getBounds());
-        maskImage.clear (blurArea);
+        const float dy = bloomArea.getY() + ((float) y + 0.5f) / scale - centre.y;
+        for (int x = 0; x < w; ++x)
         {
-            juce::Graphics mg (maskImage);
-            mg.setColour (juce::Colours::white);
-            mg.strokePath (source, juce::PathStrokeType (strokeWidth, juce::PathStrokeType::curved, juce::PathStrokeType::rounded), toPx);
+            const auto i = (size_t) y * (size_t) w + (size_t) x;
+            const float m = juce::jlimit (0.0f, 1.0f, 0.85f * tight[i] + 0.8f * wide[i]);
+            bloomMask[i] = (uint8_t) juce::roundToInt (255.0f * m);
+
+            if (bloomMask[i] > 0)
+            {
+                const float dx = bloomArea.getX() + ((float) x + 0.5f) / scale - centre.x;
+                const float t = (std::atan2 (dx, -dy) - kStartAngle) / kSweep;
+                bloomPosition[i] = (uint8_t) juce::roundToInt (255.0f * juce::jlimit (0.0f, 1.0f, t));
+            }
         }
-        maskImage.getPixelData()->applySingleChannelBoxBlurEffectInArea (blurArea, r);
-        dg.setOpacity (alpha);
-        dg.drawImageAt (maskImage, 0, 0, true);
     }
+
+    bloomImage = juce::Image (juce::Image::ARGB, w, w, true);
+    bloomTinted = false;
 }
 
-void MagicKnob::renderBloomCache (float scale)
+void MagicKnob::tintBloom()
 {
-    bloomValue = value;
+    // colour along the sweep, mostly the primary accent; written premultiplied, straight into the image
+    std::array<juce::PixelARGB, 256> lut;
+    for (size_t i = 0; i < lut.size(); ++i)
+    {
+        const auto c = secondary.interpolatedWith (primary, 0.4f + 0.6f * (float) i / 255.0f);
+        lut[i] = juce::PixelARGB (255, c.getRed(), c.getGreen(), c.getBlue());
+    }
+
+    const int w = bloomSize;
+    juce::Image::BitmapData bd (bloomImage, juce::Image::BitmapData::writeOnly);
+
+    for (int y = 0; y < w; ++y)
+    {
+        auto* line = bd.getLinePointer (y);
+        for (int x = 0; x < w; ++x)
+        {
+            const auto i = (size_t) y * (size_t) w + (size_t) x;
+            const auto a = (uint32_t) bloomMask[i];
+            auto* px = reinterpret_cast<juce::PixelARGB*> (line + x * bd.pixelStride);
+            const auto& c = lut[bloomPosition[i]];
+            px->setARGB ((uint8_t) a,
+                         (uint8_t) ((c.getRed()   * a + 127u) / 255u),
+                         (uint8_t) ((c.getGreen() * a + 127u) / 255u),
+                         (uint8_t) ((c.getBlue()  * a + 127u) / 255u));
+        }
+    }
+
     bloomPrimary = primary;
     bloomSecondary = secondary;
-
-    if (value < 0.002f)
-    {
-        bloomImage = {};
-        return;
-    }
-
-    scratch.clear();
-    scratch.addCentredArc (centre.x, centre.y, kTrackR, kTrackR, 0.0f, kStartAngle, kStartAngle + value * kSweep, true);
-    renderGlowLayer (bloomImage, bloomArea, scratch, kTrackW + 2.0f, 3.5f, 11.0f, scale, true);
-}
-
-void MagicKnob::renderFlashCache (float scale)
-{
-    flashColour = primary;
-    scratch.clear();
-    scratch.addCentredArc (centre.x, centre.y, kTrackR, kTrackR, 0.0f, kStartAngle, kStartAngle + kSweep, true);
-    renderGlowLayer (flashImage, flashArea, scratch, kTrackW + 4.0f, 5.0f, 14.0f, scale, false);
+    bloomTinted = true;
 }
 
 void MagicKnob::drawCached (juce::Graphics& g, const juce::Image& img, juce::Rectangle<float> area, float opacity) const
@@ -844,17 +937,16 @@ void MagicKnob::paint (juce::Graphics& g)
         cacheScale = scale;
         discImage = {};
         bloomImage = {};
-        flashImage = {};
-        maskImage = {};
-        bloomValue = -1.0f;
     }
 
     if (discImage.isNull())
         renderDiscCache (scale);
 
-    if (std::abs (bloomValue - value) > 5.0e-4f
-         || colourDistance (bloomPrimary, primary) > 2 || colourDistance (bloomSecondary, secondary) > 2)
-        renderBloomCache (scale);
+    if (bloomImage.isNull())
+        renderBloomMask (scale);
+
+    if (! bloomTinted || colourDistance (bloomPrimary, primary) > 2 || colourDistance (bloomSecondary, secondary) > 2)
+        tintBloom();
 
    #ifdef KNOB_PROFILE
     KNOB_PROFILE_MARK(0)
@@ -884,35 +976,51 @@ void MagicKnob::paint (juce::Graphics& g)
    #ifdef KNOB_PROFILE
     KNOB_PROFILE_MARK(1)
    #endif
-    // 2. disc + groove (cached), track
-    drawCached (g, discImage, discArea, 1.0f);
-   #ifdef KNOB_PROFILE
-    KNOB_PROFILE_MARK(2)
-   #endif
-    g.setColour (Theme::bg3);
-    g.strokePath (trackPath, juce::PathStrokeType (kTrackW, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    // 2. disc, groove and track (cached), clipped to its circle so the transparent corners cost nothing
+    {
+        juce::Graphics::ScopedSaveState state (g);
+        g.reduceClipRegion (discClip);
+        drawCached (g, discImage, discArea, 1.0f);
+    }
 
    #ifdef KNOB_PROFILE
+    KNOB_PROFILE_MARK(2)
     KNOB_PROFILE_MARK(3)
    #endif
-    // 3. THROW lights the whole ring
-    if (throwLevel > 0.003f)
+    // 3. bloom: the cached glow of the whole sweep, revealed up to the arc head through an annular
+    //    wedge and breathing with the wet signal; THROW lights all of it
+    const float head = kStartAngle + value * kSweep;
+    const float flash = 0.9f * throwLevel;
+    const float reveal = value > 0.002f ? bloomLevel : 0.0f;
+
+    if (flash > 0.003f || reveal > 0.003f)
     {
-        if (flashImage.isNull() || colourDistance (flashColour, primary) > 2)
-            renderFlashCache (scale);
-        drawCached (g, flashImage, flashArea, 0.9f * throwLevel);
+        bloomClip.clear();
+        bloomClip.addPieSegment (squareAround (kBloomOuter), kStartAngle - 0.35f,
+                                 flash > 0.003f ? kStartAngle + kSweep + 0.35f : head + 0.04f,
+                                 kBloomInner / kBloomOuter);
+        juce::Graphics::ScopedSaveState state (g);
+        g.reduceClipRegion (bloomClip);
+
+        if (flash > 0.003f && reveal > 0.003f)
+        {
+            drawCached (g, bloomImage, bloomArea, flash);
+            bloomClip.clear();
+            bloomClip.addPieSegment (squareAround (kBloomOuter), kStartAngle - 0.35f, head + 0.04f, kBloomInner / kBloomOuter);
+            g.reduceClipRegion (bloomClip);
+            drawCached (g, bloomImage, bloomArea, reveal);
+        }
+        else
+        {
+            drawCached (g, bloomImage, bloomArea, juce::jmax (flash, reveal));
+        }
     }
 
    #ifdef KNOB_PROFILE
     KNOB_PROFILE_MARK(4)
-   #endif
-    // 4. bloom under the value arc, breathing with the wet signal
-    drawCached (g, bloomImage, bloomArea, bloomLevel + 0.6f * throwLevel);
-
-   #ifdef KNOB_PROFILE
     KNOB_PROFILE_MARK(5)
    #endif
-    // 5. value arc, head, tempo dots, text
+    // 4. value arc, head, tempo dots, text
     drawValueArc (g);
    #ifdef KNOB_PROFILE
     KNOB_PROFILE_MARK(6)

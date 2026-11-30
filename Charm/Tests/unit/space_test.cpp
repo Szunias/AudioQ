@@ -345,6 +345,25 @@ int main()
         const ShiftResult o = shiftSine (sr, 440.0, 12.0f);
         check (db (o.ampOriginal / o.ampTarget) < -40.0, "shifted output has no residue of the original pitch", "%.1f dB", db (o.ampOriginal / o.ampTarget));
         check (std::abs (o.gainDb) < 3.0, "grain crossfade keeps the level (sine, +12 st)", "%+.2f dB", o.gainDb);
+        {
+            // splice alignment: a harmonic complex (110 Hz series) is shifted without grain-rate sidebands
+            Space::GrainShifter g;
+            g.prepare (sr);
+            const double f0[4] = { 110.0, 220.0, 330.0, 440.0 };
+            Vec in ((size_t) (1.5 * sr)), out (in.size());
+            for (size_t i = 0; i < in.size(); ++i)
+            {
+                double v = 0;
+                for (double f : f0) v += 0.2 * std::sin (2.0 * kPi * f * (double) i / sr);
+                in[i] = (float) v;
+                out[i] = g.process (in[i], 2.0f);
+            }
+            const size_t a = (size_t) (0.5 * sr), b = (size_t) (1.5 * sr);
+            double tones = 0;
+            for (double f : f0) { const double am = toneAmplitude (out, sr, 2.0 * f, a, b); tones += 0.5 * am * am; }
+            const double frac = tones / (rms (out, a, b) * rms (out, a, b));
+            check (frac > 0.98, "harmonic complex +12 st: energy in the shifted partials (no grain sidebands)", "%.1f %%", 100.0 * frac);
+        }
         const ShiftResult o96 = shiftSine (96000.0, 440.0, 12.0f);
         check (std::abs (o96.freq / 880.0 - 1) < 0.005, "+12 st exact at 96 kHz", "%.2f Hz", o96.freq);
         {

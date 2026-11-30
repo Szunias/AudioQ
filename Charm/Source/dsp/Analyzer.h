@@ -13,35 +13,49 @@
     CHARM "Listen" assistant: analyses the incoming audio and proposes how to set the effect up.
 
     Threads
-      push()     audio thread. Wait-free and allocation-free: a polyphase FIR decimator (to ~12 kHz)
-                 writes into a single-producer ring of std::atomic<float> (relaxed) and publishes an
-                 atomic write index (release). One producer only.
-      analyse()  one non-audio thread (never concurrently with itself). Copies the last 8 s (acquire;
-                 the copy is validated against overrun) and runs the analysis in a workspace that was
-                 allocated in prepare(): analyse() itself performs no allocation.
+      push()         audio thread. Wait-free and allocation-free: a polyphase FIR decimator (to ~12 kHz)
+                     writes into a single-producer ring of std::atomic<float> (relaxed stores) and then
+                     publishes an atomic write index (release). One producer only.
+      requestReset() any thread, wait-free: the next push() starts a fresh listening window.
+      analyse()      one non-audio thread (never concurrently with itself). Copies the last 8 s (acquire;
+                     the copy is re-validated against the write index, so an overrun or a reset during the
+                     copy is detected and retried) and analyses it in a workspace allocated in prepare():
+                     analyse() itself never allocates. ~15 ms per call on a desktop core.
       prepare() / reset() must not run concurrently with push() or analyse().
 
-    Pipeline (all at the decimated rate fa = sr / round (sr / 12000), i.e. 11.0 .. 12.6 kHz)
-      level      block RMS over 128-sample blocks; leading/trailing silence (< -60 dB re loudest block)
-                 is trimmed; levelDb = RMS over the sounding blocks; silent below -60 dBFS.
-      spectrum   1024-point Hann frames, hop 128 (~10.7 ms): energy-weighted centroid, ratio of energy
-                 below 250 Hz, spectral flatness (60 Hz .. 5 kHz, mean over sounding frames).
-      onsets     half-wave-rectified spectral flux of log-compressed magnitudes, log(1 + 10 |X| / ref),
-                 in quarter-octave bands (bands make the flux immune to vibrato), frame lag 2 hops.
-                 ref is the excerpt's own RMS, so everything is level independent.
-      tempo      autocorrelation of the onset novelty (flux minus its 1 s moving average); salience
-                 S(L) = A(L) + 0.5 A(2L) + 0.25 A(4L) on a 0.25 BPM grid 60..190 (cubic-interpolated
-                 lags), weighted by a log-Gaussian prior (centre 110 BPM, sigma 0.6 octave). The winner
-                 is refined to ~0.02 BPM by the comb of all its multiples. bpmConfidence = salience
-                 (normalised ACF, 1 = perfectly periodic) reduced when the octave competitor is close;
-                 that competitor is reported in bpmAlternative.
-      pitch      1024-sample frames, hop 256: normalised autocorrelation (window-corrected, Boersma)
-                 peak for 40..1000 Hz = harmonic/pitch salience; f0 track -> "pitch wobble" (median
-                 |delta f0| between voiced frames, cents per 20 ms: vibrato / scoops of a voice).
-      envelope   dynamic range (p90 - p10 of block levels), attack steepness (largest single-block
-                 share of each onset's rise: plucks/hits ~1, strums ~0.5, voices ~0.2, pads ~0).
+    Pipeline (at the decimated rate fa = sr / round (sr / 12000), i.e. 10.7 .. 12.6 kHz; ring >= 10.5 s)
+      level      RMS of 128-sample blocks; leading / trailing silence (< -60 dB re the loudest block) is
+                 trimmed; levelDb = RMS over the sounding blocks; silent = levelDb < -60 dBFS.
+      spectrum   1024-point Hann frames, hop 128 (~10.7 ms): energy-weighted centroid (brightness),
+                 share of energy below 250 Hz, spectral flatness 60 Hz..5 kHz (sqrt-energy weighted, so
+                 pauses and noise floors barely count).
+      onsets     half-wave-rectified spectral flux of log-compressed magnitudes, log (1 + 10 |X| / ref),
+                 in quarter-octave bands (vibrato stays inside a band), frame lag 2 hops; ref is the
+                 excerpt's own RMS, so every feature is level independent. Onsets = flux peaks (+-3
+                 frames) above a +-200 ms local mean + 0.06, >= 50 ms apart; onsetsPerSecond is per
+                 second of the trimmed excerpt.
+      tempo      unbiased autocorrelation A(L) of the onset novelty (flux minus its 1 s moving average,
+                 half-wave rectified, mean removed). Salience S(L) = A(L) + 0.5 A(2L) + 0.25 A(4L),
+                 cubic-interpolated lags, evaluated on a 0.25 BPM grid over 60..190 BPM and weighted by a
+                 log-Gaussian prior (centre 110 BPM, sigma 0.6 octave) that resolves octave ambiguity.
+                 The winner is refined (+-1.5 %, 0.01 BPM steps) by the comb of all its multiples, which
+                 gives ~0.05 BPM precision on steady loops. bpmConfidence = salience x octave certainty:
+                     sal * sqrt ((1 - amb) / (1 + amb)),  amb = best prior-weighted competitor (x2, /2,
+                     x1.5, /1.5) re the winner; the competitor is reported in bpmAlternative if amb > 0.6.
+                 By construction an evenly periodic groove above ~155 BPM (or below ~70) is reported at
+                 the octave nearer 110 BPM, with a low confidence and the true tempo as the alternative.
+      pitch      1024-sample frames, hop 256: normalised autocorrelation (via FFT, window-corrected as
+                 in Boersma 1993), strongest peak for 40..1000 Hz = harmonic / pitch salience. The f0
+                 track gives "pitch wobble": median |delta f0| (cents per 20 ms) inside sustained voiced
+                 segments (>= 5 frames, salience >= 0.8, 85..1000 Hz) - vibrato, scoops and drift of a
+                 voice; instruments hold their pitch, kick-drum glides are too short and too low.
+      envelope   dynamic range (p90 - p10 of block levels) and attack steepness (largest single-block
+                 share of each onset's rise: hits / plucks ~0.8, strums ~0.5, voices ~0.3, pads ~0).
+      crest      peak-to-RMS of the trimmed excerpt (RMS over the sounding blocks).
 
-    Classifier: nearest prototype on normalised features (documented in classify()).
+    Classifier: nearest prototype in a 10-D normalised feature space with per-class tolerances (a
+    hand-specified diagonal Gaussian per class), see classify() for the table. suggest() maps a Report to
+    a flavour / MAGIC / tone / duck starting point with a plain-language reason.
 */
 namespace charm
 {
@@ -53,10 +67,10 @@ public:
 
     struct Features
     {
-        float flatness = 0;        ///< mean spectral flatness 60 Hz..5 kHz (0 tonal .. 1 white)
+        float flatness = 0;        ///< spectral flatness 60 Hz..5 kHz, sqrt-energy weighted (0 tonal .. 1 white)
         float lowRatio = 0;        ///< energy share below 250 Hz
         float pitchSalience = 0;   ///< mean normalised-autocorrelation peak (0 noise .. 1 periodic)
-        float pitchWobble = 0;     ///< median |delta f0| between voiced frames, cents per 20 ms
+        float pitchWobble = 0;     ///< median |delta f0| inside sustained voiced segments, cents per 20 ms
         float regularity = 0;      ///< tempo salience of the onset envelope (0..1)
         float dynamicRangeDb = 0;  ///< p90 - p10 of 10 ms block levels
         float attackSteepness = 0; ///< median largest-block share of onset rises (0 soft .. 1 instant)
@@ -68,9 +82,9 @@ public:
         float bpm = 0, bpmConfidence = 0;        // onset-autocorrelation tempo, 60..190 BPM
         int   sourceClass = kFullMix;            // 0 vocal, 1 drums, 2 bass, 3 keys/pad, 4 guitar, 5 full mix
         float classConfidence = 0;               // 0..1 (probability of the winning class)
-        float brightness = 0;                    // spectral centroid (Hz)
+        float brightness = 0;                    // spectral centroid (Hz) of the 0..~5 kHz analysis band
         float crestDb = 0;                       // peak-to-RMS (dB)
-        float onsetsPerSecond = 0;               // per sounding second
+        float onsetsPerSecond = 0;               // per second of the trimmed excerpt
         float levelDb = -120;                    // RMS dBFS of the sounding part
         bool  silent = true;
         // ---- extensions (not part of the minimal contract)
@@ -170,7 +184,6 @@ public:
             }
         }
         numBands = (int) bandEdges.size() - 1;
-        bandCur.assign ((size_t) numBands, 0.0f);
         bandHist.assign ((size_t) (numBands * (kFluxLag + 1)), 0.0f);
 
         maxFrames = maxSamples / kHop + 2;
@@ -306,7 +319,6 @@ public:
         const double eRef = 0.5 * kN * meanSq * wsum2;                 // expected one-sided frame energy
         const double bandRef = eRef / numBands;
         double cNum = 0, cDen = 0, lowE = 0;
-        double maxFrameE = 0;
         std::fill (bandHist.begin(), bandHist.end(), 0.0f);
 
         for (int t = 0; t < F; ++t)
@@ -330,7 +342,6 @@ public:
             const double am = ef / nk + floorP;
             frameFlat[(size_t) t] = (float) std::min (1.0, std::exp (lsum / nk) / am);
             frameE[(size_t) t] = (float) e;
-            maxFrameE = std::max (maxFrameE, e);
             cNum += num; cDen += e; lowE += lowe;
 
             // banded log-magnitude flux
@@ -361,7 +372,6 @@ public:
                 fsum += wt * frameFlat[(size_t) t]; wsum += wt;
             }
             ft.flatness = (float) (wsum > 0 ? fsum / wsum : 0.0);
-            (void) maxFrameE;
         }
 
         // ------------------------------------------------------------ onsets
@@ -765,7 +775,7 @@ private:
 
     // ---- analysis workspace (analysis thread only)
     int maxSamples = 0, maxFrames = 0, maxPitchFrames = 0, numBands = 0;
-    std::vector<float> xbuf, fbuf, power, win, winAcf, bandCur, bandHist;
+    std::vector<float> xbuf, fbuf, power, win, winAcf, bandHist;
     std::vector<int> bandEdges, onsets;
     std::vector<float> frameE, frameFlat, flux, novelty, blockE, scratch, acf, pitchSal, pitchHz;
     std::unique_ptr<RealFFT> fft, fft2;
@@ -775,10 +785,18 @@ private:
 //======================================================================================================
 inline void Analyzer::classify (Report& r) const noexcept
 {
-    // Nearest prototype in the normalised feature space (featureVector), with a per-class tolerance
-    // for every feature (a diagonal Gaussian per class, hand-specified from what each source typically
-    // looks like - not fitted to the test material). Each squared z-score is capped at 3^2 so one odd
-    // feature cannot veto a class. Probabilities = softmax (-d^2 / 2T).
+    // Nearest prototype in the normalised feature space of featureVector():
+    //   noisy    sqrt (flatness / 0.5)             bright   log2 (centroid / 100 Hz) / 5
+    //   low<250  energy share below 250 Hz          onsets   onsetsPerSecond / 8
+    //   regular  tempo salience (0..1)              pitch    pitch salience (0..1)
+    //   wobble   pitch wobble / 15 cents            dynamics (p90 - p10 block level) / 30 dB
+    //   attack   attack steepness (0..1)            crest    (crestDb - 6) / 12
+    // Every class has a prototype (mu) and a tolerance per feature (sd): a diagonal Gaussian written
+    // down by hand in round numbers from how each source typically behaves (then checked on the
+    // synthetic test set; the held-out and --stress sets were never used to set them). Each squared
+    // z-score is capped at 3^2 so a single odd feature cannot veto a class. classScores = softmax
+    // (-d^2 / (2 T)), T = 2; classConfidence = the winner's score. The keys/pad prototype describes
+    // sustained keys and pads; percussive keys (piano, plucked synths) usually land in "guitar".
     //
     //               noisy  bright  low<250 onsets regular pitch  wobble dynamics attack crest
     static const float mu[kNumClasses][kNumFeatures] = {

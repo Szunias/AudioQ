@@ -302,6 +302,7 @@ ModelPanel::ModelPanel (GoboAudioProcessor& p)
         b.setDescription (description);
         b.setTooltip (description);
         b.setMouseClickGrabsKeyboardFocus (false);
+        b.getProperties().set ("corner", (double) kButtonCorner);   // read by the LookAndFeel
         addAndMakeVisible (b);
     };
 
@@ -538,7 +539,8 @@ void ModelPanel::updateOffsetControls()
 {
     const bool searching = offsetView.requested || offsetView.stage == Stage::capturing || offsetView.stage == Stage::analysing;
     findButton.setButtonText (searching ? "Cancel" : "Find offset");
-    applyButton.setVisible (offsetView.stage == Stage::found && ! offsetView.applied);
+    findButton.setTitle (searching ? "Cancel offset search" : "Find offset");
+    applyButton.setVisible (offsetView.stage == Stage::found && ! offsetView.applied && ! offsetView.requested);
     updateEnablement();
 }
 
@@ -552,6 +554,7 @@ void ModelPanel::armReset (bool shouldArm)
     if (shouldArm)
     {
         resetButton.setButtonText ("Confirm?");
+        resetButton.setTitle ("Confirm reset");
         resetButton.setColour (juce::TextButton::buttonColourId, theme::text);
         resetButton.setColour (juce::TextButton::textColourOffId, theme::plotBg);
         resetDeadlineMs = juce::Time::getMillisecondCounterHiRes() + kResetArmMs;
@@ -560,6 +563,7 @@ void ModelPanel::armReset (bool shouldArm)
     else
     {
         resetButton.setButtonText ("RESET");
+        resetButton.setTitle ("Reset path");
         resetButton.removeColour (juce::TextButton::buttonColourId);
         resetButton.removeColour (juce::TextButton::textColourOffId);
     }
@@ -579,7 +583,7 @@ void ModelPanel::chooseExportFile()
     chooser = std::make_unique<juce::FileChooser> ("Export the learned path as a WAV impulse response", start, "*.wav");
 
     const int chooserFlags = juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
-                    | juce::FileBrowserComponent::warnAboutOverwriting;
+                           | juce::FileBrowserComponent::warnAboutOverwriting;
 
     chooser->launchAsync (chooserFlags, [safe = juce::Component::SafePointer<ModelPanel> (this)] (const juce::FileChooser& fc)
     {
@@ -676,9 +680,6 @@ void ModelPanel::resized()
     copyButton.setBounds (bottom.removeFromLeft ((bottom.getWidth() - kGap) / 2));
     bottom.removeFromLeft (kGap);
     exportButton.setBounds (bottom);
-
-    for (auto* b : { &holdButton, &resetButton, &findButton, &applyButton, &copyButton, &exportButton })
-        b->getProperties().set ("corner", (double) kButtonCorner);
 
     background = {};
 }
@@ -847,7 +848,7 @@ juce::String ModelPanel::cellValue (Cell cell) const
                 return emDash();
             // the engine clamps the ratio to +-60 dB: at the clamp it only says "at least"
             if (std::abs (shownValues.bleedToSource) >= 600)
-                return (shownValues.bleedToSource > 0 ? atLeast() + "+60" : atMost() + minusSign() + "60") + " dB";
+                return (shownValues.bleedToSource > 0 ? atLeast() + " 60" : atMost() + " " + minusSign() + "60") + " dB";
             return fixed (shownValues.bleedToSource / 10.0, 1, true) + " dB";
         case refModeCell:   return haveRef ? juce::String (shownValues.refMode == 1 ? "Dual" : "Mono") : emDash();
         case coherenceCell: return haveRef ? fixed (shownValues.coherence / 100.0, 2) : emDash();
