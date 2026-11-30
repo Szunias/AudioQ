@@ -580,6 +580,124 @@ inline Vec subGlide (double sr, double bpm, double seconds, unsigned seed, bool 
     return out;
 }
 
+/** Round 5: organ chords - two band-limited saws per note (8' and 4'), a 2-pole low-pass at 3.2 kHz, gated with 4 ms
+    edges: held a bar each with a 6.5 Hz tremolo (+-1.5 dB, a rotary speaker's), or 110 ms chops on the off-beats. */
+inline Vec organChords (double sr, double bpm, double seconds, unsigned seed, bool chops)
+{
+    Rand rnd (seed);
+    const size_t n = (size_t) (seconds * sr);
+    Vec out (n, 0.0f);
+    static const int chords[4][4] = { { 60, 64, 67, 72 }, { 57, 60, 64, 69 }, { 62, 65, 69, 74 }, { 55, 59, 62, 67 } };
+    const double beat = 60.0 / bpm, bar = 4.0 * beat;
+    Saw saws[8];
+    for (auto& s : saws) s.ph = rnd.uni (0.0f, 1.0f);
+    charm::Biquad lp;
+    lp.set (charm::Biquad::Type::lowpass, 3200.0f, 0.7f, 0.0f, (float) sr);
+    for (size_t i = 0; i < n; ++i)
+    {
+        const double t = (double) i / sr;
+        const int c = (int) (t / bar) % 4;
+        double env;
+        if (chops)
+        {
+            const double inHalf = std::fmod (t, 0.5 * beat), half = std::floor (t / (0.5 * beat));
+            env = ((int) half % 2 == 1) ? std::min ({ 1.0, inHalf / 0.004, std::max (0.0, (0.11 - inHalf) / 0.004) }) : 0.0;
+        }
+        else
+        {
+            const double inBar = std::fmod (t, bar);
+            env = std::min ({ 1.0, inBar / 0.004, std::max (0.0, (bar - 0.01 - inBar) / 0.004) }) * (1.0 + 0.17 * std::sin (kPi2 * 6.5 * t));
+        }
+        float s = 0;
+        for (int k = 0; k < 4; ++k)
+        {
+            const double f = midiHz (chords[c][k]);
+            s += saws[k].next (f / sr) + 0.6f * saws[k + 4].next (2.0 * f / sr);
+        }
+        out[i] = lp.process ((float) env * s * 0.15f);
+    }
+    normalise (out, -20.0f);
+    return out;
+}
+
+/** Round 5: a bright picked bass line - Karplus-Strong strings at E1 .. A2 excited by a 0.5 ms pick (white noise) instead of
+    the guitar's filtered burst, a light loop filter (they stay bright), eighths with 75 % legato. */
+inline Vec pickedBass (double sr, double bpm, double seconds, unsigned seed)
+{
+    Rand rnd (seed);
+    const size_t n = (size_t) (seconds * sr);
+    Vec out (n, 0.0f);
+    static const int notes[8] = { 28, 28, 40, 28, 35, 33, 31, 33 };
+    const double eighth = 30.0 / bpm;
+    charm::DelayLine d;
+    d.prepare ((int) (sr / 35.0) + 8);
+    double delay = 100.0, noteEnd = 0.0;
+    float prev = 0.0f;
+    int exc = 0, slot = -1;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const double t = (double) i / sr;
+        const int sl = (int) (t / eighth);
+        if (sl != slot)
+        {
+            slot = sl;
+            delay = sr / midiHz (notes[(sl + rnd.pick (2)) % 8]) - 0.5;
+            exc = (int) (0.0005 * sr);
+            noteEnd = t + 0.75 * eighth;
+        }
+        float x = 0.0f;
+        if (exc > 0) { x = rnd.uni (-1.0f, 1.0f); --exc; }
+        const float y = d.read ((float) delay);
+        const float fb = t < noteEnd ? 0.996f : 0.6f;   // the fretting hand releases the note
+        d.push (charm::sanitize (fb * (0.8f * y + 0.2f * prev) + x));
+        prev = y;
+        out[i] = y;
+    }
+    normalise (out, -20.0f);
+    return out;
+}
+
+/** Round 5: a tom / rim groove with no hats, snare or clap - two toms (110 and 165 Hz, modes 1 and 1.59) whose pitch falls by a
+    quarter in ~50 ms after each hit, rim clicks (a 1.3 kHz wood mode + a 3 ms noise crack) on the off-beats, a kick on 1. */
+inline Vec tomGroove (double sr, double bpm, double seconds, unsigned seed)
+{
+    Rand rnd (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    const double six = 15.0 / bpm;
+    static const int pat[16] = { 3, 0, 0, 1, 0, 2, 0, 1, 0, 0, 2, 0, 1, 0, 2, 0 };
+    for (int s = 0; s * six < seconds; ++s)
+    {
+        const size_t at = (size_t) (std::max (0.0, s * six + 0.002 * rnd.gauss()) * sr);
+        const int q = s % 16;
+        if (pat[q] == 3) addAt (out, kick (sr, rnd, 1.0f), at, 1.0f);
+        if (pat[q] == 1 || pat[q] == 2)
+        {
+            const double f0 = pat[q] == 1 ? 110.0 : 165.0;
+            Vec v ((size_t) (0.6 * sr));
+            double ph = 0.0;
+            for (size_t i = 0; i < v.size(); ++i)
+            {
+                const double t = (double) i / sr;
+                ph += f0 * (1.0 + 0.25 * std::exp (-t / 0.05)) / sr;
+                v[i] = (float) (std::exp (-t / 0.22) * std::sin (kPi2 * ph) + 0.4 * std::exp (-t / 0.12) * std::sin (kPi2 * 1.59 * ph));
+            }
+            addAt (out, v, at, rnd.uni (0.7f, 0.9f));
+        }
+        if (q % 4 == 2)
+        {
+            Vec v ((size_t) (0.08 * sr));
+            for (size_t i = 0; i < v.size(); ++i)
+            {
+                const double t = (double) i / sr;
+                v[i] = (float) (std::exp (-t / 0.02) * std::sin (kPi2 * 1300.0 * t) + (t < 0.003 ? 0.6 * rnd.uni (-1.0f, 1.0f) : 0.0));
+            }
+            addAt (out, v, at, 0.35f);
+        }
+    }
+    normalise (out, -20.0f);
+    return out;
+}
+
 /** Plosive pops on a close mic: 32 Hz one-and-a-half-cycle bumps, 60 % of the peak, every 0.9 s. */
 inline void addPlosives (Vec& v, double sr)
 {
@@ -1024,6 +1142,51 @@ int main (int argc, char** argv)
                          Analyzer::className (r.sourceClass), r.classConfidence);
         }
         testkit::check (lowOk, "kick alone: drums or unsure; sub-bass glide: bass or unsure (never a confident full mix)", "");
+    }
+
+    // -------------------------------------------------------------- round 5: what a plucked string does that a keyboard does not
+    // Regression checks for the round-5 rules, written with them (the held-out version is the r5:: family of
+    // analyzer_heldout_test.cpp): a plucked string darkens after each onset and an organ does not (brightness decay); organ
+    // chords and chops are therefore never a confident guitar; a bright picked bass is never keys; a tom / rim groove with no
+    // hats or snare is drums or unsure, never a confident full mix.
+    std::printf ("  round 5 (plucked or not, one string in the bass register, struck-only grooves):\n");
+    {
+        float gtrMax = -1e9f, orgMin = 1e9f;
+        int organs = 0, organGuitar = 0, organKeys = 0;
+        for (unsigned s = 0; s < 3; ++s)
+        {
+            const double sr = s == 1 ? 44100.0 : 48000.0;
+            gtrMax = std::max (gtrMax, analyseSignal (synth::guitar (sr, 9.0, 500u + s), sr).features.brightnessDecay);
+            for (bool chops : { false, true })
+            {
+                const Analyzer::Report r = analyseSignal (synth::organChords (sr, 90.0 + 8.0 * s, 9.0, 510u + s, chops), sr);
+                if (gDump) dumpRow (chops ? "organ chops" : "organ chords", r);
+                orgMin = std::min (orgMin, r.features.brightnessDecay);
+                ++organs;
+                organGuitar += r.sourceClass == Analyzer::kGuitar;
+                organKeys += r.sourceClass == Analyzer::kKeysPad;
+            }
+        }
+        testkit::check (gtrMax < -1.0f && orgMin > -1.0f, "brightness decay: plucked strums darken (< -1 dB/s), organ chords and chops do not",
+                        "guitar <= %.1f dB/s, organ >= %.1f dB/s", gtrMax, orgMin);
+        testkit::check (organGuitar == 0 && organKeys >= organs - 1, "organ chords / chops -> keys (all but one; else unsure), never guitar", "%d / %d keys, %d guitar",
+                        organKeys, organs, organGuitar);
+
+        int pb = 0, pbBass = 0, pbKeys = 0, tg = 0, tgDrums = 0, tgConfOther = 0;
+        for (unsigned s = 0; s < 3; ++s)
+        {
+            const double sr = s == 2 ? 96000.0 : 48000.0;
+            const Analyzer::Report rb = analyseSignal (synth::pickedBass (sr, 100.0 + 10.0 * s, 9.0, 520u + s), sr);
+            if (gDump) dumpRow ("picked bass", rb);
+            ++pb; pbBass += rb.sourceClass == Analyzer::kBass; pbKeys += rb.sourceClass == Analyzer::kKeysPad;
+            const Analyzer::Report rt = analyseSignal (synth::tomGroove (sr, 96.0 + 8.0 * s, 9.0, 530u + s), sr);
+            if (gDump) dumpRow ("tom / rim groove", rt);
+            ++tg; tgDrums += rt.sourceClass == Analyzer::kDrums;
+            tgConfOther += rt.sourceClass != Analyzer::kDrums && rt.classConfidence >= Analyzer::kSureEnough;
+        }
+        testkit::check (pbKeys == 0 && pbBass >= pb - 1, "bright picked bass lines -> bass (all but one; else unsure), never keys", "%d / %d bass, %d keys",
+                        pbBass, pb, pbKeys);
+        testkit::check (tgConfOther == 0, "tom / rim grooves (no hats, no snare) -> drums or unsure, never a confident other class", "%d / %d drums", tgDrums, tg);
     }
 
     // -------------------------------------------------------------- tempo beyond the four reference loops (informational + octave rule)

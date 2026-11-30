@@ -153,6 +153,8 @@ public:
         float midShareDb = -60;          ///< 300 Hz..2.4 kHz share of the total energy (dB)
         float midSustain = 0;            ///< share of frames with the 300 Hz..2.4 kHz band within 12 dB of its own p90 (struck ~0.15..0.5, sustained ~0.6..1)
         float tonalTopTransientsPerSecond = 0;  ///< tonal presence bursts (flatness < 0.2) with no rise below 1.2 kHz that die away within ~150 ms
+        // envelope descriptor (round 5): what the spectrum does after each onset
+        float brightnessDecay = 0;       ///< dB/s: change of the 1.2..4.5 kHz share after onsets (plucked / struck strings < -1, organs, pads, voices ~0; 0 = not measurable)
     };
 
     struct Report
@@ -649,6 +651,7 @@ public:
             }
             ft.attackSteepness = cnt > 0 ? median (scratch.data(), cnt) : 0.0f;
         }
+        brightnessDecay (F, numOnsets, ft);
 
         // ------------------------------------------------------------ tempo
         tempo (F, frameRate, r);
@@ -1150,6 +1153,42 @@ private:
         ft.spectralExtent = w0 > 0 ? (float) std::sqrt (std::max (0.0, m2 / w0 - (m1 / w0) * (m1 / w0))) : 0.0f;
     }
 
+    /** Round 5: brightness decay after onsets (see the header comment). A plucked or struck string darkens after every
+        onset - its upper partials die first - while an organ, a pad, a voice, a bowed or blown note and most synth tones keep
+        their balance. Weighted least-squares slope, over the frames 20 .. 400 ms after each onset's peak frame (until two frames
+        before the next onset; frames within 12 dB of that peak - the note itself, not the reverberation it leaves, whose own
+        balance says nothing about the source - weight sqrt (energy re the peak)), of the 1.2 .. 4.5 kHz share
+        (dB re the frame energy, relative to its value at the peak) against the time since the peak. 0 when fewer than 8 frames
+        qualify (no onsets: nothing to say). Uses the per-frame band energies and the onset list of analyse(). */
+    void brightnessDecay (int F, int numOnsets, Features& ft) const noexcept
+    {
+        const double frameRate = fa / kHop;
+        const int g0 = (int) std::lround (0.02 * frameRate), g1 = (int) std::lround (0.4 * frameRate);
+        auto upDb = [this] (int t) { return 10.0 * std::log10 ((frameUp[(size_t) t] + 1.0e-9 * frameE[(size_t) t] + 1e-30) / (frameE[(size_t) t] + 1e-30)); };
+        double w0 = 0, wx = 0, wxx = 0, wy = 0, wxy = 0;
+        int nf = 0;
+        for (int i = 0; i < numOnsets; ++i)
+        {
+            const int t0 = onsets[(size_t) i];
+            const int a0 = std::max (0, t0 - 2), a1 = std::min (F - 1, t0 + 6);
+            int tp = a0; float pk = 0;
+            for (int t = a0; t <= a1; ++t) if (frameE[(size_t) t] > pk) { pk = frameE[(size_t) t]; tp = t; }
+            if (pk <= 0) continue;
+            const int end = std::min (i + 1 < numOnsets ? onsets[(size_t) i + 1] - 2 : F - 1, tp + g1);
+            const double u0 = upDb (tp);
+            for (int t = tp + g0; t <= end; ++t)
+            {
+                const double e = frameE[(size_t) t];
+                if (e < pk * 6.3e-2 || frameUp[(size_t) t] < e * 1.0e-6) continue;   // within 12 dB of the peak (the note, not its room), a top
+                const double w = std::sqrt (e / pk), dt = (t - tp) / frameRate, dy = upDb (t) - u0;
+                w0 += w; wx += w * dt; wxx += w * dt * dt; wy += w * dy; wxy += w * dt * dy;
+                ++nf;
+            }
+        }
+        const double den = w0 * wxx - wx * wx;
+        ft.brightnessDecay = nf >= 8 && den > 1.0e-12 ? clampf ((float) ((w0 * wxy - wx * wy) / den), -200.0f, 200.0f) : 0.0f;
+    }
+
     void classify (Report& r) const noexcept;
 
     static constexpr double kMinBpm = 60.0, kMaxBpm = 190.0, kPriorCentre = 110.0, kPriorSigma = 0.6;
@@ -1306,17 +1345,35 @@ inline void Analyzer::classify (Report& r) const noexcept
     // or a Rhodes's left hand: 25 .. 35 % of the energy below 250 Hz or more); without it the same envelope and
     // harmonicity are as much a clean picked or strummed guitar's, and a piano called "guitar" is the gentler error.
     const float keysLow = clampf ((v[2] - 0.20f) / 0.15f, 0.0f, 1.0f);
+    // Round 5: ... unless that low register is one string's: a bright picked bass has the same envelope as a piano, but its top
+    // is the harmonics of the low band's own pitch (coherence >= 0.85 .. 0.95 of the upper harmonicity), almost perfectly
+    // periodic (upper harmonicity >= 0.86 .. 0.93: one string - a piano's low notes are three detuned, inharmonic strings,
+    // <= 0.85 on all the test pianos, left-hand octaves included) and its fundamentals reach 30 .. 60 Hz in many frames
+    // (sub-bass >= -16 .. -10 dB). That part of the percussive-keys share speaks for bass.
+    const float bassLine = ramp (f.subBassDb, -16.0f, -10.0f) * ramp (f.upperCoherence / std::max (0.05f, f.upperHarmonicity), 0.85f, 0.95f)
+                         * ramp (f.upperHarmonicity, 0.86f, 0.93f) * ramp (f.coherenceFrames, 0.6f, 0.9f);
+    // Round 5: the guitar prototype describes a plucked or strummed string, and a plucked string darkens after every onset
+    // (brightness decay < -1 dB/s on the clean guitars of the test material, median -6). Chords that keep their balance after
+    // their onsets while nothing compresses them (crest >= 11.5 .. 12.5 dB: saturation keeps a distorted guitar's top up and its
+    // crest below ~11 dB), or short gated chops that keep their balance (mid sustain <= 0.45 .. 0.6 with gaps, dynamic range
+    // >= 25 .. 40 dB: a muted guitar chop darkens at -15 .. -65 dB/s), are what an organ, a synth or a bowed section play: that
+    // share of the guitar prototype speaks for keys / pad (0.65; the evidence is a missing property, so not all of it).
+    const float noPluck = ramp (f.brightnessDecay, -1.0f, 0.0f)
+                        * std::max (ramp (r.crestDb, 11.5f, 12.5f), (1.0f - ramp (f.midSustain, 0.45f, 0.60f)) * ramp (f.dynamicRangeDb, 25.0f, 40.0f));
     float share[kNumProtos][kNumClasses];
     for (int j = 0; j < kNumProtos; ++j)
         for (int c = 0; c < kNumClasses; ++c) share[j][c] = protoShare[j][c];
-    share[6][kKeysPad] = keysLow; share[6][kGuitar] = 1.0f - keysLow;
+    share[6][kKeysPad] = keysLow * (1.0f - bassLine) + (1.0f - keysLow) * 0.65f * noPluck;
+    share[6][kBass] = keysLow * bassLine;
+    share[6][kGuitar] = (1.0f - keysLow) * (1.0f - 0.65f * noPluck);   // a struck chord that does not darken is no guitar either
+    share[4][kKeysPad] = 0.65f * noPluck; share[4][kGuitar] = 1.0f - 0.65f * noPluck;
     float p[kNumClasses] = {};
     for (int j = 0; j < kNumProtos; ++j)
     {
         const float lj = std::exp (-0.5f * (d2[j] - best) / kTemperature);
         for (int c = 0; c < kNumClasses; ++c) p[c] = std::max (p[c], share[j][c] * lj);
     }
-    const float pianoLike = keysLow * std::exp (-0.5f * (d2[6] - best) / kTemperature);   // the percussive-keys share of p[kKeysPad]
+    const float pianoLike = keysLow * (1.0f - bassLine) * std::exp (-0.5f * (d2[6] - best) / kTemperature);   // the piano (left-hand) share of p[kKeysPad]
     r.atypicality = best / nEff;
 
     // An implicit "unlike any known source" outcome at a mean squared z-score of 2.6 (per feature that counts) keeps its
@@ -1459,10 +1516,34 @@ inline void Analyzer::classify (Report& r) const noexcept
     moveShare (kFullMix, ramp (f.topOnlyTransientsPerSecond + f.tonalTopTransientsPerSecond, 1.0f, 2.0f) * noMusic, kDrums, 1.0f, kDrums);
     // ... and whatever "full mix" share remains needs a register above the bass to be a mix at all
     p[kFullMix] *= ramp (f.midShareDb, -27.0f, -20.0f);
+    // Round 5: a register above the bass that is only ever struck - mid sustain <= 0.30 .. 0.45 and <= -16 .. -11 dB of the
+    // energy - with hits up top (presence or noise bursts, top-only or tonal transients >= 0.25 .. 1 /s) is percussion, even
+    // where those hits start "notes" above the bass register (toms that glide down, rimshots, congas, ringing metal) or where
+    // the hats ring too long to count as top-only: the full-mix share is a drum loop's. (The round-4 rule above needs top-only
+    // hats and no mid-only onsets; tom / rim grooves and ringing hats have neither. A drum loop under e-piano chords or stabs
+    // within 6 dB sustains 0.43 .. 0.6 there; bass lines that satisfy it carry next to no full-mix share.)
+    const float struckOnly = (1.0f - ramp (f.midSustain, 0.30f, 0.45f)) * (1.0f - ramp (f.midShareDb, -16.0f, -11.0f));
+    const float hitsUpTop = ramp (std::max ({ f.presenceTransientsPerSecond, f.topOnlyTransientsPerSecond + f.tonalTopTransientsPerSecond, f.noiseBurstsPerSecond }),
+                                  0.25f, 1.0f);
+    moveShare (kFullMix, struckOnly * hitsUpTop, kDrums, 1.0f, kDrums);
+    // ... and a full mix is drums plus music: with neither hits up top (any of those counts, >= 0.25 .. 0.75 /s) nor anything that
+    // sustains above the bass register (mid sustain >= 0.45 .. 0.6) or starts notes there (mid-only onsets >= 0.15 .. 0.35 /s),
+    // the full-mix share has nothing to stand on - one instrument whose timbre moves (a resonant sweep on a synth bass looks like
+    // a second source to the coherence and the balance swing) - and is ruled out (it stays in the normalisation: unsure)
+    const float musicAbove = std::max (ramp (f.midSustain, 0.45f, 0.60f), ramp (f.midOnlyOnsetsPerSecond, 0.15f, 0.35f));
+    const float anyHits = ramp (std::max ({ f.presenceTransientsPerSecond, f.topOnlyTransientsPerSecond + f.tonalTopTransientsPerSecond, f.noiseBurstsPerSecond }),
+                                0.25f, 0.75f);
+    p[kFullMix] *= std::max (musicAbove, anyHits);
+    // Round 5: faint traces of a kit (a few top-only transients, 0.15 .. 0.8 /s, or a partly noisy top that keeps bursting) only
+    // make a keys / pad answer less certain, as they do a bass answer (a sparse mix whose loud bass and left-hand register pass
+    // for a piano's left hand); no keyboard makes top-only noise bursts
+    const float kitTrace = 1.0f - (1.0f - ramp (f.topOnlyTransientsPerSecond, 0.15f, 0.8f))
+                                * (1.0f - ramp (upperFlat, 0.12f, 0.40f) * ramp (f.presenceTransientsPerSecond, 1.0f, 2.5f));
+    p[kKeysPad] *= 1.0f - kitTrace;
     p[kVocal] *= 1.0f - std::max ({ dense, ramp (6.5f - r.crestDb, 0.0f, 2.5f), ramp (f.attackSteepness, 0.55f, 0.75f) });
     p[kBass] *= 1.0f - std::max (dense, ramp (0.25f - f.lowRatio, 0.0f, 0.12f));
-    const float layered[kNumClasses] = { std::max (subBass, foreignLow), 0.0f, std::max ({ independentTop, foreignTop, kitTop, traces, upperNotes }), std::max (subBassStrong, kitTop),
-                                         subBass, 0.0f };
+    const float layered[kNumClasses] = { std::max (subBass, foreignLow), 0.0f, std::max ({ independentTop, foreignTop, kitTop, traces, upperNotes }),
+                                         std::max ({ subBassStrong, kitTop, kitTrace }), subBass, 0.0f };
 
     int bestC = kFullMix;
     for (int c = 0; c < kNumClasses; ++c)

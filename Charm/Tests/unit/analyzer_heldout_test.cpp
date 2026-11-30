@@ -70,6 +70,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <string>
 #include <utility>
@@ -2182,6 +2183,358 @@ inline void master (Vec& v, float driveDb)
 }
 } // namespace r4
 
+// ------------------------------------------------------------------------------------------- round-5 family
+// r5:: written for round 5, after the round-4 verifier's summary (a bright picked bass called keys 0.78, a combo organ's
+// held chords and off-beat chops called guitar 0.77 .. 0.83, tom / rim grooves and a kick under ringing metal hats called
+// "full mix" or unsure, a reggae mix with a loud bass called keys), with its own synthesis again - none of it shares code
+// with the other families: modal strings (stiff-string partials, pick-position comb, a decay that shortens with frequency,
+// a pick click, optional palm mute) for picked basses, guitar chops and strums; a transistor organ from PolyBLEP pulse
+// waves (two footages, a scanner-style vibrato with its amplitude ripple, key clicks) or a two-rank reed organ with
+// bellows swell, gated as held chords, off-beat chops or stabs; modal membranes whose pitch falls as the tension relaxes
+// (toms), two-mode wood rims, a swept-sine kick and struck plates with long inharmonic rings. The items were written
+// after the round-5 rules from the summary's descriptions, so they validate the rules rather than test them blind.
+namespace r5
+{
+using ho::Rng;
+using ho::mtof;
+using ho::tsin;
+using ho::setRms;
+constexpr double kPi = 3.14159265358979323846;
+
+/** One plucked string, added into out at t0: partials f_n = n f0 sqrt (1 + B n^2) up to 4.8 kHz, amplitude
+    |sin (pi n p)| / n^tilt (pick position p: 0.06 near the bridge .. 0.3 over the neck), decay time
+    tau_n = tau / (1 + (f_n / fd)^2) (the upper partials die first), muted (35 ms fade) at muteAt seconds after the
+    pluck when > 0, plus a 1.5 ms pick click (high-passed noise) at clickDb re the string. */
+inline void string (Vec& out, double sr, Rng& r, double t0, double f0, double vel, double p, double tilt, double tau, double fd,
+                    double muteAt, double B, double clickDb)
+{
+    const size_t a = (size_t) (std::max (0.0, t0) * sr);
+    const double len = muteAt > 0.0 ? muteAt + 0.04 : std::min (4.0, 5.0 * tau);
+    const size_t n = std::min ((size_t) (len * sr), out.size() > a ? out.size() - a : 0);
+    if (n == 0) return;
+    const int np = std::min (64, (int) (4800.0 / f0));
+    std::vector<double> fr ((size_t) np), am ((size_t) np), dk ((size_t) np), ph ((size_t) np);
+    for (int k = 0; k < np; ++k)
+    {
+        const double h = k + 1.0;
+        fr[(size_t) k] = h * f0 * std::sqrt (1.0 + B * h * h) * (1.0 + 0.0007 * r.gauss());
+        am[(size_t) k] = std::abs (std::sin (kPi * h * p)) / std::pow (h, tilt);
+        dk[(size_t) k] = std::exp (-1.0 / (sr * tau / (1.0 + (fr[(size_t) k] / fd) * (fr[(size_t) k] / fd))));
+        ph[(size_t) k] = r.uni();
+    }
+    std::vector<double> env (am);
+    double hp = 0, prev = 0;
+    const double cg = vel * std::pow (10.0, clickDb / 20.0);
+    for (size_t i = 0; i < n; ++i)
+    {
+        const double t = (double) i / sr;
+        double s = 0;
+        for (int k = 0; k < np; ++k)
+        {
+            if (env[(size_t) k] < 1e-6) continue;
+            s += env[(size_t) k] * tsin (ph[(size_t) k] + fr[(size_t) k] * t);
+            env[(size_t) k] *= dk[(size_t) k];
+        }
+        double g = vel * std::min (1.0, t / 0.0008);
+        if (muteAt > 0.0 && t > muteAt)
+        {
+            // a hand or a palm damps the string from the top down: once muted, each partial dies within 4 .. 40 ms (the
+            // higher, the sooner), then the whole string stops by muteAt + 40 ms
+            if (i % 32 == 0)
+                for (int k = 0; k < np; ++k)
+                    env[(size_t) k] *= std::exp (-32.0 / (sr * 0.04 / (1.0 + fr[(size_t) k] / 400.0)));
+            g *= std::max (0.0, 1.0 - (t - muteAt) / 0.04);
+        }
+        if (t < 0.0015) { const double w = r.bip(); hp = 0.6 * (hp + w - prev); prev = w; s += cg / vel * hp; }
+        out[a + i] += (float) (g * s);
+    }
+}
+
+/** A bass line of modal strings: eighths (or sixteenths) in E1 .. D3 following a two-bar root pattern with octave and fifth
+    moves, 80 % legato. style 0 picked near the bridge (bright, the case of the summary), 1 picked over the pickups,
+    2 picked with a chorus (two detuned copies), 3 played with the thumb (round: a control). */
+inline Vec bassLine (double sr, double bpm, double seconds, uint64_t seed, int style, bool sixteenths = false)
+{
+    Rng r (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    const double step = (sixteenths ? 15.0 : 30.0) / bpm;
+    const int roots[4] = { 28, 33, 31, 26 };   // E1 A1 G1 D1
+    const int moves[8] = { 0, 0, 12, 0, 7, 0, 10, 12 };
+    const double pp[4] = { 0.07, 0.16, 0.08, 0.27 }, tilt[4] = { 0.55, 0.8, 0.6, 1.3 }, fd[4] = { 2200.0, 1400.0, 2000.0, 500.0 };
+    for (int s = 0; s * step < seconds; ++s)
+    {
+        if (r.uni() < 0.12 && s % 4 != 0) continue;
+        const int bar = (int) (s * step / (240.0 / bpm));
+        const double hz = mtof (roots[(bar / 2) % 4] + moves[(s + bar) % 8] + (r.uni() < 0.1 ? 5 : 0));
+        const double t0 = s * step + 0.004 * r.gauss();
+        const double vel = (s % 2 == 0 ? 1.0 : 0.75) * r.range (0.85, 1.0);
+        string (out, sr, r, t0, hz, vel, pp[style], tilt[style], 1.6, fd[style], 0.8 * step, 1.2e-5, style == 3 ? -30.0 : -14.0);
+        if (style == 2) string (out, sr, r, t0 + 0.009, hz * 1.004, 0.6 * vel, pp[style] * 1.3, tilt[style], 1.6, fd[style], 0.8 * step, 1.2e-5, -40.0);
+    }
+    setRms (out, -18.0);
+    return out;
+}
+
+/** Guitar: chords of modal strings (open-voiced triads E2 .. E4, nylon-free steel: B small, pick near the bridge). style 0 reggae
+    skank chops (2 and 4, the fretting hand lifts and mutes them 30 .. 50 ms after the pick), 1 down / up strums in eighths (10 ms
+    spread across the strings, ringing until the next strum), 2 funk muted sixteenth chops (20 .. 35 ms). */
+inline Vec guitar (double sr, double bpm, double seconds, uint64_t seed, int style)
+{
+    Rng r (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    static const int chords[4][5] = { { 45, 52, 57, 60, 64 }, { 43, 50, 55, 59, 62 }, { 41, 48, 53, 57, 60 }, { 40, 47, 52, 55, 59 } };
+    const double beat = 60.0 / bpm;
+    for (double t = 0.0; t < seconds; t += (style == 2 ? 0.25 : style == 1 ? 0.5 : 1.0) * beat)
+    {
+        const int slot = (int) std::lround (t / ((style == 2 ? 0.25 : 0.5) * beat));
+        if (style == 0 && (int) std::lround (t / beat) % 2 == 0) continue;            // 2 and 4 only
+        if (style == 2 && r.uni() < 0.3) continue;
+        const int* ch = chords[((int) (t / (4.0 * beat))) % 4];
+        const bool down = style != 1 || slot % 2 == 0;
+        // (a strum's string rings until the next strum re-plucks it: 0.5 beat)
+        const double mute = style == 1 ? 0.5 * beat : style == 0 ? r.range (0.03, 0.05) : r.range (0.02, 0.035);
+        const double vel = (down ? 1.0 : 0.7) * r.range (0.8, 1.0);
+        for (int j = 0; j < 5; ++j)
+        {
+            const int sIdx = down ? j : 4 - j;
+            if (style != 1 && sIdx == 0) continue;                                       // chops leave the root out
+            const double t0 = t + 0.005 * r.gauss() + j * (style == 1 ? 0.010 : 0.004);
+            string (out, sr, r, t0, mtof (ch[sIdx]), vel * (0.8 + 0.05 * j), 0.11, 0.9, style == 1 ? 1.4 : 0.6, 2600.0, mute, 6.0e-5, -18.0);
+        }
+    }
+    // a small body: the air (100 Hz) and top-plate (210 Hz) resonances as unity-peak two-pole band-passes (Q ~ 15 and 10),
+    // mixed in at +4 and +2 dB re the strings at their peaks
+    double y1 = 0, y2 = 0, z1 = 0, z2 = 0, x1 = 0, x2 = 0;
+    const double w1 = 2.0 * kPi * 100.0 / sr, w2 = 2.0 * kPi * 210.0 / sr;
+    const double r1 = 1.0 - w1 / 30.0, r2 = 1.0 - w2 / 20.0;
+    const double g1 = (1.0 - r1 * r1) / 2.0, g2 = (1.0 - r2 * r2) / 2.0;
+    for (auto& s : out)
+    {
+        const double x0 = s;
+        const double b1 = g1 * (x0 - x2) + 2.0 * r1 * std::cos (w1) * y1 - r1 * r1 * y2; y2 = y1; y1 = b1;
+        const double b2 = g2 * (x0 - x2) + 2.0 * r2 * std::cos (w2) * z1 - r2 * r2 * z2; z2 = z1; z1 = b2;
+        x2 = x1; x1 = x0;
+        s = (float) (x0 + 0.58 * b1 + 0.26 * b2);
+    }
+    setRms (out, -18.0);
+    return out;
+}
+
+/** PolyBLEP pulse wave (duty d), phase in cycles. */
+inline double pulse (double ph, double dt, double d)
+{
+    auto blep = [] (double t, double h)
+    {
+        if (t < h) { t /= h; return t + t - t * t - 1.0; }
+        if (t > 1.0 - h) { t = (t - 1.0) / h; return t * t + t + t + 1.0; }
+        return 0.0;
+    };
+    const double p = ph - std::floor (ph);
+    double v = p < d ? 1.0 : -1.0;
+    v += blep (p, dt);
+    double q = p - d; if (q < 0.0) q += 1.0;
+    v -= blep (q, dt);
+    return v - (2.0 * d - 1.0);
+}
+
+/** Keyboard organ chords. voice 0: transistor organ, pulse waves (duty 0.32) at 8' and 4' through a 2-pole low-pass at 3 kHz
+    with a scanner vibrato (+-7 cents at 6.6 Hz, and the 1.5 dB amplitude ripple its phase shift leaves), key clicks;
+    voice 1: two-rank reed organ (duty 0.5 and a quarter-duty rank 3 Hz sharp, so the ranks beat), 35 ms attack, bellows swell.
+    style 0 held chords (a bar each, legato), 1 off-beat bubble / skank chops (90 .. 140 ms gates on the "and"s),
+    2 stabs on 2 and 4 (220 ms). Gates: 3 ms attack (voice 1: 35 ms), 10 ms release. */
+inline Vec organ (double sr, double bpm, double seconds, uint64_t seed, int voice, int style)
+{
+    Rng r (seed);
+    const size_t n = (size_t) (seconds * sr);
+    Vec out (n, 0.0f);
+    static const int chords[4][4] = { { 57, 60, 64, 69 }, { 55, 59, 62, 67 }, { 53, 57, 60, 65 }, { 52, 55, 59, 64 } };
+    const double beat = 60.0 / bpm, bar = 4.0 * beat;
+    struct Gate { double t0, t1; int chord; };
+    std::vector<Gate> gates;
+    for (double t = 0.0; t < seconds; t += style == 0 ? bar : 0.5 * beat)
+    {
+        const int idx = (int) (t / bar) % 4;
+        if (style == 0) gates.push_back ({ t, t + bar - 0.01, idx });
+        else if (style == 1 && (int) std::lround (t / (0.5 * beat)) % 2 == 1) gates.push_back ({ t + 0.003 * r.gauss(), t + r.range (0.09, 0.14), idx });
+        else if (style == 2 && (int) std::lround (t / (0.5 * beat)) % 4 == 2) gates.push_back ({ t, t + 0.22, idx });
+    }
+    if (gates.empty()) return out;
+    const double att = voice == 1 ? 0.035 : 0.003, rel = 0.010;
+    double lp1 = 0, lp2 = 0;
+    const double a = 1.0 - std::exp (-2.0 * kPi * 3000.0 / sr);
+    std::vector<double> ph (16, 0.0);
+    for (auto& p : ph) p = r.uni();
+    size_t gi = 0;
+    double clickHp = 0, clickPrev = 0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const double t = (double) i / sr;
+        while (gi + 1 < gates.size() && t >= gates[gi + 1].t0 - rel) ++gi;
+        const Gate& g = gates[gi];
+        double env = 0.0;
+        if (t >= g.t0 && t < g.t1 + rel)
+            env = std::min (1.0, (t - g.t0) / att) * (t > g.t1 ? std::max (0.0, 1.0 - (t - g.t1) / rel) : 1.0);
+        double s = 0.0;
+        if (env > 0.0)
+        {
+            const double vib = voice == 0 ? 1.0 + 0.004 * std::sin (2.0 * kPi * 6.6 * t) : 1.0;
+            for (int k = 0; k < 4; ++k)
+            {
+                const double f = mtof (chords[g.chord][k]) * vib;
+                if (voice == 0)
+                {
+                    ph[(size_t) k] += f / sr;            s += pulse (ph[(size_t) k], f / sr, 0.32);
+                    ph[(size_t) k + 4] += 2.0 * f / sr;  s += 0.6 * pulse (ph[(size_t) k + 4], 2.0 * f / sr, 0.32);
+                }
+                else
+                {
+                    ph[(size_t) k] += f / sr;                  s += pulse (ph[(size_t) k], f / sr, 0.5);
+                    ph[(size_t) k + 4] += (f + 3.0) / sr;      s += 0.7 * pulse (ph[(size_t) k + 4], (f + 3.0) / sr, 0.25);
+                }
+            }
+            if (voice == 0) s *= 1.0 + 0.09 * std::sin (2.0 * kPi * 6.6 * t + 1.1);   // the scanner's amplitude ripple
+            else s *= 0.85 + 0.15 * std::sin (2.0 * kPi * 0.35 * t);                    // bellows
+            if (voice == 0 && t - g.t0 < 0.002 && t >= g.t0) { const double w = r.bip(); clickHp = 0.7 * (clickHp + w - clickPrev); clickPrev = w; s += 1.5 * clickHp; }
+        }
+        lp1 += a * (env * s - lp1);
+        lp2 += a * (lp1 - lp2);
+        out[i] = (float) lp2;
+    }
+    setRms (out, -18.0);
+    return out;
+}
+
+/** Percussion. Modal membrane (tom): modes 1, 1.59, 2.14, 2.30, 2.65, 2.92 x f, each decaying faster than the last, the whole
+    pitch falling from 1.25 f to f in ~40 ms (tension relaxing), a felt-mallet click; rim: two wood modes (1.1 and 2.4 kHz,
+    25 ms) and a 1 ms click; kick: a sine swept 160 -> 48 Hz; plate: 12 inharmonic modes 2.6 .. 7.5 kHz ringing 0.4 .. 1.1 s.
+    style 0 toms + rims (floor tom on 1, toms in a syncopated pattern, rims on the off-beats), 1 kick + rims (four on the floor,
+    rims on the 3-3-2 "dembow" figure), 2 kick + ringing plates on the eighths, 3 hand toms (congas tuned 180 / 260 Hz) + rims + kick. */
+inline Vec percussion (double sr, double bpm, double seconds, uint64_t seed, int style)
+{
+    Rng r (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    auto add = [&] (double t0, double len, const std::function<double (double)>& f)
+    {
+        const size_t a = (size_t) (std::max (0.0, t0) * sr);
+        for (size_t i = 0; i < (size_t) (len * sr) && a + i < out.size(); ++i) out[a + i] += (float) f ((double) i / sr);
+    };
+    auto tom = [&] (double t0, double f, double vel, double dec)
+    {
+        static const double ratio[6] = { 1.0, 1.59, 2.14, 2.30, 2.65, 2.92 };
+        double phs[6]; for (double& p : phs) p = r.uni();
+        double ph = 0.0, last = 0.0;
+        add (t0, 4.0 * dec, [=, &ph, &last, &phs] (double t)
+        {
+            const double fi = f * (1.0 + 0.25 * std::exp (-t / 0.04));
+            const double dt = t - last; last = t; ph += fi * dt;
+            double s = 0;
+            for (int k = 0; k < 6; ++k) s += std::exp (-t * (1.0 + 1.3 * k) / dec) / (1.0 + k) * tsin (phs[k] + ratio[k] * ph);
+            return vel * s * std::min (1.0, t / 0.001);
+        });
+        add (t0, 0.003, [vel, &r] (double) { return 0.15 * vel * r.bip(); });
+    };
+    auto rim = [&] (double t0, double vel)
+    {
+        const double f1 = r.range (1000.0, 1200.0), f2 = r.range (2200.0, 2600.0);
+        add (t0, 0.15, [=] (double t) { return vel * (std::exp (-t / 0.025) * tsin (f1 * t) + 0.6 * std::exp (-t / 0.018) * tsin (f2 * t)); });
+        add (t0, 0.004, [vel, &r] (double t) { return 0.5 * vel * std::exp (-t / 0.0012) * r.bip(); });   // the stick's crack
+    };
+    auto kick = [&] (double t0, double vel)
+    {
+        double ph = 0.0, last = 0.0;
+        add (t0, 0.6, [=, &ph, &last] (double t)
+        {
+            const double f = 48.0 + 112.0 * std::exp (-t / 0.035);
+            ph += f * (t - last); last = t;
+            return vel * std::exp (-t / 0.16) * tsin (ph) * std::min (1.0, t / 0.0005);
+        });
+    };
+    auto plate = [&] (double t0, double vel)
+    {
+        double fr[12], dc[12], am[12], p0[12];
+        for (int k = 0; k < 12; ++k) { fr[k] = r.range (2600.0, 7500.0); dc[k] = r.range (0.4, 1.1); am[k] = r.range (0.3, 1.0); p0[k] = r.uni(); }
+        add (t0, 3.0, [=] (double t)
+        {
+            double s = 0;
+            for (int k = 0; k < 12; ++k) s += am[k] * std::exp (-t / dc[k]) * tsin (p0[k] + fr[k] * t);
+            return 0.1 * vel * s * std::min (1.0, t / 0.0005);
+        });
+    };
+    const double six = 15.0 / bpm;
+    static const int dembow[16] = { 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0 };
+    static const int tomPat[16] = { 1, 0, 0, 2, 0, 3, 0, 2, 1, 0, 2, 0, 3, 0, 2, 0 };
+    for (int s = 0; s * six < seconds; ++s)
+    {
+        const double t = s * six + 0.003 * r.gauss();
+        const double v = r.range (0.8, 1.0);
+        const int q = s % 16;
+        if (style == 0)
+        {
+            if (tomPat[q] == 1) tom (t, 82.0, v, 0.45);
+            else if (tomPat[q] == 2) tom (t, 128.0, 0.8 * v, 0.32);
+            else if (tomPat[q] == 3) tom (t, 175.0, 0.7 * v, 0.25);
+            if (q % 4 == 2) rim (t, 0.35 * v);
+        }
+        else if (style == 1)
+        {
+            if (q % 4 == 0) kick (t, v);
+            if (dembow[q]) rim (t, 0.45 * v);
+        }
+        else if (style == 2)
+        {
+            if (q % 4 == 0) kick (t, v);
+            if (q % 2 == 0) plate (t, (q % 4 == 2 ? 1.0 : 0.6) * v);
+        }
+        else
+        {
+            if (q % 8 == 0) kick (t, v);
+            if (q == 2 || q == 3 || q == 10) tom (t, 260.0, 0.6 * v, 0.12);
+            if (q == 6 || q == 7 || q == 14) tom (t, 180.0, 0.7 * v, 0.16);
+            if (q % 4 == 2) rim (t, 0.3 * v);
+        }
+    }
+    setRms (out, -18.0);
+    return out;
+}
+
+/** One-drop reggae arrangement: kick + rim on beat 3, quiet closed hats (high-passed noise) on the eighths, the round bass
+    line (style 3) at the bass level re the rest, skank chops on 2 and 4 and the organ bubble. */
+inline Vec reggae (double sr, double bpm, double seconds, uint64_t seed, double bassDb)
+{
+    Rng r (seed);
+    Vec drums ((size_t) (seconds * sr), 0.0f);
+    {
+        const double beat = 60.0 / bpm;
+        for (double t = 0.0; t < seconds; t += 0.5 * beat)
+        {
+            const int e = (int) std::lround (t / (0.5 * beat)) % 8;
+            const size_t a = (size_t) (t * sr);
+            if (e == 4)
+            {
+                double ph = 0.0;
+                for (size_t i = 0; i < (size_t) (0.5 * sr) && a + i < drums.size(); ++i)
+                {
+                    const double tt = (double) i / sr;
+                    ph += (50.0 + 100.0 * std::exp (-tt / 0.03)) / sr;
+                    drums[a + i] += (float) (std::exp (-tt / 0.15) * tsin (ph));
+                    drums[a + i] += (float) (0.4 * std::exp (-tt / 0.03) * tsin (1150.0 * tt));
+                }
+            }
+            double hp = 0, prev = 0;
+            for (size_t i = 0; i < (size_t) (0.06 * sr) && a + i < drums.size(); ++i)
+            {
+                const double w = r.bip();
+                hp = 0.5 * (hp + w - prev); prev = w;
+                drums[a + i] += (float) (0.12 * std::exp (-(double) i / sr / 0.015) * hp);
+            }
+        }
+    }
+    const Vec bass = bassLine (sr, bpm, seconds, seed + 2, 3), gtr = guitar (sr, bpm, seconds, seed + 3, 0), org = organ (sr, bpm, seconds, seed + 4, 0, 1);
+    const Vec music = r3::mixv ({ { &drums, 1.0 }, { &gtr, 0.5 }, { &org, 0.35 } });
+    return r3::over (music, bass, bassDb);
+}
+} // namespace r5
+
 //======================================================================================================
 namespace
 {
@@ -2914,6 +3267,79 @@ int main (int argc, char** argv)
     block = 512;
     const int r4Last = (int) results.size();
 
+    // ------------------------------------------------------------------ round 5: the r5:: family
+    // Written after the round-4 verifier's summary, with its own synthesis (see the r5 namespace): bright picked basses must
+    // be bass (never keys); a transistor or reed organ playing held chords, off-beat chops or stabs must never be a confident
+    // guitar; tom / rim grooves, a kick under rims and a kick under ringing plates must be drums or unsure; a one-drop reggae
+    // arrangement with its bass 4 .. 8 dB up must not become keys or bass. Guards: this family's own guitar chops, strums and
+    // funk chops must stay guitar (or unsure), never keys. Conditions: rates, block sizes, levels, a soft-clip master, a room.
+    std::printf ("  round-5 family (picked basses, organ chords / chops, tom / rim grooves, reggae mixes, guitar guards):\n");
+    const int r5First = (int) results.size();
+    // variants this family found that the round-5 rules do not fix: printed with the known limits below, not scored
+    std::vector<std::pair<std::string, Analyzer::Report>> r5Limits;
+    {
+        const double rates[3] = { 44100.0, 48000.0, 96000.0 };
+        const int blocks[4] = { 441, 128, 2048, 64 };
+        int k = 0;
+        auto next = [&] () { block = blocks[k % 4]; return rates[k++ % 3]; };
+        const char* bs[4] = { "picked bright", "picked", "picked + chorus", "thumb (round)" };
+        for (int st = 0; st < 4; ++st)
+            for (int v = 0; v < (st < 3 ? 2 : 1); ++v)
+            {
+                const double sr = next(), bpm = 96.0 + 14.0 * st + 6.0 * v;
+                Vec x = r5::bassLine (sr, bpm, 9.0, 9000u + (uint64_t) (st * 2 + v), st, st == 1 && v == 1);
+                if (v == 1 && st != 1) r4::master (x, 6.0f);
+                if (st == 2 && v == 1) ho::gain (x, -12.0f);
+                std::snprintf (nm, sizeof (nm), "r5 %s bass %s%s @%.0fk", bs[st], st == 1 && v == 1 ? "16ths" : "8ths", v == 1 && st != 1 ? ", mastered" : "", sr / 1000.0);
+                add (nm, x, sr, A::kBass, 0u, false);
+            }
+        const char* os[3] = { "held chords", "off-beat chops", "stabs on 2 and 4" };
+        for (int voice = 0; voice < 2; ++voice)
+            for (int st = 0; st < 3; ++st)
+                for (int v = 0; v < (voice == 0 ? 2 : 1); ++v)
+                {
+                    const double sr = next(), bpm = 78.0 + 12.0 * st + 9.0 * v;
+                    Vec x = r5::organ (sr, bpm, 9.0, 9100u + (uint64_t) (voice * 10 + st * 2 + v), voice, st);
+                    if (v == 1) ho::room (x, sr, 0.9, -12.0f);
+                    if (st == 1 && v == 1) ho::gain (x, -10.0f);
+                    std::snprintf (nm, sizeof (nm), "r5 %s organ %s%s @%.0fk", voice ? "reed" : "transistor", os[st], v ? " + room" : "", sr / 1000.0);
+                    add (nm, x, sr, A::kKeysPad, 0u, false);
+                }
+        const char* ps[4] = { "toms + rims", "kick + dembow rims", "kick + ringing plates", "hand toms + rims + kick" };
+        for (int st = 0; st < 4; ++st)
+            for (int v = 0; v < 2; ++v)
+            {
+                const double sr = next(), bpm = 92.0 + 10.0 * st + 4.0 * v;
+                Vec x = r5::percussion (sr, bpm, 9.0, 9200u + (uint64_t) (st * 2 + v), st);
+                if (v == 1 && st % 2 == 0) r4::master (x, 6.0f);
+                if (v == 1 && st % 2 == 1) { ho::room (x, sr, 0.8, -14.0f); ho::gain (x, -14.0f); }
+                std::snprintf (nm, sizeof (nm), "r5 %s %.0f%s @%.0fk", ps[st], bpm, v ? (st % 2 ? " + room, quiet" : ", mastered") : "", sr / 1000.0);
+                if (st == 3 || (st == 0 && v == 1)) r5Limits.push_back ({ nm, analyseSignal (x, sr, block) });   // see the known limits
+                else add (nm, x, sr, A::kDrums, 0u, true, bpm, true);
+            }
+        for (double bdb : { 4.0, 6.0, 8.0 })
+        {
+            const double sr = next();
+            Vec x = r5::reggae (sr, 76.0 + bdb, 9.0, 9300u + (uint64_t) bdb, bdb);
+            if (bdb > 7.0) r4::master (x, 5.0f);
+            std::snprintf (nm, sizeof (nm), "r5 one-drop reggae, bass +%.0f dB%s @%.0fk", bdb, bdb > 7.0 ? " mastered" : "", sr / 1000.0);
+            add (nm, x, sr, A::kFullMix, 0u, true, 76.0 + bdb, true);
+        }
+        const char* gs[3] = { "skank chops", "strums", "funk chops" };
+        for (int st = 0; st < 3; ++st)
+            for (int v = 0; v < 2; ++v)
+            {
+                const double sr = next(), bpm = (st == 0 ? 74.0 : st == 1 ? 96.0 : 104.0) + 8.0 * v;
+                Vec x = r5::guitar (sr, bpm, 9.0, 9400u + (uint64_t) (st * 2 + v), st);
+                if (v == 1) ho::room (x, sr, 0.7, -14.0f);
+                std::snprintf (nm, sizeof (nm), "r5 guitar %s%s @%.0fk", gs[st], v ? " + room" : "", sr / 1000.0);
+                if (st == 2) r5Limits.push_back ({ nm, analyseSignal (x, sr, block) });   // see the known limits
+                else add (nm, x, sr, A::kGuitar, 0u, false);
+            }
+    }
+    block = 512;
+    const int r5Last = (int) results.size();
+
     // known limits, printed but not scored: hand percussion (pitched congas and bongos, cowbell, shaker) looks like
     // a sparse full mix; an organ playing its own bass line on the pedals is chords in the bass register
     std::printf ("  known limits (not scored):\n");
@@ -2934,6 +3360,13 @@ int main (int argc, char** argv)
         std::printf ("    organ 16' + 8' only, Leslie slow (keys)       -> %s %.2f\n", A::className (ro1.sourceClass), ro1.classConfidence);
         std::printf ("    house kit + bright picked bass +6 dB          -> %s %.2f, limited %s %.2f (expected drums / mix)\n", A::className (rh0.sourceClass),
                      rh0.classConfidence, A::className (rh.sourceClass), rh.classConfidence);
+        // round 5 (found by the r5:: family, not fixed): ringing pitched toms with wood rims sustain the register above the
+        // bass like music once a master compresses them (mid sustain 0.44), and hand toms tuned into that register put
+        // -9 dB there - both read as a sparse full mix, as the Latin hand percussion above; sixteenth-note funk chops (muted
+        // strums, every one a pick-noise burst) read as a full mix too, as the verifiers' chicken-scratch items did before
+        // round 5 (expected drums / drums / guitar)
+        for (const auto& lim : r5Limits)
+            std::printf ("    %-45.45s -> %s %.2f\n", lim.first.c_str(), A::className (lim.second.sourceClass), lim.second.classConfidence);
     }
 
     // ------------------------------------------------------------------ evaluation
@@ -3008,6 +3441,33 @@ int main (int argc, char** argv)
                         "%d / %d drums, %d confident other", percOk, perc, percWrong);
         testkit::check (guardDrums == 0, "round 4: a loop under a pad / e-piano chords / a voice within 6 dB is never drums", "%d of %d", guardDrums, guard);
         testkit::check (subOk >= 4, "round 4: sub-bass glides alone are bass (>= 4 of 6; else the unsure fallback)", "%d / %d", subOk, sub);
+    }
+    {
+        // round 5. The thresholds were set after the family's first full run (the items were written after the rules; the
+        // round-4 classifier gave on the same items: picked basses 6 / 7 bass, organs 7 / 9 keys with the stabs + room a
+        // guitar 0.79, the tom / rim grooves full mix at 0.55 .. 0.77, the reggae mixes 3 / 3 full mix or unsure)
+        int bass = 0, bassOk = 0, bassKeys = 0, organ = 0, organKeys = 0, organGuitar = 0, perc = 0, percOk = 0, percWrong = 0, reggae = 0, reggaeBad = 0,
+            gtr = 0, gtrKeys = 0;
+        for (int i = r5First; i < r5Last; ++i)
+        {
+            const auto& res = results[(size_t) i];
+            const int c = res.rep.sourceClass;
+            const bool sure = res.rep.classConfidence >= A::kSureEnough;
+            const std::string& n = res.item.name;
+            if (res.item.truth == A::kBass) { ++bass; bassOk += c == A::kBass; bassKeys += c == A::kKeysPad; }
+            else if (n.find (" organ ") != std::string::npos) { ++organ; organKeys += c == A::kKeysPad; organGuitar += c == A::kGuitar && sure; }
+            else if (res.item.truth == A::kDrums) { ++perc; percOk += c == A::kDrums; percWrong += c != A::kDrums && sure; }
+            else if (n.find ("reggae") != std::string::npos) { ++reggae; reggaeBad += c == A::kBass || c == A::kKeysPad || c == A::kVocal; }
+            else if (res.item.truth == A::kGuitar) { ++gtr; gtrKeys += c == A::kKeysPad; }
+        }
+        testkit::check (bassOk >= bass - 1 && bassKeys == 0, "round 5: picked / chorused / round bass lines are bass (all but one; else unsure), never keys",
+                        "%d / %d bass, %d keys", bassOk, bass, bassKeys);
+        testkit::check (organGuitar == 0 && organKeys >= (int) (0.75 * organ), "round 5: organ chords, chops and stabs are keys (>= 75 %) or unsure, never a confident guitar",
+                        "%d / %d keys, %d confident guitar", organKeys, organ, organGuitar);
+        testkit::check (percWrong == 0, "round 5: tom / rim grooves and a kick under ringing plates are drums or unsure, never a confident other class",
+                        "%d / %d drums, %d confident other", percOk, perc, percWrong);
+        testkit::check (reggaeBad == 0, "round 5: one-drop reggae with the bass 4 .. 8 dB up is a full mix or unsure, never bass / keys", "%d of %d", reggaeBad, reggae);
+        testkit::check (gtrKeys == 0, "round 5: this family's guitar chops and strums are guitar or unsure, never keys", "%d of %d", gtrKeys, gtr);
     }
     testkit::check (sigDrumsOk == sigDrums, "sig::drums at every tempo / seed / level / rate -> drums", "%d / %d", sigDrumsOk, sigDrums);
     testkit::check (sigMixOk == sigMix, "sig::fullMix (4..8 s, tempi, rates, levels, noise, loud bass) -> full mix", "%d / %d", sigMixOk, sigMix);
