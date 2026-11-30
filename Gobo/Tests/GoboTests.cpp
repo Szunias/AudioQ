@@ -9,6 +9,7 @@
 */
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_audio_formats/juce_audio_formats.h>
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "dsp/PathAnalysis.h"
@@ -685,6 +686,41 @@ void t9PathReadout()
             report ("T9", "path readout " + juce::String (d, 1) + " ms" + (inv ? " inverted" : ""), ok,
                     juce::String (a.delayMs, 3) + " ms, " + (a.inverted ? "-" : "+") + ", " + dB (a.peakDb) + ", " + juce::String (a.distanceM, 2) + " m");
         }
+
+    // Export IR: the learned path written as a 32-bit float WAV that reads back with the tap where it
+    // belongs - at the real path delay, with the lookahead window removed and the reference offset added
+    for (float offsetMs : { 0.0f, 2.0f })
+    {
+        Vec path ((size_t) (0.08 * sr), 0.0f);
+        sig::addTap (path, sr, 3.0, 0.125f);
+        auto bleed = sig::convolve (ref, path);
+        Rig rig (sr, 512, 1, 1);
+        rig.set (ids::residual, 0.0f);
+        rig.set (ids::pathLength, 80.0f);
+        rig.set (ids::refOffset, offsetMs);
+        rig.run ({ bleed }, { ref });
+        const auto file = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                              .getNonexistentChildFile ("gobo_ir_export", ".wav");
+        const bool written = rig.p->exportImpulseResponse (file);
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::AudioFormatReader> rd (wav.createReaderFor (file.createInputStream().release(), true));
+        bool ok = written && rd != nullptr && rd->bitsPerSample == 32 && rd->usesFloatingPointData && rd->lengthInSamples > 0;
+        int peakAt = -1;
+        if (ok)
+        {
+            juce::AudioBuffer<float> b ((int) rd->numChannels, (int) rd->lengthInSamples);
+            rd->read (&b, 0, b.getNumSamples(), 0, true, true);
+            float best = 0.0f;
+            for (int i = 0; i < b.getNumSamples(); ++i)
+                if (std::abs (b.getSample (0, i)) > best) { best = std::abs (b.getSample (0, i)); peakAt = i; }
+        }
+        rd.reset();
+        file.deleteFile();
+        const int expected = juce::roundToInt (0.003 * sr);
+        report ("T9", "Export IR: 32-bit float WAV, tap at the path delay (offset " + juce::String (offsetMs, 0) + " ms)",
+                ok && std::abs (peakAt - expected) <= 1,
+                juce::String (written ? "written" : "not written") + ", peak at " + juce::String (peakAt) + " (expected " + juce::String (expected) + ")");
+    }
 
     // RT60 on a synthetic exponential tail
     {

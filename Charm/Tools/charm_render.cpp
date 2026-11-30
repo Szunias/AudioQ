@@ -21,9 +21,10 @@ void writeWav (const juce::File& f, const std::vector<Vec>& ch, double sr)
     juce::WavAudioFormat wav;
     std::unique_ptr<juce::OutputStream> os (f.createOutputStream().release());
     if (os == nullptr) return;
-    std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (os.get(), sr, (unsigned) ch.size(), 24, {}, 0));
-    if (w == nullptr) return;
-    os.release();
+    auto w = wav.createWriterFor (os, juce::AudioFormatWriterOptions{}.withSampleRate (sr)
+                                                                      .withNumChannels ((int) ch.size())
+                                                                      .withBitsPerSample (24));
+    if (w == nullptr) return;   // (on success the writer owns the stream)
     juce::AudioBuffer<float> b ((int) ch.size(), (int) ch[0].size());
     for (size_t c = 0; c < ch.size(); ++c) b.copyFrom ((int) c, 0, ch[c].data(), (int) ch[c].size());
     w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());

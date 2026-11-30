@@ -16,6 +16,8 @@ after the fact.
 - **Partial removal is exact.** "Bleed −9 dB" is linear rebalancing with no gating or masking artefacts.
 - **You can see what it does.** The learned path is shown as an impulse response with delay, distance,
   polarity and RT60. The dB actually removed and a per-band *linear ceiling* are on screen at all times.
+  **Export IR** writes the learned path as a 32-bit float WAV. Time zero is the moment the reference sounds, with
+  the lookahead removed and the reference offset added, so a convolver reproduces the bleed at its real delay.
 - **It is never worse than the input.** A guard rolls back a diverging model, and a per-band clamp keeps the
   output at or below the input.
 
@@ -212,7 +214,7 @@ Gobo/build/GoboRender_artefacts/Release/GoboRender --out demo   # golden scenari
   true-delay time, so the sub-sample rounding of the lookahead at the two rates no longer misaligns the path.
   *Auto* also promotes when the mono sum would cancel. Whole-model work is spread over hops.
 
-Current status (AUDIOQ_CPU_GATE_SCALE=1.6, as in CI): GoboTests 128/128 (126/126 with `--quick`),
+Current status (AUDIOQ_CPU_GATE_SCALE=1.6, as in CI): GoboTests 130/130 (128/128 with `--quick`),
 GoboHostValidator 340/340.
 
 ## Source layout

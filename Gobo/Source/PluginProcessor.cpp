@@ -439,10 +439,28 @@ bool GoboAudioProcessor::exportImpulseResponse (const juce::File& file)
     if (irs.empty())
         return false;
 
+    // The learned taps are indexed in model time, which starts `lookahead` before the reference and is
+    // shifted by the reference offset. A WAV impulse response has to start at the moment the reference
+    // sounds, so a convolver reproduces the bleed with its real delay - the same zero the path readout
+    // uses. Taps before that zero (a reference arriving late) have no causal meaning and are dropped.
     const double sr = engine.isPrepared() ? engine.getSampleRate() : 48000.0;
-    juce::AudioBuffer<float> buf ((int) irs.size(), (int) irs[0].size());
+    const int la    = juce::roundToInt (GoboParams::lookaheadMs (juce::roundToInt (raw.lookahead->load())) * 0.001 * sr);
+    const int shift = la - juce::roundToInt (raw.refOffset->load() * 0.001 * sr);   // > 0: drop, < 0: pad
+    const int srcLen = (int) irs[0].size();
+    const int length = srcLen - shift;
+    if (length <= 0)
+        return false;
+
+    juce::AudioBuffer<float> buf ((int) irs.size(), length);
+    buf.clear();
     for (int c = 0; c < (int) irs.size(); ++c)
-        buf.copyFrom (c, 0, irs[(size_t) c].data(), juce::jmin (buf.getNumSamples(), (int) irs[(size_t) c].size()));
+    {
+        const auto& ir = irs[(size_t) c];
+        const int from = juce::jmax (0, shift), to = juce::jmax (0, -shift);
+        const int count = juce::jmin ((int) ir.size() - from, length - to);
+        if (count > 0)
+            buf.copyFrom (c, to, ir.data() + from, count);
+    }
 
     file.deleteFile();
     std::unique_ptr<juce::OutputStream> os (file.createOutputStream());
@@ -450,10 +468,13 @@ bool GoboAudioProcessor::exportImpulseResponse (const juce::File& file)
         return false;
 
     juce::WavAudioFormat wav;
-    std::unique_ptr<juce::AudioFormatWriter> writer (wav.createWriterFor (os.get(), sr, (unsigned) buf.getNumChannels(), 32, {}, 0));
+    const auto options = juce::AudioFormatWriterOptions{}.withSampleRate (sr)
+                                                         .withNumChannels (buf.getNumChannels())
+                                                         .withBitsPerSample (32)
+                                                         .withSampleFormat (juce::AudioFormatWriterOptions::SampleFormat::floatingPoint);
+    auto writer = wav.createWriterFor (os, options);   // takes ownership of the stream on success
     if (writer == nullptr)
         return false;
-    os.release();   // the writer owns the stream now
     return writer->writeFromAudioSampleBuffer (buf, 0, buf.getNumSamples());
 }
 
