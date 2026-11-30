@@ -74,7 +74,8 @@ public:
         float levelDb = -120;                    // RMS dBFS of the sounding part
         bool  silent = true;
         // ---- extensions (not part of the minimal contract)
-        float bpmAlternative = 0;                // competing octave (bpm * 2 or bpm / 2), 0 if none is close
+        float bpmAlternative = 0;                // competing tempo (x2, /2, x1.5, /1.5) when it is close, else 0
+        float bpmAmbiguity = 0;                  // 0..1: prior-weighted salience of that competitor re the winner
         float seconds = 0;                       // sounding audio that was analysed
         Features features;
         float classScores[kNumClasses] {};       // softmax over prototype distances (sums to 1)
@@ -315,7 +316,7 @@ public:
                 const float re = fbuf[(size_t) (2 * k)], im = fbuf[(size_t) (2 * k + 1)];
                 const float p = re * re + im * im;
                 power[(size_t) k] = p;
-                if (k >= 1) { e += p; num += p * k * binHz; if (k < kLow) lowe += p; }
+                if (k >= 1) { e += p; num += (double) p * k * binHz; if (k < kLow) lowe += p; }
             }
             // flatness over the musically relevant band, with a -60 dB floor re the band mean
             for (int k = kFlat0; k <= kFlat1; ++k) ef += power[(size_t) k];
@@ -458,7 +459,7 @@ public:
     static Suggestion suggest (const Report& r) noexcept;
 
     /** Normalised feature vector used by the classifier (exposed for tests / UI explanations). */
-    static constexpr int kNumFeatures = 9;
+    static constexpr int kNumFeatures = 10;
     static void featureVector (const Report& r, float v[kNumFeatures]) noexcept
     {
         const Features& f = r.features;
@@ -471,6 +472,7 @@ public:
         v[6] = clampf (f.pitchWobble / 15.0f, 0.0f, 1.2f);
         v[7] = clampf (f.dynamicRangeDb / 30.0f, 0.0f, 1.2f);
         v[8] = clampf (f.attackSteepness, 0.0f, 1.0f);
+        v[9] = clampf ((r.crestDb - 6.0f) / 12.0f, 0.0f, 1.2f);                           // 6..18 dB peak-to-RMS
     }
 
 private:
@@ -530,7 +532,7 @@ private:
     static float percentile (float* v, int n, float q) noexcept
     {
         if (n <= 0) return 0.0f;
-        const int k = std::min (n - 1, std::max (0, (int) std::lround (q * (n - 1))));
+        const int k = std::min (n - 1, std::max (0, (int) std::lround (q * (float) (n - 1))));
         std::nth_element (v, v + k, v + n);
         return v[k];
     }
@@ -628,8 +630,10 @@ private:
         }
         amb = clampf (amb, 0.0f, 1.0f);
         r.bpm = (float) clampf ((float) refined, (float) kMinBpm, (float) kMaxBpm);
-        r.bpmConfidence = clampf (sal * (1.0f - 0.5f * amb * amb), 0.0f, 1.0f);
+        // confidence = beat salience x octave certainty (-> 0 when the competitor is as likely as the winner)
+        r.bpmConfidence = clampf (sal * std::sqrt ((1.0f - amb) / (1.0f + amb)), 0.0f, 1.0f);
         r.bpmAlternative = amb > 0.6f ? (float) alt : 0.0f;
+        r.bpmAmbiguity = amb;
         tempoSalience = sal;
     }
 
@@ -693,7 +697,7 @@ private:
             const float off = std::abs (den) > 1e-9f ? clampf (0.5f * (vm - vp) / den, -0.5f, 0.5f) : 0.0f;
             const float sal = clampf (bestV, 0.0f, 1.0f);
             pitchSal[(size_t) t] = sal;
-            pitchHz[(size_t) t] = (float) (fa / (bestTau + off));
+            pitchHz[(size_t) t] = (float) (fa / ((double) bestTau + off));
             salSum += sal; ++salCnt;
         }
         ft.pitchSalience = salCnt > 0 ? (float) (salSum / salCnt) : 0.0f;
@@ -758,22 +762,22 @@ inline void Analyzer::classify (Report& r) const noexcept
     // looks like - not fitted to the test material). Each squared z-score is capped at 3^2 so one odd
     // feature cannot veto a class. Probabilities = softmax (-d^2 / 2T).
     //
-    //               noisy  bright  low<250  onsets  regular  pitch  wobble  dynamics  attack
+    //               noisy  bright  low<250 onsets regular pitch  wobble dynamics attack crest
     static const float mu[kNumClasses][kNumFeatures] = {
-        /* vocal  */ { 0.15f, 0.55f, 0.05f, 0.35f, 0.15f, 0.88f, 0.45f, 1.00f, 0.30f },  // pitched, wobbly, phrased, soft attacks, no lows
-        /* drums  */ { 0.45f, 0.45f, 0.65f, 0.45f, 0.75f, 0.60f, 0.15f, 0.90f, 0.85f },  // noisy, punchy, periodic, gaps between hits
-        /* bass   */ { 0.05f, 0.15f, 0.85f, 0.40f, 0.60f, 0.88f, 0.03f, 0.80f, 0.70f },  // dark, almost all energy < 250 Hz, steady pitch
-        /* pad    */ { 0.05f, 0.42f, 0.30f, 0.05f, 0.10f, 0.78f, 0.05f, 0.20f, 0.10f },  // tonal, sustained, few soft onsets, flat level
-        /* guitar */ { 0.25f, 0.68f, 0.12f, 0.30f, 0.55f, 0.80f, 0.03f, 0.25f, 0.50f },  // bright plucks/strums, steady pitch, ringing
-        /* mix    */ { 0.30f, 0.42f, 0.55f, 0.50f, 0.70f, 0.66f, 0.20f, 0.35f, 0.62f },  // everything at once: dense, broadband, compressed
+        /* vocal  */ { 0.15f, 0.55f, 0.05f, 0.35f, 0.15f, 0.88f, 0.45f, 1.00f, 0.30f, 0.55f },  // pitched, wobbly, phrased, soft attacks, no lows
+        /* drums  */ { 0.45f, 0.45f, 0.65f, 0.45f, 0.75f, 0.60f, 0.15f, 0.90f, 0.85f, 0.80f },  // noisy, punchy, periodic, gaps between hits
+        /* bass   */ { 0.05f, 0.15f, 0.85f, 0.40f, 0.60f, 0.88f, 0.03f, 0.80f, 0.70f, 0.20f },  // dark, energy < 250 Hz, steady pitch, sustained
+        /* pad    */ { 0.05f, 0.42f, 0.30f, 0.05f, 0.10f, 0.78f, 0.05f, 0.20f, 0.10f, 0.55f },  // tonal, sustained, few soft onsets, flat level
+        /* guitar */ { 0.25f, 0.68f, 0.12f, 0.30f, 0.55f, 0.80f, 0.03f, 0.25f, 0.50f, 0.70f },  // bright plucks/strums, steady pitch, ringing
+        /* mix    */ { 0.30f, 0.42f, 0.55f, 0.50f, 0.70f, 0.66f, 0.20f, 0.35f, 0.62f, 0.60f },  // everything at once: dense, broadband
     };
     static const float sd[kNumClasses][kNumFeatures] = {
-        /* vocal  */ { 0.12f, 0.15f, 0.10f, 0.25f, 0.20f, 0.08f, 0.25f, 0.35f, 0.20f },
-        /* drums  */ { 0.15f, 0.20f, 0.25f, 0.25f, 0.25f, 0.12f, 0.20f, 0.40f, 0.15f },
-        /* bass   */ { 0.10f, 0.10f, 0.12f, 0.25f, 0.30f, 0.10f, 0.10f, 0.40f, 0.25f },
-        /* pad    */ { 0.10f, 0.15f, 0.20f, 0.15f, 0.20f, 0.12f, 0.10f, 0.20f, 0.25f },
-        /* guitar */ { 0.12f, 0.15f, 0.12f, 0.20f, 0.30f, 0.10f, 0.10f, 0.25f, 0.20f },
-        /* mix    */ { 0.12f, 0.15f, 0.15f, 0.25f, 0.25f, 0.08f, 0.20f, 0.20f, 0.20f },
+        /* vocal  */ { 0.12f, 0.15f, 0.10f, 0.25f, 0.20f, 0.08f, 0.25f, 0.35f, 0.20f, 0.20f },
+        /* drums  */ { 0.15f, 0.20f, 0.25f, 0.25f, 0.25f, 0.12f, 0.20f, 0.40f, 0.15f, 0.20f },
+        /* bass   */ { 0.10f, 0.10f, 0.12f, 0.25f, 0.30f, 0.10f, 0.10f, 0.40f, 0.25f, 0.15f },
+        /* pad    */ { 0.10f, 0.15f, 0.20f, 0.15f, 0.20f, 0.12f, 0.10f, 0.20f, 0.25f, 0.20f },
+        /* guitar */ { 0.12f, 0.15f, 0.12f, 0.20f, 0.30f, 0.10f, 0.10f, 0.25f, 0.20f, 0.20f },
+        /* mix    */ { 0.12f, 0.15f, 0.15f, 0.25f, 0.25f, 0.08f, 0.20f, 0.20f, 0.20f, 0.20f },
     };
     static constexpr float kTemperature = 2.0f, kCap = 9.0f;
 
@@ -803,7 +807,7 @@ inline void Analyzer::classify (Report& r) const noexcept
 inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
 {
     // Mapping (flavour, MAGIC) per detected source:
-    //   vocal     Dream 0.45 (halo behind the words) | Tape Echo 0.38 when rhythmic (>= 4 onsets/s at a steady tempo)
+    //   vocal     Dream 0.45 (halo behind the words) | Tape Echo 0.38 when rhythmic (>= 4 onsets/s on a steady groove)
     //   drums     Grit 0.42 (glue, crunch)           | Dub 0.40 for steady grooves below 100 BPM
     //   bass      Grit 0.25 (harmonics, low end kept intact)
     //   keys/pad  Crystal 0.55 when warm/dark        | Wide 0.50 when already bright
@@ -826,7 +830,7 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
         return s;
     }
     const int c = (r.sourceClass >= 0 && r.sourceClass < kNumClasses) ? r.sourceClass : (int) kFullMix;
-    const bool steady = r.bpm > 0.0f && r.bpmConfidence >= 0.45f;
+    const bool steady = r.bpm > 0.0f && r.features.regularity >= 0.45f;   // a groove (octave certainty irrelevant here)
     switch (c)
     {
         case kVocal:

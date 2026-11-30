@@ -240,7 +240,7 @@ void CharmAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
     }
     wasFullyBypassed = false;
 
-    bool fading = bypassTarget != bypassMix;
+    bool fading = std::abs (bypassTarget - bypassMix) > 0.0f;
     if (fading && n > bypassDry.getNumSamples())
     {
         bypassMix = bypassTarget;   // oversized host block (never in practice): switch without the fade

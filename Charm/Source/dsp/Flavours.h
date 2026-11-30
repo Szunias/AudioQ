@@ -75,7 +75,7 @@ namespace detail
             m[(size_t) i] = (d[(size_t) i - 1] * d[(size_t) i] <= 0.0f) ? 0.0f : 0.5f * (d[(size_t) i - 1] + d[(size_t) i]);
         for (int i = 0; i < 4; ++i)
         {
-            if (d[(size_t) i] == 0.0f) { m[(size_t) i] = m[(size_t) i + 1] = 0.0f; continue; }
+            if (std::abs (d[(size_t) i]) < 1.0e-12f) { m[(size_t) i] = m[(size_t) i + 1] = 0.0f; continue; }
             const float a = m[(size_t) i] / d[(size_t) i], b = m[(size_t) i + 1] / d[(size_t) i];
             const float s = a * a + b * b;
             if (s > 9.0f) { const float tau = 3.0f / std::sqrt (s); m[(size_t) i] = tau * a * d[(size_t) i]; m[(size_t) i + 1] = tau * b * d[(size_t) i]; }
@@ -106,84 +106,84 @@ namespace detail
             // ----------------------------------------------------------------- TAPE ECHO
             { /*drive*/ k (0, 0.14f, 0.28f, 0.42f, 0.58f), /*character*/ flat (0.15f), /*bias*/ flat (0.1f),
               /*satTone*/ k (0, -0.08f, -0.14f, -0.2f, -0.26f), /*satMix*/ flat (1), /*bodyWidth*/ k (1, 1.02f, 1.05f, 1.08f, 1.1f),
-              /*echoLevel*/ k (0, 0.12f, 0.24f, 0.36f, 0.5f), /*feedback*/ k (0.1f, 0.24f, 0.38f, 0.52f, 0.66f),
+              /*echoLevel*/ k (0, 0.26f, 0.4f, 0.54f, 0.7f), /*feedback*/ k (0.1f, 0.24f, 0.38f, 0.52f, 0.66f),
               /*pingPong*/ flat (0.3f), /*lowCut*/ flat (160), /*highCut*/ k (6500, 5800, 4800, 4000, 3400),
               /*age*/ k (0.15f, 0.25f, 0.38f, 0.5f, 0.62f), /*wow*/ k (0.08f, 0.14f, 0.2f, 0.28f, 0.36f),
               /*echoDiffusion*/ k (0, 0.05f, 0.12f, 0.2f, 0.3f), /*echoWidth*/ flat (0.9f),
-              /*spaceLevel*/ k (0, 0.03f, 0.06f, 0.1f, 0.15f), /*echoToSpace*/ flat (0.25f), /*size*/ flat (0.38f),
+              /*spaceLevel*/ k (0, 0.05f, 0.1f, 0.16f, 0.24f), /*echoToSpace*/ flat (0.25f), /*size*/ flat (0.38f),
               /*decay*/ k (1.0f, 1.2f, 1.5f, 1.8f, 2.2f), /*damping*/ flat (0.6f), /*preDelay*/ flat (0.012f),
               /*spaceDiffusion*/ flat (0.7f), /*modulation*/ flat (0.3f), /*shimmer*/ flat (0), /*spaceLowCut*/ flat (200), /*spaceWidth*/ flat (0.9f),
               /*pan*/ flat (0), /*tremolo*/ flat (0), /*filter*/ flat (0), /*chorus*/ k (0, 0.04f, 0.08f, 0.12f, 0.16f),
-              /*duckAmount*/ flat (0.6f), /*duckEnvelope*/ flat (0.35f),
+              /*duckAmount*/ flat (0.5f), /*duckEnvelope*/ flat (0.25f),
               /*beatsL*/ 0.75f, /*beatsR*/ 1.0f, /*freeL*/ 0, /*freeR*/ 0, /*shimmerInterval*/ 12, /*motionRate*/ 4, /*shape*/ 0, /*release*/ 0.28f },
 
             // ----------------------------------------------------------------- DREAM
             { /*drive*/ k (0, 0.06f, 0.1f, 0.14f, 0.18f), /*character*/ flat (0), /*bias*/ flat (0),
               /*satTone*/ flat (0.05f), /*satMix*/ flat (1), /*bodyWidth*/ k (1, 1.05f, 1.12f, 1.18f, 1.25f),
-              /*echoLevel*/ k (0, 0.06f, 0.12f, 0.18f, 0.24f), /*feedback*/ k (0.25f, 0.32f, 0.4f, 0.48f, 0.56f),
+              /*echoLevel*/ k (0, 0.1f, 0.18f, 0.26f, 0.34f), /*feedback*/ k (0.25f, 0.32f, 0.4f, 0.48f, 0.56f),
               /*pingPong*/ flat (0.6f), /*lowCut*/ flat (220), /*highCut*/ k (7500, 7000, 6200, 5600, 5000),
               /*age*/ flat (0.12f), /*wow*/ flat (0.15f),
               /*echoDiffusion*/ k (0.35f, 0.45f, 0.58f, 0.7f, 0.82f), /*echoWidth*/ flat (1),
-              /*spaceLevel*/ k (0, 0.1f, 0.2f, 0.3f, 0.42f), /*echoToSpace*/ flat (0.4f), /*size*/ k (0.55f, 0.62f, 0.7f, 0.78f, 0.86f),
+              /*spaceLevel*/ k (0, 0.24f, 0.38f, 0.54f, 0.72f), /*echoToSpace*/ flat (0.4f), /*size*/ k (0.55f, 0.62f, 0.7f, 0.78f, 0.86f),
               /*decay*/ k (2.2f, 2.8f, 3.6f, 4.6f, 6.0f), /*damping*/ flat (0.42f), /*preDelay*/ k (0.018f, 0.022f, 0.028f, 0.034f, 0.04f),
               /*spaceDiffusion*/ flat (0.8f), /*modulation*/ flat (0.5f), /*shimmer*/ k (0, 0, 0.05f, 0.13f, 0.24f), /*spaceLowCut*/ flat (220), /*spaceWidth*/ flat (1),
               /*pan*/ k (0, 0.04f, 0.08f, 0.14f, 0.2f), /*tremolo*/ flat (0), /*filter*/ flat (0), /*chorus*/ k (0.05f, 0.12f, 0.2f, 0.28f, 0.35f),
-              /*duckAmount*/ flat (0.7f), /*duckEnvelope*/ flat (0.4f),
+              /*duckAmount*/ flat (0.55f), /*duckEnvelope*/ flat (0.25f),
               /*beatsL*/ 0.75f, /*beatsR*/ 1.5f, /*freeL*/ 0, /*freeR*/ 0, /*shimmerInterval*/ 12, /*motionRate*/ 8, /*shape*/ 0, /*release*/ 0.35f },
 
             // ----------------------------------------------------------------- CRYSTAL
             { /*drive*/ k (0, 0.03f, 0.06f, 0.08f, 0.1f), /*character*/ flat (0), /*bias*/ flat (0),
               /*satTone*/ flat (0.1f), /*satMix*/ flat (1), /*bodyWidth*/ k (1, 1.06f, 1.14f, 1.22f, 1.3f),
-              /*echoLevel*/ k (0, 0.05f, 0.1f, 0.15f, 0.2f), /*feedback*/ k (0.32f, 0.38f, 0.45f, 0.52f, 0.6f),
+              /*echoLevel*/ k (0, 0.1f, 0.17f, 0.24f, 0.32f), /*feedback*/ k (0.32f, 0.38f, 0.45f, 0.52f, 0.6f),
               /*pingPong*/ flat (0.8f), /*lowCut*/ flat (300), /*highCut*/ flat (9500),
               /*age*/ flat (0.05f), /*wow*/ flat (0.06f),
               /*echoDiffusion*/ flat (0.5f), /*echoWidth*/ flat (1),
-              /*spaceLevel*/ k (0, 0.09f, 0.18f, 0.27f, 0.38f), /*echoToSpace*/ flat (0.5f), /*size*/ k (0.68f, 0.74f, 0.8f, 0.88f, 0.95f),
+              /*spaceLevel*/ k (0, 0.22f, 0.36f, 0.5f, 0.68f), /*echoToSpace*/ flat (0.5f), /*size*/ k (0.68f, 0.74f, 0.8f, 0.88f, 0.95f),
               /*decay*/ k (3.0f, 4.0f, 5.5f, 7.5f, 10.0f), /*damping*/ flat (0.25f), /*preDelay*/ flat (0.03f),
               /*spaceDiffusion*/ flat (0.85f), /*modulation*/ flat (0.4f), /*shimmer*/ k (0.05f, 0.2f, 0.4f, 0.6f, 0.8f), /*spaceLowCut*/ flat (350), /*spaceWidth*/ flat (1),
               /*pan*/ flat (0), /*tremolo*/ flat (0), /*filter*/ k (0, 0.04f, 0.08f, 0.12f, 0.15f), /*chorus*/ flat (0.2f),
-              /*duckAmount*/ flat (0.75f), /*duckEnvelope*/ flat (0.3f),
+              /*duckAmount*/ flat (0.55f), /*duckEnvelope*/ flat (0.2f),
               /*beatsL*/ 0.5f, /*beatsR*/ 0.75f, /*freeL*/ 0, /*freeR*/ 0, /*shimmerInterval*/ 12, /*motionRate*/ 8, /*shape*/ 0, /*release*/ 0.3f },
 
             // ----------------------------------------------------------------- GRIT
             { /*drive*/ k (0, 0.3f, 0.5f, 0.7f, 0.9f), /*character*/ k (0.8f, 1.0f, 1.3f, 1.65f, 2.0f), /*bias*/ flat (0.2f),
               /*satTone*/ k (0, 0.1f, 0.15f, 0.2f, 0.25f), /*satMix*/ k (1, 1, 0.95f, 0.9f, 0.85f), /*bodyWidth*/ flat (1),
-              /*echoLevel*/ k (0, 0.06f, 0.12f, 0.18f, 0.22f), /*feedback*/ k (0.15f, 0.2f, 0.26f, 0.3f, 0.35f),
+              /*echoLevel*/ k (0, 0.08f, 0.14f, 0.2f, 0.26f), /*feedback*/ k (0.15f, 0.2f, 0.26f, 0.3f, 0.35f),
               /*pingPong*/ flat (0.2f), /*lowCut*/ flat (200), /*highCut*/ k (4000, 3600, 3100, 2800, 2500),
               /*age*/ k (0.5f, 0.6f, 0.7f, 0.8f, 0.9f), /*wow*/ k (0.2f, 0.27f, 0.35f, 0.42f, 0.5f),
               /*echoDiffusion*/ flat (0), /*echoWidth*/ flat (0.8f),
-              /*spaceLevel*/ k (0, 0.04f, 0.07f, 0.1f, 0.13f), /*echoToSpace*/ flat (0.1f), /*size*/ flat (0.2f),
+              /*spaceLevel*/ k (0, 0.05f, 0.08f, 0.12f, 0.16f), /*echoToSpace*/ flat (0.1f), /*size*/ flat (0.2f),
               /*decay*/ k (0.6f, 0.7f, 0.8f, 0.9f, 1.0f), /*damping*/ flat (0.7f), /*preDelay*/ flat (0.005f),
               /*spaceDiffusion*/ flat (0.6f), /*modulation*/ flat (0.2f), /*shimmer*/ flat (0), /*spaceLowCut*/ flat (250), /*spaceWidth*/ flat (0.7f),
               /*pan*/ flat (0), /*tremolo*/ k (0, 0, 0.04f, 0.1f, 0.16f), /*filter*/ k (0, 0.06f, 0.12f, 0.18f, 0.25f), /*chorus*/ flat (0),
-              /*duckAmount*/ flat (0.5f), /*duckEnvelope*/ flat (0.2f),
+              /*duckAmount*/ flat (0.4f), /*duckEnvelope*/ flat (0.15f),
               /*beatsL*/ 0.25f, /*beatsR*/ 0.5f, /*freeL*/ 0, /*freeR*/ 0, /*shimmerInterval*/ 12, /*motionRate*/ 2, /*shape*/ 0.4f, /*release*/ 0.2f },
 
             // ----------------------------------------------------------------- WIDE
             { /*drive*/ k (0, 0.04f, 0.07f, 0.1f, 0.12f), /*character*/ flat (0), /*bias*/ flat (0),
               /*satTone*/ k (0, 0.03f, 0.05f, 0.08f, 0.1f), /*satMix*/ flat (1), /*bodyWidth*/ k (1, 1.15f, 1.3f, 1.45f, 1.6f),
-              /*echoLevel*/ k (0, 0.08f, 0.12f, 0.16f, 0.2f), /*feedback*/ flat (0), /*pingPong*/ flat (0),
+              /*echoLevel*/ k (0, 0.12f, 0.2f, 0.28f, 0.36f), /*feedback*/ flat (0), /*pingPong*/ flat (0),
               /*lowCut*/ flat (300), /*highCut*/ flat (12000), /*age*/ flat (0), /*wow*/ flat (0.05f),
               /*echoDiffusion*/ flat (0.3f), /*echoWidth*/ flat (1),
-              /*spaceLevel*/ k (0, 0.05f, 0.1f, 0.15f, 0.2f), /*echoToSpace*/ flat (0), /*size*/ flat (0.3f),
+              /*spaceLevel*/ k (0, 0.07f, 0.13f, 0.2f, 0.28f), /*echoToSpace*/ flat (0), /*size*/ flat (0.3f),
               /*decay*/ k (0.6f, 0.75f, 0.9f, 1.05f, 1.2f), /*damping*/ flat (0.5f), /*preDelay*/ flat (0.008f),
               /*spaceDiffusion*/ flat (0.75f), /*modulation*/ flat (0.4f), /*shimmer*/ flat (0), /*spaceLowCut*/ flat (300), /*spaceWidth*/ flat (1),
               /*pan*/ flat (0), /*tremolo*/ flat (0), /*filter*/ flat (0), /*chorus*/ k (0.1f, 0.25f, 0.4f, 0.55f, 0.7f),
-              /*duckAmount*/ flat (0.4f), /*duckEnvelope*/ flat (0.1f),
+              /*duckAmount*/ flat (0.35f), /*duckEnvelope*/ flat (0.05f),
               /*beatsL*/ 0, /*beatsR*/ 0, /*freeL*/ 11.0f, /*freeR*/ 17.0f, /*shimmerInterval*/ 12, /*motionRate*/ 8, /*shape*/ 0, /*release*/ 0.2f },
 
             // ----------------------------------------------------------------- DUB
             { /*drive*/ k (0, 0.1f, 0.2f, 0.28f, 0.35f), /*character*/ flat (0.2f), /*bias*/ flat (0.15f),
               /*satTone*/ k (0, -0.1f, -0.15f, -0.2f, -0.25f), /*satMix*/ flat (1), /*bodyWidth*/ flat (1),
-              /*echoLevel*/ k (0, 0.18f, 0.32f, 0.44f, 0.56f), /*feedback*/ k (0.35f, 0.48f, 0.6f, 0.72f, 0.85f),
+              /*echoLevel*/ k (0, 0.34f, 0.5f, 0.65f, 0.82f), /*feedback*/ k (0.35f, 0.48f, 0.6f, 0.72f, 0.85f),
               /*pingPong*/ flat (1), /*lowCut*/ flat (260), /*highCut*/ k (3200, 2800, 2400, 2100, 1800),
               /*age*/ k (0.5f, 0.58f, 0.66f, 0.74f, 0.8f), /*wow*/ flat (0.3f),
               /*echoDiffusion*/ k (0.2f, 0.25f, 0.3f, 0.35f, 0.4f), /*echoWidth*/ flat (1),
-              /*spaceLevel*/ k (0, 0.05f, 0.09f, 0.13f, 0.17f), /*echoToSpace*/ flat (0.35f), /*size*/ flat (0.42f),
+              /*spaceLevel*/ k (0, 0.06f, 0.11f, 0.16f, 0.22f), /*echoToSpace*/ flat (0.35f), /*size*/ flat (0.42f),
               /*decay*/ k (1.5f, 1.9f, 2.3f, 2.7f, 3.0f), /*damping*/ flat (0.55f), /*preDelay*/ flat (0.015f),
               /*spaceDiffusion*/ flat (0.6f), /*modulation*/ flat (0.35f), /*shimmer*/ flat (0), /*spaceLowCut*/ flat (250), /*spaceWidth*/ flat (1),
               /*pan*/ flat (0), /*tremolo*/ flat (0), /*filter*/ k (0, 0.08f, 0.16f, 0.24f, 0.3f), /*chorus*/ flat (0),
-              /*duckAmount*/ flat (0.6f), /*duckEnvelope*/ flat (0.6f),
+              /*duckAmount*/ flat (0.45f), /*duckEnvelope*/ flat (0.4f),
               /*beatsL*/ 0.75f, /*beatsR*/ 0.75f, /*freeL*/ 0, /*freeR*/ 0, /*shimmerInterval*/ 12, /*motionRate*/ 4, /*shape*/ 0, /*release*/ 0.35f },
         } };
         return tables[(size_t) std::clamp (f, 0, (int) numFlavours - 1)];
@@ -237,7 +237,7 @@ inline ResolvedParams resolve (int flavour, float magic, float tone, float duck,
     // Variation: musically equivalent alternatives, chosen reproducibly from the value
     if (variation > 0.001f)
     {
-        Rng rng ((uint32_t) (variation * 1000003.0f) ^ (uint32_t) (flavour * 2654435761u));
+        Rng rng ((uint32_t) (variation * 1000003.0f) ^ ((uint32_t) flavour * 2654435761u));
         static const float divisions[] = { 0.5f, 0.6667f, 0.75f, 1.0f, 1.3333f, 1.5f };   // 8th, quarter-triplet, dotted 8th, ...
         if (p.echoBeatsL > 0.0f && rng.next01() < variation)
         {

@@ -82,6 +82,12 @@ public:
         sample, so each head plays the input back at `ratio` times its speed. Each head restarts every grain
         (80 ms) under a Hann window; the heads are half a grain apart and, because
         sin^2(pi p) + sin^2(pi (p + 1/2)) == 1, the crossfade has exactly constant gain.
+
+        Splice alignment (WSOLA-style): when a head restarts (its window is exactly 0, so this is click-free)
+        its start position may move back by up to 12 ms; the offset with the highest normalised
+        cross-correlation against what the other (full-volume) head is playing is chosen. Periodic material
+        then crossfades in phase: a sine comes out as one clean line at ratio * f instead of a comb of
+        lines spaced by the grain rate around it (the classic "rough" granular shimmer).
         Public so the shimmer path can be measured on its own (tests). */
     class GrainShifter
     {
@@ -92,35 +98,95 @@ public:
         {
             grain = std::max (16.0, grainSeconds * sampleRate);
             inc = 1.0 / grain;
-            buf.prepare ((int) std::ceil (grain * (kMaxRatio - 1.0) + kMargin + 8.0));
+            searchMax = std::max (1, (int) std::lround (0.012 * sampleRate));
+            win = std::max (8, (int) std::lround (0.005 * sampleRate));
+            step = std::max (1, (int) std::lround (sampleRate / 24000.0));
+            ref.assign ((size_t) win, 0.0f);
+            buf.prepare ((int) std::ceil (grain * (kMaxRatio - 1.0) + kMargin + win + searchMax + 8.0));
             reset();
         }
         /** Clears the buffer; `phase` (0..1) offsets the grain clock (used to decorrelate L and R). */
-        void reset (double phase = 0.0) noexcept { buf.reset(); p = phase - std::floor (phase); }
+        void reset (double phase = 0.0) noexcept
+        {
+            buf.reset();
+            p = phase - std::floor (phase);
+            off[0] = off[1] = 0.0;
+            restart[0] = restart[1] = false;
+        }
         void push (float x) noexcept { buf.push (x); }
 
         float process (float x, float ratio) noexcept
         {
             buf.push (x);
             const double r = ratio < kMinRatio ? kMinRatio : (ratio > kMaxRatio ? kMaxRatio : (double) ratio);
-            // Head delay d(p) = base + span * p with p rising 0 -> 1 over one grain (`grain` samples):
+            // Head delay d(p) = base + offset + span * p with p rising 0 -> 1 over one grain (`grain` samples):
             //   dd/dn = span / grain = 1 - r  -> the read pointer advances r samples per output sample.
-            // For r > 1 the delay falls from margin + grain (r - 1) to the margin; for r < 1 it rises.
-            const double base = kMargin + grain * (r > 1.0 ? r - 1.0 : 0.0);
+            // For r > 1 the delay falls by grain (r - 1) over the grain; for r < 1 it rises by grain (1 - r).
+            // `base` keeps every read (and the alignment window behind it) inside the written buffer.
+            const double base = kMargin + (double) win + grain * (r > 1.0 ? r - 1.0 : 0.0);
             const double span = grain * (1.0 - r);
             double p2 = p + 0.5;
             if (p2 >= 1.0) p2 -= 1.0;
-            const float y1 = buf.read (base + span * p);
-            const float y2 = buf.read (base + span * p2);
+            if (restart[0]) { off[0] = align (base + span * p, base + off[1] + span * p2, span); restart[0] = false; }
+            if (restart[1]) { off[1] = align (base + span * p2, base + off[0] + span * p, span); restart[1] = false; }
+            const float y1 = buf.read (base + off[0] + span * p);
+            const float y2 = buf.read (base + off[1] + span * p2);
             const float w1 = hann (p);       // head 2's window is 1 - w1 (see class comment)
+            const double pOld = p;
             p += inc;
-            if (p >= 1.0) p -= 1.0;
+            if (p >= 1.0) { p -= 1.0; restart[0] = true; }               // head 1 window reached 0
+            if (pOld < 0.5 && p >= 0.5) restart[1] = true;               // head 2 window reached 0
             return y2 + w1 * (y1 - y2);
         }
 
         double grainSamples() const noexcept { return grain; }
 
     private:
+        /** Offset o in [0, searchMax] (samples, further into the past) for a head starting at delay `startDelay`,
+            maximising sum x_other[m] x_new[m] / sqrt(sum x_new[m]^2) over a 5 ms window of the input that both
+            heads will read next. Coarse search on a ~24 kHz grid, then refined at full resolution. With r ~ 1
+            the splice drift |span| is tiny, so the range shrinks to it (ratio 1 stays perfectly transparent). */
+        double align (double startDelay, double otherDelay, double span) noexcept
+        {
+            const int range = std::min (searchMax, (int) std::abs (span));
+            if (range < step) return 0.0;
+            const int d0 = (int) std::lround (startDelay), dOther = (int) std::lround (otherDelay);
+            double refEnergy = 0.0;
+            for (int m = 0; m < win; ++m)
+            {
+                ref[(size_t) m] = buf.readInt (dOther - m);
+                refEnergy += (double) ref[(size_t) m] * ref[(size_t) m];
+            }
+            if (refEnergy < 1.0e-12) return 0.0;
+            auto score = [this, d0] (int o, int mStep)
+            {
+                double c = 0.0, e = 1.0e-12;
+                for (int m = 0; m < win; m += mStep)
+                {
+                    const float v = buf.readInt (d0 + o - m);
+                    c += (double) v * ref[(size_t) m];
+                    e += (double) v * v;
+                }
+                return c / std::sqrt (e);
+            };
+            int best = 0;
+            double bestScore = -1.0e30;
+            for (int o = 0; o <= range; o += step)
+            {
+                const double sc = score (o, step);
+                if (sc > bestScore) { bestScore = sc; best = o; }
+            }
+            const int lo = std::max (0, best - step + 1), hi = std::min (range, best + step - 1);
+            bestScore = -1.0e30;
+            int fine = best;
+            for (int o = lo; o <= hi; ++o)
+            {
+                const double sc = score (o, 1);
+                if (sc > bestScore) { bestScore = sc; fine = o; }
+            }
+            return (double) fine;
+        }
+
         static constexpr double kMargin = 3.0;
         /** sin^2(pi p) via Bhaskara's sine approximation: exactly 0 at p = 0, exactly 1 at p = 1/2, zero slope
             at the grain boundary; 0.16 % max error, harmless because the partner window is exactly 1 - w. */
@@ -131,7 +197,11 @@ public:
             return s * s;
         }
         FracDelay buf;
+        std::vector<float> ref;
         double grain = 3840.0, inc = 1.0 / 3840.0, p = 0.0;
+        double off[2] { 0.0, 0.0 };
+        bool restart[2] { false, false };
+        int searchMax = 576, win = 240, step = 2;
     };
 
     //==================================================================================================
@@ -169,6 +239,8 @@ public:
         cPitch = coef (0.08f);
         cosRef = std::cos (kTwoPi * std::min (kDampRefHz, 0.45f * sr) / sr);
         shAtk = std::exp (-1.0f / (0.002f * sr));
+        outAtk = std::exp (-1.0f / (0.005f * sr));
+        outRel = std::exp (-1.0f / (0.400f * sr));
         shRel = std::exp (-1.0f / (0.300f * sr));
         xfadeInc = 1.0f / std::max (1.0f, kPreXfadeSec * sr);
 
@@ -188,7 +260,7 @@ public:
         shiftL.reset (0.0); shiftR.reset (0.25);
         shLpL.reset(); shLpR.reset(); shHpL.reset(); shHpR.reset();
         shimRetL = shimRetR = 0.0f;
-        shEnv = 0.0f;
+        shEnv = outEnv = 0.0f;
         for (int i = 0; i < kLines; ++i)
         {
             lp[i] = 0.0f;
@@ -350,7 +422,7 @@ private:
             float b = 0.0f;
             if (hfExtra > 1.0e-5f)
             {
-                const float L = std::max (std::pow (10.0f, -0.6f * loopLen * hfExtra / (sr * T60)), kMinHfLoss);
+                const float L = std::max (std::pow (10.0f, -6.0f * loopLen * hfExtra / (sr * T60)), kMinHfLoss);
                 if (L < 0.9999999f)
                 {
                     const float A = (1.0f - L * cosRef) / (1.0f - L);
@@ -533,11 +605,16 @@ private:
             {
                 ratioCur += ratioInc;
                 shgCur += shgInc;
-                const float zl = shHpL.process (shiftL.process (sl, ratioCur)) * shgCur;
-                const float zr = shHpR.process (shiftR.process (sr2, ratioCur)) * shgCur;
+                // Loop-gain guard: the wet output's peak envelope (5 ms attack, 400 ms release) above
+                // kShimmerCeiling scales the feedback down, so even a near-unison interval at decay 20 s
+                // (loop gain > 1 at the tank's modes) settles at a sane level instead of howling up.
+                const float opk = std::max (std::abs (wl), std::abs (wr));
+                outEnv = sanitize (opk > outEnv ? opk + (outEnv - opk) * outAtk : opk + (outEnv - opk) * outRel);
+                const float guard = outEnv > kShimmerCeiling ? kShimmerCeiling / outEnv : 1.0f;
+                const float zl = shHpL.process (shiftL.process (sl, ratioCur)) * (shgCur * guard);
+                const float zr = shHpR.process (shiftR.process (sr2, ratioCur)) * (shgCur * guard);
                 // Soft limiter on the return: peak envelope (2 ms attack, 300 ms release) holds the return
-                // under kShimmerThreshold, a tanh-shaped clip catches attack overshoots. The loop gain can
-                // exceed 1 (shimmer 1, decay 20 s); this keeps it bounded at a musical level.
+                // under kShimmerThreshold, a tanh-shaped clip catches attack overshoots.
                 const float pk = std::max (std::abs (zl), std::abs (zr));
                 shEnv = sanitize (pk > shEnv ? pk + (shEnv - pk) * shAtk : pk + (shEnv - pk) * shRel);
                 const float lim = shEnv > kShimmerThreshold ? kShimmerThreshold / shEnv : 1.0f;
@@ -597,6 +674,7 @@ private:
     static constexpr float kShimmerFeedback = 0.6f;
     static constexpr float kShimmerThreshold = 0.25f;
     static constexpr float kShimmerClip = 0.6f;
+    static constexpr float kShimmerCeiling = 0.8f;    // wet peak level above which shimmer feedback backs off
     static constexpr float kPreXfadeSec = 0.04f;
 
     struct Smoothed
@@ -637,6 +715,7 @@ private:
     Biquad shLpL, shLpR, shHpL, shHpR;
     float shLpHz = 10000.0f;
     float shimRetL = 0.0f, shimRetR = 0.0f, shEnv = 0.0f, shAtk = 0.9f, shRel = 0.999f;
+    float outEnv = 0.0f, outAtk = 0.99f, outRel = 0.9999f;
     bool shimOn = false;
 
     float ogCur = 1, ogInc = 0, ogTgt = 1;

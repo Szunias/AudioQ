@@ -638,7 +638,7 @@ void HeaderBar::resized()
 
     // Left: preset browser, A|B + copy, undo / redo
     int x = separatorX + 12;
-    presetBox = { x, y, 228, ctrlH };
+    presetBox = { x, y, 216, ctrlH };
     auto box = presetBox;
     prevButton->setBounds (box.removeFromLeft (24));
     nextButton->setBounds (box.removeFromRight (24));
@@ -652,9 +652,9 @@ void HeaderBar::resized()
 
     // Right: bypass, latency, and the reference chip takes the room in between
     const int right = getWidth() - 12;
-    bypassButton->setBounds (right - 64, y, 64, ctrlH);
-    latency->setBounds (bypassButton->getX() - 12 - 112, y - 1, 112, ctrlH + 2);
-    refChip->setBounds (x, y, juce::jmax (0, latency->getX() - 14 - x), ctrlH);
+    bypassButton->setBounds (right - 58, y, 58, ctrlH);
+    latency->setBounds (bypassButton->getX() - 12 - 108, y - 1, 108, ctrlH + 2);
+    refChip->setBounds (x, y, juce::jmax (0, latency->getX() - 12 - x), ctrlH);
 }
 
 void HeaderBar::paint (juce::Graphics& g)
@@ -694,7 +694,7 @@ void HeaderBar::setTelemetry (const GoboTelemetry& t)
     const int scChannels = processor.getChannelCountOfBus (true, 1);
     juce::String mode;
     if (scChannels == 1)       mode = "Mono";
-    else if (scChannels >= 2)  mode = "Stereo" + rightArrow() + (t.refModeInEffect == 1 ? "Dual" : "Mono sum");
+    else if (scChannels >= 2)  mode = "Stereo" + rightArrow() + (t.refModeInEffect == 1 ? "Dual" : "Mono");
     else                       mode = t.refModeInEffect == 1 ? "Dual" : "Mono";
     refChip->update (t.refConnected, t.refActive, mode, t.refLevelDb,
                      refGateParam != nullptr ? refGateParam->getCurrentValueAsText() : juce::String());

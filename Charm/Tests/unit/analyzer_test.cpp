@@ -573,9 +573,61 @@ void dumpRow (const char* name, const Analyzer::Report& r)
 }
 } // namespace
 
+/** --stress: wide statistics over many seeds / tempi / conditions (informational, no pass/fail). */
+int stress()
+{
+    std::printf ("stress: tempo sweep 60..190 BPM x 4 styles\n");
+    int ex = 0, oc = 0, other = 0;
+    double confEx = 0, confOc = 0;
+    for (int bpm = 60; bpm <= 190; bpm += 5)
+        for (int style = 0; style < 4; ++style)
+        {
+            const auto r = analyseSignal (synth::drums (48000.0, bpm, 10.0, 3000u + (unsigned) (bpm * 7 + style), style), 48000.0);
+            const bool e = std::abs (r.bpm - bpm) <= 1.0f;
+            const bool o = ! e && (std::abs (r.bpm - 2 * bpm) <= 2.0f || std::abs (r.bpm - 0.5f * bpm) <= 1.0f);
+            ex += e; oc += o; other += ! e && ! o;
+            if (e) confEx += r.bpmConfidence; else if (o) confOc += r.bpmConfidence;
+            if (! e) std::printf ("    %3d BPM style %d -> %6.2f conf %.2f alt %.1f\n", bpm, style, r.bpm, r.bpmConfidence, r.bpmAlternative);
+        }
+    std::printf ("  exact %d, octave %d, other %d; mean conf exact %.2f, octave %.2f\n", ex, oc, other, ex ? confEx / ex : 0.0, oc ? confOc / oc : 0.0);
+
+    std::printf ("stress: classes, 24 seeds each, random conditions\n");
+    int conf[Analyzer::kNumClasses][Analyzer::kNumClasses] = {};
+    for (int cls = 0; cls < Analyzer::kNumClasses; ++cls)
+        for (int k = 0; k < 24; ++k)
+        {
+            const unsigned seed = 70000u + (unsigned) (cls * 1009 + k * 13);
+            synth::Rand rr (seed);
+            const int cnd = rr.pick (7);
+            const double sr = cnd == 5 ? 44100.0 : cnd == 6 ? 96000.0 : 48000.0;
+            Vec x = synth::make (cls, sr, 9.0, seed);
+            if (cnd == 1) synth::addNoise (x, -30.0f, seed);
+            if (cnd == 2) synth::addNoise (x, -20.0f, seed);
+            if (cnd == 3) synth::addRoom (x, sr, rr.uni (0.5f, 1.8f), rr.uni (-12.0f, -4.0f));
+            if (cnd == 4) synth::scale (x, rr.uni (0.1f, 3.0f));
+            const auto r = analyseSignal (x, sr);
+            conf[cls][r.sourceClass]++;
+            if (r.sourceClass != cls) std::printf ("    miss %s (cond %d, seed %u) -> %s %.2f\n", Analyzer::className (cls), cnd, seed, Analyzer::className (r.sourceClass), r.classConfidence);
+        }
+    int ok = 0;
+    for (int t = 0; t < Analyzer::kNumClasses; ++t)
+    {
+        std::printf ("    %-12.12s", Analyzer::className (t));
+        for (int c = 0; c < Analyzer::kNumClasses; ++c) std::printf (" %4d", conf[t][c]);
+        std::printf ("\n");
+        ok += conf[t][t];
+    }
+    std::printf ("  accuracy %d / %d\n", ok, 24 * Analyzer::kNumClasses);
+    return 0;
+}
+
 int main (int argc, char** argv)
 {
-    for (int i = 1; i < argc; ++i) if (std::strcmp (argv[i], "--dump") == 0) gDump = true;
+    for (int i = 1; i < argc; ++i)
+    {
+        if (std::strcmp (argv[i], "--dump") == 0) gDump = true;
+        if (std::strcmp (argv[i], "--stress") == 0) return stress();
+    }
     std::printf ("Analyzer (Listen assistant)\n");
 
     // -------------------------------------------------------------- decimator / basic measurements

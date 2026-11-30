@@ -14,14 +14,18 @@
     1/51 s of audio (the plot is 512 px wide at 1x):
       - y: the engine's ERB bands, low at the bottom;
       - amber intensity: modelled bleed level in the input, -80 .. -20 dBFS;
-      - cyan 1 px outline: where the bleed still leaks at the output (> -60 dBFS);
+      - cyan 1 px outline: where the bleed still leaks at the output (> -60 dBFS). Bands the
+        wanted source dominates are excluded (the output level there is the source, not the
+        leak), and a 40 dB/s release joins transient leaks into readable regions;
       - a 6 px lane below: the engine state (learning amber, tracking cyan 50 %,
         hold cyan, local source grey, guard warn, listening / no reference dark).
 
     pushFrame() is called on the message thread (~30 Hz). It advances by the audio time
     that actually elapsed (frameCounter steps x 2 hops) and stores the new columns in a
     ring history. paint() renders only the columns that arrived since the last paint
-    into a ring-buffered juce::Image at the physical pixel scale and blits it in two parts.
+    into a ring-buffered juce::Image at the physical pixel scale, then blits its two parts
+    (oldest..end, start..newest) into a contiguous strip that is drawn in one call, so no
+    seam shows at fractional UI scales.
 
     Click (or Space / Return when focused) toggles freeze. While frozen, the view keeps
     showing a snapshot of the moment it froze (new frames are still recorded and appear
@@ -66,7 +70,9 @@ private:
         unsigned serial = 0;                    // changes whenever the history is cleared
         juce::int64 total = 0;                  // columns written since the last clear
         std::array<float, kMaxBands> bandHz {};
-        std::vector<float> bleed, residual;     // slot-major, kMaxBands floats per slot (dBFS)
+        std::vector<float> bleed, residual;     // slot-major, kMaxBands per slot: dBFS as published
+        std::vector<float> leak;                // leak envelope that drives the outline (dBFS)
+        std::vector<uint8_t> dominant;          // 1 where the wanted source dominates the band
         std::vector<uint8_t> state;             // GoboTelemetry::State per slot
 
         int  slotOf (juce::int64 c) const noexcept   { return (int) (c % columns); }
@@ -74,6 +80,8 @@ private:
         juce::int64 oldest() const noexcept          { return total - columns; }
         const float* bleedAt (int slot) const noexcept    { return bleed.data() + (size_t) slot * kMaxBands; }
         const float* residualAt (int slot) const noexcept { return residual.data() + (size_t) slot * kMaxBands; }
+        const float* leakAt (int slot) const noexcept     { return leak.data() + (size_t) slot * kMaxBands; }
+        const uint8_t* dominantAt (int slot) const noexcept { return dominant.data() + (size_t) slot * kMaxBands; }
     };
 
     const History& shown() const noexcept { return frozen ? frozenHistory : live; }
@@ -86,6 +94,7 @@ private:
 
     // heatmap image (ring buffer, rendered lazily in paint)
     void updateHeatmap (float scale, const History& h);
+    void updateStrip (const History& h);
     void mapRows (const History& h, int rows);
     void renderColumn (juce::Image::BitmapData& data, int x, const History& h, juce::int64 column);
     void computeLeak (const History& h, juce::int64 column, std::vector<uint8_t>& out) const;
@@ -111,7 +120,8 @@ private:
     unsigned serialCounter = 0;
     unsigned lastFrameCounter = 0;
     double columnCarry = 0.0;                   // fractional columns not yet written
-    std::array<float, kMaxBands> inBleed {}, inResidual {};
+    std::array<float, kMaxBands> inBleed {}, inResidual {}, inLeak {}, leakEnvelope {};
+    std::array<uint8_t, kMaxBands> inDominant {};
 
     juce::Rectangle<int>   plotArea, laneArea;
     juce::Rectangle<float> plot, lane;
@@ -121,8 +131,10 @@ private:
     float backgroundScale = 0.0f;
     unsigned backgroundSerial = 0;
 
-    // ring image: one column per history slot, one row per physical pixel of the plot height
-    juce::Image heatmap;
+    // ring image: one column per history slot, one row per physical pixel of the plot height;
+    // strip: the same columns in time order (oldest at the left), rebuilt when the ring changes
+    juce::Image heatmap, strip;
+    bool stripDirty = true;
     float heatmapScale = 0.0f;
     unsigned heatmapSerial = 0;
     juce::int64 renderedTotal = -1;            // history.total the image reflects (-1: needs a full render)

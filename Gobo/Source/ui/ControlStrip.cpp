@@ -55,6 +55,18 @@ ControlStrip::ControlStrip (GoboAudioProcessor& p)
       listen     (state, ids::listen, listenLabels(),
                   "What you hear: the cleaned Output, only what is Removed, the Model of the bleed, or the latency-matched Input.")
 {
+    // Reduction runs from 0 dB down to Full (-60 dB). Show it the way it is felt: more
+    // reduction turns further clockwise with a longer amber arc, so "Full" ends the arc.
+    // Only the slider's own mapping is mirrored; the attachment still exchanges plain dB.
+    if (auto* param = state.getParameter (ids::reduction))
+    {
+        const auto range = param->getNormalisableRange();
+        reduction.getSlider().setNormalisableRange ({ (double) range.start, (double) range.end,
+            [range] (double, double, double proportion) { return (double) range.convertFrom0to1 ((float) (1.0 - proportion)); },
+            [range] (double, double, double value)      { return 1.0 - (double) range.convertTo0to1 ((float) value); },
+            [range] (double, double, double value)      { return (double) range.snapToLegalValue ((float) value); } });
+    }
+
     reductionValue = state.getRawParameterValue (ids::reduction);
     residualValue  = state.getRawParameterValue (ids::residual);
     sourceValue    = state.getRawParameterValue (ids::sourceType);

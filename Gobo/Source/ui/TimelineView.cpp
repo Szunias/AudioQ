@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace
 {
@@ -14,6 +15,7 @@ namespace
     constexpr float kBleedFloorDb   = -80.0f;       // amber intensity spans -80 .. -20 dBFS
     constexpr float kBleedTopDb     = -20.0f;
     constexpr float kLeakDb         = -60.0f;       // output residual above this is "still leaking"
+    constexpr float kLeakReleaseDbPerSec = 40.0f;   // joins transient leaks into readable regions
     constexpr float kRampGamma      = 1.2f;         // keeps the bleed noise floor calm
     constexpr float kSilentDb       = -200.0f;      // stored for silence and invalid input
     constexpr float kMaxDb          = 40.0f;
@@ -153,19 +155,34 @@ void TimelineView::clearHistory (History& h, int columns)
     h.columns = juce::jmax (0, columns);
     h.total = 0;
     h.serial = ++serialCounter;
-    h.bleed.assign ((size_t) h.columns * (size_t) kMaxBands, kSilentDb);
-    h.residual.assign ((size_t) h.columns * (size_t) kMaxBands, kSilentDb);
+    const auto values = (size_t) h.columns * (size_t) kMaxBands;
+    h.bleed.assign (values, kSilentDb);
+    h.residual.assign (values, kSilentDb);
+    h.leak.assign (values, kSilentDb);
+    h.dominant.assign (values, 0);
     h.state.assign ((size_t) h.columns, (uint8_t) State::noReference);
+
+    if (&h == &live)
+        leakEnvelope.fill (kSilentDb);
 }
 
 void TimelineView::writeColumns (int count, uint8_t columnState)
 {
+    const float release = kLeakReleaseDbPerSec * (float) kSpanSeconds / (float) live.columns;   // dB per column
+
     for (int i = 0; i < count; ++i)
     {
-        const auto offset = (std::ptrdiff_t) live.slotOf (live.total) * kMaxBands;
+        // Leak envelope: instant attack, linear release in dB
+        for (size_t b = 0; b < leakEnvelope.size(); ++b)
+            leakEnvelope[b] = juce::jmax (inLeak[b], juce::jmax (kSilentDb, leakEnvelope[b] - release));
+
+        const int slot = live.slotOf (live.total);
+        const auto offset = (std::ptrdiff_t) slot * kMaxBands;
         std::copy (inBleed.begin(), inBleed.end(), live.bleed.begin() + offset);
         std::copy (inResidual.begin(), inResidual.end(), live.residual.begin() + offset);
-        live.state[(size_t) live.slotOf (live.total)] = columnState;
+        std::copy (leakEnvelope.begin(), leakEnvelope.end(), live.leak.begin() + offset);
+        std::copy (inDominant.begin(), inDominant.end(), live.dominant.begin() + offset);
+        live.state[(size_t) slot] = columnState;
         ++live.total;
     }
 }
@@ -214,11 +231,15 @@ void TimelineView::pushFrame (const GoboTelemetry& t)
     const int count = overflow ? live.columns : (int) columnCarry;
     columnCarry = overflow ? 0.0 : columnCarry - (double) count;
 
+    // The published output level includes the wanted source: where that source dominates a band,
+    // the level says nothing about leaking bleed, so it does not feed the outline there
     for (size_t b = 0; b < (size_t) kMaxBands; ++b)
     {
         const bool used = b < (size_t) nb;
         inBleed[b]    = used ? sanitiseDb (t.bleedDb[b]) : kSilentDb;
         inResidual[b] = used ? sanitiseDb (t.residualOutDb[b]) : kSilentDb;
+        inDominant[b] = used && t.localDominant[b] != 0 ? 1 : 0;
+        inLeak[b]     = inDominant[b] != 0 ? kSilentDb : inResidual[b];
     }
 
     writeColumns (count, (uint8_t) juce::jlimit (0, kNumStates - 1, (int) t.state));
@@ -337,6 +358,8 @@ juce::String TimelineView::describeColumn (const History& h, juce::int64 column,
 
         if (bleed <= kReadoutFloorDb)
             s << "no bleed";
+        else if (h.dominantAt (slot)[b] != 0)
+            s << "bleed " << formatLevel (bleed) << " dBFS" << separator() << "source dominant";
         else
             s << "bleed " << formatLevel (bleed) << arrow() << formatLevel (h.residualAt (slot)[b]) << " dBFS";
     }
@@ -464,9 +487,9 @@ void TimelineView::computeLeak (const History& h, juce::int64 column, std::vecto
         return;
     }
 
-    const float* residualBands = h.residualAt (h.slotOf (column));
+    const float* leakBands = h.leakAt (h.slotOf (column));
     for (size_t r = 0; r < out.size(); ++r)
-        out[r] = sampleRow (residualBands, (int) r) > kLeakDb ? 1 : 0;
+        out[r] = sampleRow (leakBands, (int) r) > kLeakDb ? 1 : 0;
 }
 
 bool TimelineView::isLeakEdge (int row) const noexcept
@@ -532,7 +555,10 @@ void TimelineView::updateHeatmap (float scale, const History& h)
     const bool newImage = heatmap.isNull() || heatmap.getWidth() != cols || heatmap.getHeight() != rows;
 
     if (newImage)
+    {
         heatmap = juce::Image (juce::Image::ARGB, cols, rows, false, juce::SoftwareImageType());
+        strip   = juce::Image (juce::Image::ARGB, cols, rows, false, juce::SoftwareImageType());
+    }
 
     if (newImage || heatmapSerial != h.serial || ! juce::approximatelyEqual (heatmapScale, scale))
     {
@@ -563,6 +589,32 @@ void TimelineView::updateHeatmap (float scale, const History& h)
     }
 
     renderedTotal = h.total;
+    stripDirty = true;
+}
+
+void TimelineView::updateStrip (const History& h)
+{
+    if (! stripDirty || heatmap.isNull() || strip.isNull())
+        return;
+
+    // Two-part blit: ring slots [start, cols) are the oldest columns, [0, start) the newest
+    const int cols = heatmap.getWidth(), rows = heatmap.getHeight();
+    const int start = ringX (h.total, cols);
+    const auto older = (size_t) (cols - start) * sizeof (juce::PixelARGB);
+    const auto newer = (size_t) start * sizeof (juce::PixelARGB);
+
+    const juce::Image::BitmapData src (heatmap, juce::Image::BitmapData::readOnly);
+    juce::Image::BitmapData dst (strip, juce::Image::BitmapData::writeOnly);
+    jassert (src.pixelStride == (int) sizeof (juce::PixelARGB) && dst.pixelStride == (int) sizeof (juce::PixelARGB));
+
+    for (int r = 0; r < rows; ++r)
+    {
+        auto* out = dst.getLinePointer (r);
+        std::memcpy (out, src.getPixelPointer (start, r), older);
+        std::memcpy (out + older, src.getLinePointer (r), newer);
+    }
+
+    stripDirty = false;
 }
 
 //==============================================================================
@@ -652,23 +704,16 @@ void TimelineView::renderBackground (juce::Graphics& g, float scale, const Histo
 
 void TimelineView::drawHeatmap (juce::Graphics& g, const History& h, float scale) const
 {
-    if (heatmap.isNull() || h.columns != heatmap.getWidth())
+    if (strip.isNull() || h.columns != strip.getWidth())
         return;
-
-    const int cols = heatmap.getWidth(), rows = heatmap.getHeight();
-    const int start = ringX (h.total, cols);   // slot of the oldest column shown
-    const int leftWidth = cols - start;
-    const int x = plotArea.getX(), y = plotArea.getY(), height = plotArea.getHeight();
 
     juce::Graphics::ScopedSaveState state (g);
 
     // Whole-number scales keep columns crisp; fractional ones interpolate so scrolling does not shimmer
     const bool wholeScale = std::abs (scale - std::round (scale)) < 0.01f;
     g.setImageResamplingQuality (wholeScale ? juce::Graphics::lowResamplingQuality : juce::Graphics::mediumResamplingQuality);
-
-    g.drawImage (heatmap, x, y, leftWidth, height, start, 0, leftWidth, rows);
-    if (start > 0)
-        g.drawImage (heatmap, x + leftWidth, y, start, height, 0, 0, start, rows);
+    g.drawImage (strip, plotArea.getX(), plotArea.getY(), plotArea.getWidth(), plotArea.getHeight(),
+                 0, 0, strip.getWidth(), strip.getHeight());
 }
 
 void TimelineView::drawStateLane (juce::Graphics& g, const History& h) const
@@ -777,6 +822,7 @@ void TimelineView::paint (juce::Graphics& g)
                                                                       (float) getHeight() / (float) background.getHeight()));
 
     updateHeatmap (scale, hist);
+    updateStrip (hist);
     drawHeatmap (g, hist, scale);
     drawStateLane (g, hist);
 

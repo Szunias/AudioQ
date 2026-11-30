@@ -567,6 +567,16 @@ int main()
         CHECK (bitExact (r1.L, r2.L) && bitExact (r1.R, r2.R), "reset() -> identical to a freshly prepared instance", "");
     }
 
+    // ------------------------------------------------------------------ 9b. denormals: a silent tail costs no more than audio
+    {
+        Motion m; m.prepare (sr, 512); m.setParams (depths (1, 1, 1, 1, 0.5f)); m.reset();
+        const Vec nL = noise (sr, 1.0, 0.3f, 3), nR = noise (sr, 1.0, 0.3f, 4);
+        const double tSig = timeIt ([&] { run (m, nL, nR, sr, 512); });
+        const Vec z ((size_t) (10.0 * sr), 0.0f);
+        const double tSil = timeIt ([&] { run (m, z, z, sr, 512); }) / 10.0;
+        CHECK (tSil < 3.0 * tSig, "silent tail after audio: no denormal slowdown", "%.2f ms/s silence vs %.2f ms/s audio", 1e3 * tSil, 1e3 * tSig);
+    }
+
     // ------------------------------------------------------------------ 10. CPU
     {
         Motion m; m.prepare (sr, 512); m.setParams (depths (1, 1, 1, 1, 0.5f, 0.5f)); m.reset();

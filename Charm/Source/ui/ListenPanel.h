@@ -1,0 +1,62 @@
+#pragma once
+
+#include "../PluginProcessor.h"
+#include <memory>
+
+/**
+    The Listen assistant panel (200 x 420 design units).
+
+    "LISTEN" title, a one-line explainer and a large round Listen button (waveform glyph) whose look
+    follows CharmAudioProcessor::getListenState():
+        idle       calm, slowly breathing ring - click to start
+        listening  rotating progress ring (getListenProgress()), pulsing glow, "Listening..." - click cancels
+        done       result card: source class + confidence, tempo (when reliable), brightness and the
+                   plain-language explanation; "Listen again" and "Undo" (undoes the Listen step only)
+        failed     the processor's message, "Listen again"
+*/
+class ListenPanel : public juce::Component
+{
+public:
+    explicit ListenPanel (CharmAudioProcessor&);
+    ~ListenPanel() override;
+
+    /** Called by the editor at 60 Hz: polls the Listen state and animates. */
+    void refresh();
+    void setAccent (juce::Colour);
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+private:
+    class ListenButton;
+    class TextPill;
+    using State = CharmAudioProcessor::ListenState;
+
+    void stateChanged();
+    void pollMessage();
+    void rebuildMessageLayout();
+    void updateUndoButton();
+    void listenClicked();
+    void undoClicked();
+
+    void paintGuide (juce::Graphics&, juce::Rectangle<float>);
+    void paintListening (juce::Graphics&, juce::Rectangle<float>);
+    void paintResult (juce::Graphics&, juce::Rectangle<float>);
+    void paintFailed (juce::Graphics&, juce::Rectangle<float>);
+
+    CharmAudioProcessor& proc;
+    std::unique_ptr<ListenButton> listenButton;
+    std::unique_ptr<TextPill> againButton, undoButton;
+
+    State state = State::idle;
+    float progressShown = 0.0f;
+    charm::Analyzer::Report report {};
+    juce::String message, classText, tempoText, brightnessText, hintText, progressText;
+    juce::TextLayout messageLayout;
+    juce::Rectangle<float> cardArea, progressArea, hintArea;
+    juce::Colour accent { 0xffffb547 };
+    bool undoShowsRedo = false;
+    int pollCounter = 0;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ListenPanel)
+};
