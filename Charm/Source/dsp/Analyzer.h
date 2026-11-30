@@ -137,6 +137,9 @@ public:
         float presenceTransientsPerSecond = 0;  ///< bursts in the 2.4..5 kHz band re that band's own recent floor, per second
         float topOnlyTransientsPerSecond = 0;   ///< those with no rise below 1.2 kHz (hats, shakers, cymbals, sibilants)
         float midOnlyOnsetsPerSecond = 0;       ///< 300 Hz..2.4 kHz onsets with no rise below 250 Hz (notes above the bass register)
+        // register descriptors (round 4): is anything sounding above the bass register besides percussion?
+        float midShareDb = -60;          ///< 300 Hz..2.4 kHz share of the total energy (dB)
+        float midSustain = 0;            ///< share of frames with the 300 Hz..2.4 kHz band within 12 dB of its own p90 (struck ~0.15..0.5, sustained ~0.6..1)
     };
 
     struct Report
@@ -267,6 +270,7 @@ public:
         frameLmFlux.assign ((size_t) maxFrames, 0.0f);
         frameLoFlux.assign ((size_t) maxFrames, 0.0f);
         frameMidFlux.assign ((size_t) maxFrames, 0.0f);
+        frameMid.assign ((size_t) maxFrames, 0.0f);
         framePrFlat.assign ((size_t) maxFrames, 0.0f);
         flux.assign ((size_t) maxFrames, 0.0f);
         novelty.assign ((size_t) maxFrames, 0.0f);
@@ -464,6 +468,10 @@ public:
                 for (int k = kPr0; k <= kFlat1; ++k) pl += std::log (power[(size_t) k] + fp);
                 framePr[(size_t) t] = (float) pe;
                 framePrFlat[(size_t) t] = (float) std::min (1.0, std::exp (pl / np) / (pe / np + fp));
+                // the register above the bass and below the presence band, 300 Hz .. 2.4 kHz (the register descriptors)
+                double me = 0;
+                for (int k = kMid0; k < kPr0; ++k) me += power[(size_t) k];
+                frameMid[(size_t) t] = (float) me;
             }
             cNum += num; cDen += e; lowE += lowe;
 
@@ -520,6 +528,24 @@ public:
                 fsum += wt * frameFlat[(size_t) t]; wsum += wt;
             }
             ft.flatness = (float) (wsum > 0 ? fsum / wsum : 0.0);
+        }
+        {
+            // register descriptors: the 300 Hz .. 2.4 kHz share of the energy, and how much of the time that band sounds
+            // (frames within 12 dB of its own p90, i.e. relative to itself: level and balance independent). Notes, chords,
+            // voices and pads sustain there (0.6 .. 1); a kick's harmonics, hat leakage, snares and toms are struck and
+            // decay (0.15 .. 0.5). Stationary noise or reverb in the band only raise it (towards "sustained").
+            double sm = 0, mm = 0;
+            for (int t = 0; t < F; ++t) { sm += frameMid[(size_t) t]; mm = std::max (mm, (double) frameMid[(size_t) t]); }
+            ft.midShareDb = (float) std::max (-60.0, 10.0 * std::log10 ((sm + 1e-30) / (cDen + 1e-30)));
+            if (ft.midShareDb > -59.0f && mm > 0)
+            {
+                const double fl = mm * 1.0e-8;   // -80 dB re the band's loudest frame
+                for (int t = 0; t < F; ++t) scratch[(size_t) t] = (float) (10.0 * std::log10 (frameMid[(size_t) t] + fl));
+                const float p90 = percentile (scratch.data(), F, 0.9f);
+                int on = 0;
+                for (int t = 0; t < F; ++t) on += 10.0 * std::log10 (frameMid[(size_t) t] + fl) >= p90 - 12.0 ? 1 : 0;
+                ft.midSustain = (float) on / (float) F;
+            }
         }
         shapeFeatures (F, eRef, len, ft);
 
@@ -1124,7 +1150,7 @@ private:
     std::vector<float> xbuf, fbuf, fbufHi, power, win, winAcf, bandHist;
     std::vector<double> bandAcc;
     std::vector<int> bandEdges, onsets;
-    std::vector<float> frameLow, frameUp, frameUpFlat, frameSub, framePr, framePrFlat, frameLmFlux, frameLoFlux, frameMidFlux;
+    std::vector<float> frameLow, frameUp, frameUpFlat, frameSub, framePr, framePrFlat, frameLmFlux, frameLoFlux, frameMidFlux, frameMid;
     std::vector<float> frameE, frameFlat, flux, novelty, blockE, scratch, acf, pitchSal, pitchHz;
     std::unique_ptr<RealFFT> fft, fft2;
     float tempoSalience = 0;
@@ -1212,21 +1238,39 @@ inline void Analyzer::classify (Report& r) const noexcept
 
     float v[kNumFeatures];
     featureVector (r, v);
+    const Features& f = r.features;
+    auto ramp = [] (float x, float a, float b) { return clampf ((x - a) / (b - a), 0.0f, 1.0f); };
+    // Round 4: a descriptor of a band that carries (almost) nothing measures leakage and rounding, not the source - a
+    // pure or lightly driven sub-bass has no top, and its "upper flatness" or "upper harmonicity" are noise. Such a
+    // descriptor counts for no class (weight 0): upHarm and cohere when less than -45 .. -35 dB of the energy is above
+    // 250 Hz, topNz, comod and bursts when the 1.2 .. 4.5 kHz band holds less than -55 .. -45 dB. The atypicality and the
+    // "unlike any source" level are taken over the features that do count.
+    float wt[kNumFeatures];
+    for (int k = 0; k < kNumFeatures; ++k) wt[k] = 1.0f;
+    const float aboveLowDb = 10.0f * std::log10 (std::max (1.0e-7f, 1.0f - f.lowRatio));
+    const float hiPresent = ramp (aboveLowDb, -45.0f, -35.0f), upPresent = ramp (f.upperShareDb, -55.0f, -45.0f);
+    wt[10] = wt[16] = hiPresent;
+    wt[11] = wt[12] = wt[15] = upPresent;
+    float nEff = 0;
+    for (int k = 0; k < kNumFeatures; ++k) nEff += wt[k];
     float d2[kNumProtos];
     float best = 1e30f;
     for (int c = 0; c < kNumProtos; ++c)
     {
         float s = 0;
-        for (int f = 0; f < kNumFeatures; ++f)
+        for (int k = 0; k < kNumFeatures; ++k)
         {
-            const float z = (v[f] - mu[c][f]) / sd[c][f];
-            s += std::min (z * z, kCap);
+            const float z = (v[k] - mu[c][k]) / sd[c][k];
+            s += wt[k] * std::min (z * z, kCap);
         }
         // defining properties of the two playing-style prototypes are not capped: a lead line is above the bass
         // register and starts its notes at once (pluck, pick or synth envelope), percussive keys start at once
         auto over = [] (float x, float lim, float tol) { return x > lim ? ((x - lim) / tol) * ((x - lim) / tol) : 0.0f; };
         if (c == 7) s += over (v[2], 0.25f, 0.08f) + over (0.55f - v[8], 0.0f, 0.05f);
         if (c == 6) s += over (0.50f - v[8], 0.0f, 0.10f) + over (v[3], 0.375f, 0.10f);   // ... and play chords, not a busy line (> 3 onsets / s)
+        // round 4: nor is a voice's register: no voice has half of its energy below 250 Hz (<= 0.30 on all the test
+        // material, plosives and rumble included); a capped z-score let a sub-bass sit as near the voice as the bass
+        if (c == 0) s += over (v[2], 0.45f, 0.10f);
         d2[c] = s;
         best = std::min (best, s);
     }
@@ -1245,14 +1289,14 @@ inline void Analyzer::classify (Report& r) const noexcept
         for (int c = 0; c < kNumClasses; ++c) p[c] = std::max (p[c], share[j][c] * lj);
     }
     const float pianoLike = keysLow * std::exp (-0.5f * (d2[6] - best) / kTemperature);   // the percussive-keys share of p[kKeysPad]
-    r.atypicality = best / (float) kNumFeatures;
+    r.atypicality = best / nEff;
 
     // An implicit "unlike any known source" outcome at a mean squared z-score of 2.6 keeps its share of the
     // normalisation: material far from every prototype (white noise, a sine) cannot reach kSureEnough, and the
     // confidence falls where the evidence says the nearest prototype stops being trustworthy (on the unit, held-out
     // and stress material, the best guess at atypicality < 1.75 is acceptable for 660 of 666 items, at 2.0 .. 2.6
     // for only 8 of 13).
-    static constexpr float kUnknownD2 = 2.6f * (float) kNumFeatures;
+    const float kUnknownD2 = 2.6f * nEff;
     float sum = std::exp (-0.5f * (kUnknownD2 - best) / kTemperature);
     for (int c = 0; c < kNumClasses; ++c) sum += p[c];
 
@@ -1306,9 +1350,22 @@ inline void Analyzer::classify (Report& r) const noexcept
     //      vocal          an instant attack (attack steepness 0.55 .. 0.75; voices <= 0.45 on all the test material:
     //                     the vocal folds take several periods to speak, consonants included; plucks, picks, hammers
     //                     and synth envelopes 0.6 .. 0.9) rules the voice out - the driven blues lead of round 2
+    //    Round 4 adds one rule from the register above the bass (after the round-3 verifier's summary: kick + hats loops
+    //    with metallic hats and a long, driven 808 called "full mix" at 0.76 .. 0.78 - nearest the mix prototype, because
+    //    the kick narrows the long-term spectrum and tonal hats look like a polyphonic top):
+    //      full mix -> drums  nothing above the bass register but percussion: regular hits up top that start nothing
+    //                     below 1.2 kHz (top-only transients >= 1 .. 2 /s), no notes starting above the bass register
+    //                     (mid-only onsets <= 0.2 .. 0.6 /s), a 300 Hz .. 2.4 kHz band that is struck, not sustained (mid
+    //                     sustain <= 0.55 .. 0.80: kick harmonics, snares, toms and hat leakage decay; voices, chords, pads,
+    //                     guitars and bass lines sustain there) and that holds no large part of the energy (<= -10 .. -5 dB,
+    //                     where every voice, guitar and keyboard sits). A mix is drums plus music; without the music it is a
+    //                     drum loop. On the test material: kick-based loops 0.14 .. 0.5 sustain at -15 .. -35 dB, mixes
+    //                     >= 0.6 sustain or >= -2 dB (a voice-forward mix with pauses), and noise, reverb or a limiter only
+    //                     raise the sustain, so they can only keep the rule from firing.
+    //    The descriptors of an (almost) empty band are not evidence either: the upper flatness counts as 0 (no noise-like
+    //    top) when the 1.2 .. 4.5 kHz band is missing (see the feature weights above).
     //    a .. b denotes a linear ramp from no evidence at a to full evidence at b.
-    const Features& f = r.features;
-    auto ramp = [] (float x, float a, float b) { return clampf ((x - a) / (b - a), 0.0f, 1.0f); };
+    const float upperFlat = f.upperFlatness * upPresent;   // a missing band is no noise-like top
     const float oneSource = ramp (f.upperCoherence / std::max (0.05f, f.upperHarmonicity), 0.60f, 0.85f);
     const float noisyTop = ramp (0.55f - f.upperHarmonicity, 0.0f, 0.15f);
     const float subBass = ramp (f.subBassDb, -24.0f, -18.0f);
@@ -1320,7 +1377,7 @@ inline void Analyzer::classify (Report& r) const noexcept
     const float dense = ramp (f.spectralExtent, 1.65f, 1.72f)
                       * std::max ({ ramp (0.52f - f.upperHarmonicity, 0.0f, 0.04f),
                                     ramp (0.77f - f.upperHarmonicity, 0.0f, 0.03f) * ramp (0.67f - f.bandComodulation, 0.0f, 0.04f) * (1.0f - oneSource),
-                                    ramp (f.noiseBurstsPerSecond, 1.8f, 2.2f) * ramp (f.upperFlatness, 0.33f, 0.37f) });
+                                    ramp (f.noiseBurstsPerSecond, 1.8f, 2.2f) * ramp (upperFlat, 0.33f, 0.37f) });
     auto moveShare = [&p] (int from, float evidence, int to, float shareToFirst, int toRest)
     {
         const float m = p[from] * clampf (evidence, 0.0f, 1.0f);
@@ -1330,7 +1387,7 @@ inline void Analyzer::classify (Report& r) const noexcept
     };
     // percussion up top: presence-band bursts with no rise below 1.2 kHz (hats, shakers, cymbals), or a noise-like
     // top (flatness) that keeps bursting (not stationary hiss). No bass, keys or guitar makes either.
-    const float noiseTop = ramp (f.upperFlatness, 0.28f, 0.40f);
+    const float noiseTop = ramp (upperFlat, 0.28f, 0.40f);
     const float kitTop = std::max (ramp (f.topOnlyTransientsPerSecond, 0.3f, 0.8f), noiseTop * ramp (f.presenceTransientsPerSecond, 1.0f, 2.0f));
     moveShare (kVocal, std::max (subBass, foreignLow), kFullMix, 1.0f, kFullMix);
     moveShare (kGuitar, subBass, kBass, oneSource, kFullMix);   // (not kitTop: a saturated guitar's pick attacks are top-only bursts)
@@ -1346,13 +1403,18 @@ inline void Analyzer::classify (Report& r) const noexcept
     // together are still evidence): a few top-only bursts, a few notes starting above the bass register, a top that
     // is partly noise and keeps bursting
     const float traces = 1.0f - (1.0f - ramp (f.topOnlyTransientsPerSecond, 0.15f, 0.8f)) * (1.0f - ramp (f.midOnlyOnsetsPerSecond, 0.15f, 0.9f))
-                              * (1.0f - ramp (f.upperFlatness, 0.12f, 0.40f) * ramp (f.presenceTransientsPerSecond, 1.0f, 2.5f));
+                              * (1.0f - ramp (upperFlat, 0.12f, 0.40f) * ramp (f.presenceTransientsPerSecond, 1.0f, 2.5f));
     moveShare (kBass, std::max ({ independentTop, foreignTop, kitTop }), kDrums, std::max (noisyTop, noiseTop), kFullMix);
     p[kBass] *= 1.0f - traces;   // faint traces only make the answer less certain: they are no evidence for another class
     // notes, chords or syllables that start above the bass register while nothing starts below 250 Hz: a piano's
     // right hand, a guitar, a voice over the bass - not a bass line, whose every note starts in its own register
     const float upperNotes = ramp (f.midOnlyOnsetsPerSecond, 0.3f, 0.9f);
     moveShare (kBass, upperNotes, kFullMix, 1.0f, kFullMix);
+    // nothing but percussion above the bass register: the full-mix share (the mix prototype's, and whatever the rules
+    // above moved there) is a drum loop's
+    const float percussionOnly = ramp (f.topOnlyTransientsPerSecond, 1.0f, 2.0f) * (1.0f - ramp (f.midOnlyOnsetsPerSecond, 0.2f, 0.6f))
+                               * (1.0f - ramp (f.midSustain, 0.55f, 0.80f)) * (1.0f - ramp (f.midShareDb, -10.0f, -5.0f));
+    moveShare (kFullMix, percussionOnly, kDrums, 1.0f, kDrums);
     p[kVocal] *= 1.0f - std::max ({ dense, ramp (6.5f - r.crestDb, 0.0f, 2.5f), ramp (f.attackSteepness, 0.55f, 0.75f) });
     p[kBass] *= 1.0f - std::max (dense, ramp (0.25f - f.lowRatio, 0.0f, 0.12f));
     const float layered[kNumClasses] = { std::max (subBass, foreignLow), 0.0f, std::max ({ independentTop, foreignTop, kitTop, traces, upperNotes }), std::max (subBassStrong, kitTop),

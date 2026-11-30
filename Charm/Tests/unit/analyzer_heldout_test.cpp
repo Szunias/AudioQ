@@ -1909,6 +1909,270 @@ inline Vec synthLead (double sr, double bpm, double seconds, uint64_t seed, int 
 }
 } // namespace r3
 
+// ------------------------------------------------------------------------------------------- round-4 family
+// r4:: written for round 4 (after the round-3 verifier's summary: kick + hats loops without snare or clap called "full
+// mix" at 0.76 .. 0.78, a trap kit with very long 808s and tribal toms + shaker unsure, sub-bass glides unsure), with
+// its own synthesis again: a phase-accumulator kick with a two-stage pitch envelope into a tanh or a sine wavefolder
+// (909-like, or a long tuned 808 through a distortion), FM and ring-modulated metal hats (tonal and quasi-periodic, which
+// the noise-based hats of the other families are not), a granular shaker, two-pole resonator toms with a falling centre,
+// a ride (inharmonic bell partials + a noise wash); sub basses as a sine, a tanh-driven or a folded sine with
+// exponential portamento; and, as guards, the same loops under a sustained or melodic layer (detuned-saw pad chords,
+// offbeat pluck stabs, FM electric-piano chords, a voice from ho::) that must not become drums. The round-4 rules were
+// set on the verifier dumps and on the ho:: / r3:: families before this family was written; its first run was blind
+// (its result is noted at the round-4 checks below).
+namespace r4
+{
+using ho::Rng;
+using ho::mtof;
+using ho::tsin;
+using ho::setRms;
+constexpr double kPi = 3.14159265358979323846;
+
+/** Kick: f(t) = f0 (1 + 1.6 e^(-t / 6 ms) + 0.5 e^(-t / 45 ms)), exponential decay, then shaper 0 tanh (drive) or
+    1 sine wavefolder sin (pi / 2 drive x) (drive <= 0: clean). */
+inline void kick (Vec& out, double sr, double t0, double vel, double f0, double decay, double drive, int shaper)
+{
+    const size_t a = (size_t) (std::max (0.0, t0) * sr), n = (size_t) (std::min (2.5, 6.0 * decay) * sr);
+    double ph = 0;
+    for (size_t i = 0; i < n && a + i < out.size(); ++i)
+    {
+        const double t = (double) i / sr;
+        ph += f0 * (1.0 + 1.6 * std::exp (-t / 0.006) + 0.5 * std::exp (-t / 0.045)) / sr;
+        double s = tsin (ph) * std::exp (-t / decay) * std::min (1.0, t / 0.0005);
+        if (drive > 0.0) s = shaper == 0 ? std::tanh (drive * s) / std::tanh (drive) : std::sin (0.5 * kPi * drive * s);
+        out[a + i] += (float) (vel * s);
+    }
+}
+
+/** Metal hat: type 0 two-operator FM (carrier 3.4 .. 4.2 kHz, modulator sqrt 2 x carrier, index 3 decaying to 1.5),
+    1 ring modulation of two square waves (scaled 587 / 845 Hz, all their odd-harmonic products), then a 2nd-order
+    high-pass at hpHz; exponential decay (closed ~30 .. 60 ms, open ~250 ms). */
+inline void metalHat (Vec& out, double sr, Rng& r, double t0, double vel, double decay, int type, double hpHz)
+{
+    const size_t a = (size_t) (std::max (0.0, t0) * sr), n = (size_t) (std::min (1.2, 6.0 * decay) * sr);
+    charm::Biquad hp;
+    hp.set (charm::Biquad::Type::highpass, (float) hpHz, 0.7f, 0.0f, (float) sr);
+    const double fc = r.range (3400.0, 4200.0), fm = fc * 1.41421356, sc = r.range (0.95, 1.05);
+    double pc = r.uni(), pm = r.uni(), p1 = r.uni(), p2 = r.uni();
+    for (size_t i = 0; i < n && a + i < out.size(); ++i)
+    {
+        const double t = (double) i / sr;
+        double s;
+        if (type == 0)
+        {
+            pm += fm / sr; pc += fc / sr;
+            s = tsin (pc + (1.5 + 1.5 * std::exp (-t / 0.01)) * tsin (pm) / (2.0 * kPi));
+        }
+        else
+        {
+            p1 += 587.0 * sc / sr; p2 += 845.0 * sc / sr;
+            s = ((p1 - std::floor (p1)) < 0.5 ? 1.0 : -1.0) * ((p2 - std::floor (p2)) < 0.5 ? 1.0 : -1.0);
+        }
+        out[a + i] += (float) (vel * hp.process ((float) s) * std::exp (-t / decay) * std::min (1.0, t / 0.0003));
+    }
+}
+
+/** Granular shaker: ~40 noise grains of 0.3 .. 0.8 ms spread over 60 .. 90 ms with a raised-cosine density, band-pass
+    4.5 kHz. */
+inline void shaker (Vec& out, double sr, Rng& r, double t0, double vel)
+{
+    charm::Biquad bp;
+    bp.set (charm::Biquad::Type::bandpass, 4500.0f, 1.2f, 0.0f, (float) sr);
+    const double len = r.range (0.06, 0.09);
+    const size_t a = (size_t) (std::max (0.0, t0) * sr), n = (size_t) ((len + 0.01) * sr);
+    Vec g (n, 0.0f);
+    for (int k = 0; k < 40; ++k)
+    {
+        const double u = r.uni(), c = len * (0.5 - 0.5 * std::cos (kPi * u)) * 0.999;   // denser at the ends of the throw
+        const size_t s0 = (size_t) (c * sr), gl = (size_t) (r.range (0.0003, 0.0008) * sr);
+        const double w = r.range (0.5, 1.0) * std::exp (-c / (0.6 * len));
+        for (size_t i = 0; i < gl && s0 + i < n; ++i) g[s0 + i] += (float) (w * r.bip() * std::sin (kPi * (double) i / (double) gl));
+    }
+    for (size_t i = 0; i < n && a + i < out.size(); ++i) out[a + i] += (float) vel * bp.process (g[i]) * 3.0f;
+}
+
+/** Tom: a two-pole resonator (decay `decay`) whose centre falls from 1.35 f0 to f0 in ~40 ms, excited by an impulse and
+    a 2 ms filtered-noise burst. */
+inline void tom (Vec& out, double sr, Rng& r, double t0, double vel, double f0, double decay)
+{
+    const size_t a = (size_t) (std::max (0.0, t0) * sr), n = (size_t) (5.0 * decay * sr);
+    const double rr = std::exp (-1.0 / (decay * sr));
+    double y1 = 0, y2 = 0;
+    for (size_t i = 0; i < n && a + i < out.size(); ++i)
+    {
+        const double t = (double) i / sr;
+        const double f = f0 * (1.0 + 0.35 * std::exp (-t / 0.04));
+        const double x = (i == 0 ? 1.0 : 0.0) + (t < 0.002 ? 0.3 * r.bip() : 0.0);
+        const double y = 2.0 * rr * std::cos (2.0 * kPi * f / sr) * y1 - rr * rr * y2 + x;
+        y2 = y1; y1 = y;
+        out[a + i] += (float) (vel * 0.04 * y);
+    }
+}
+
+/** Ride: inharmonic bell partials (1, 1.48, 2.06, 2.71, 3.54 x 510 Hz, the bell accented by `bell`) and a high-passed
+    noise wash, both decaying over ~1 s. */
+inline void ride (Vec& out, double sr, Rng& r, double t0, double vel, double bell)
+{
+    const size_t a = (size_t) (std::max (0.0, t0) * sr), n = (size_t) (2.0 * sr);
+    charm::Biquad hp;
+    hp.set (charm::Biquad::Type::highpass, 3000.0f, 0.7f, 0.0f, (float) sr);
+    const double ratio[5] = { 1.0, 1.48, 2.06, 2.71, 3.54 };
+    double ph[5];
+    for (double& p : ph) p = r.uni();
+    for (size_t i = 0; i < n && a + i < out.size(); ++i)
+    {
+        const double t = (double) i / sr;
+        double s = 0;
+        for (int k = 0; k < 5; ++k) { ph[k] += 510.0 * ratio[k] / sr; s += tsin (ph[k]) * std::exp (-t / (1.2 / (1.0 + 0.4 * k))) / (1.0 + k); }
+        const double w = hp.process ((float) r.bip()) * std::exp (-t / 0.7);
+        out[a + i] += (float) (vel * (bell * 0.25 * s + 0.6 * w) * std::min (1.0, t / 0.0004));
+    }
+}
+
+/** Percussion-only loops (no snare, no clap), 16th grid: 0 minimal techno (909 kick on every beat, open FM hat on the
+    offbeats, quiet 16th ring hats), 1 trap (long tuned 808 through a wavefolder on 1, the "and" of 2 and 3, 16th FM hats
+    with triplet rolls every other bar; decay808 sets its length), 2 garage (kick on 1 and the "a" of 2, swung 16th shaker,
+    offbeat ring hats), 3 tribal (low / mid / high toms, 16th shaker, kick on 1), 4 kick + ride (kick on 1 and 3, ride on
+    the eighths, bell on the beats). hatType swaps the FM / ring hats. */
+inline Vec loop (double sr, double bpm, double seconds, uint64_t seed, int style, int hatType = 0, double decay808 = 0.8)
+{
+    Rng r (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    const double six = 15.0 / bpm;
+    const double roots[4] = { 41.2, 49.0, 55.0, 36.7 };
+    for (int k = 0; k * six < seconds; ++k)
+    {
+        const int p = k % 16, bar = k / 16;
+        const double t = k * six + 0.002 * r.gauss() + (style == 2 && p % 2 == 1 ? 0.3 * six : 0.0);
+        auto v = [&] (double b) { return b * r.range (0.85, 1.0); };
+        switch (style)
+        {
+            case 0:
+                if (p % 4 == 0) kick (out, sr, t, v (1.0), 50.0, 0.22, 1.5, 0);
+                if (p % 4 == 2) metalHat (out, sr, r, t, v (0.10), 0.22, hatType, 6000.0);
+                if (p % 4 != 2) metalHat (out, sr, r, t, v (p % 2 ? 0.05 : 0.07), 0.03, 1 - hatType, 7000.0);
+                break;
+            case 1:
+                if (p == 0 || p == 6 || p == 8) kick (out, sr, t, v (1.0), roots[bar % 4], decay808, 1.8, 1);
+                if (bar % 2 == 1 && p >= 12)
+                    for (int q = 0; q < 3; ++q) metalHat (out, sr, r, t + q * six / 3.0, v (0.05), 0.02, hatType, 6500.0);
+                else metalHat (out, sr, r, t, v (p % 4 == 0 ? 0.09 : 0.06), 0.035, hatType, 6500.0);
+                break;
+            case 2:
+                if (p == 0 || p == 7 || (p == 10 && bar % 2)) kick (out, sr, t, v (0.9), 58.0, 0.16, 0.0, 0);
+                shaker (out, sr, r, t, v (p % 2 ? 0.05 : 0.08));
+                if (p % 4 == 2) metalHat (out, sr, r, t, v (0.07), 0.12, 1 - hatType, 5500.0);
+                break;
+            case 3:
+                if (p == 0) kick (out, sr, t, v (0.8), 55.0, 0.25, 0.0, 0);
+                if (p == 3 || p == 10) tom (out, sr, r, t, v (0.9), 88.0, 0.25);
+                if (p == 6 || p == 13) tom (out, sr, r, t, v (0.7), 135.0, 0.18);
+                if (p == 8 || p == 15) tom (out, sr, r, t, v (0.6), 205.0, 0.12);
+                shaker (out, sr, r, t, v (p % 4 == 0 ? 0.09 : 0.06));
+                break;
+            default:
+                if (p == 0 || p == 8) kick (out, sr, t, v (1.0), 52.0, 0.3, 1.2, 0);
+                if (p % 2 == 0) ride (out, sr, r, t, v (0.06), p % 4 == 0 ? 1.0 : 0.2);
+                break;
+        }
+    }
+    setRms (out, -18.0);
+    return out;
+}
+
+/** Sub-bass line with portamento: notes on E1 .. D2 roots (quarters and eighths, a few rests), the pitch gliding to each
+    new note with a 60 .. 140 ms exponential (log-frequency) approach; style 0 pure sine, 1 sine into tanh (drive 3),
+    2 folded sine (drive 1.7). */
+inline Vec subGlide (double sr, double bpm, double seconds, uint64_t seed, int style)
+{
+    Rng r (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    const double notes[6] = { 41.2, 49.0, 55.0, 61.7, 65.4, 73.4 };
+    const double eighth = 30.0 / bpm;
+    double t = 0.0, logF = std::log (notes[0]), ph = 0;
+    size_t i = 0;
+    while (t < seconds)
+    {
+        const double dur = eighth * (r.uni() < 0.5 ? 2.0 : 1.0) * (r.uni() < 0.2 ? 2.0 : 1.0);
+        const bool rest = r.uni() < 0.12;
+        const double target = std::log (notes[r.pick (6)]), glide = r.range (0.06, 0.14);
+        const size_t end = std::min (out.size(), (size_t) ((t + dur) * sr));
+        const size_t start = i;
+        for (; i < end; ++i)
+        {
+            const double tl = (double) (i - start) / sr;
+            logF = target + (logF - target) * std::exp (-1.0 / (glide * sr / 3.0));
+            ph += std::exp (logF) / sr;
+            double s = tsin (ph);
+            if (style == 1) s = std::tanh (3.0 * s) / std::tanh (3.0);
+            if (style == 2) s = std::sin (0.5 * kPi * 1.7 * s);
+            const double env = rest ? 0.0 : std::min (1.0, tl / 0.005) * (0.75 + 0.25 * std::exp (-tl / 0.3)) * std::min (1.0, std::max (0.0, (dur - tl) / 0.02));
+            out[i] = (float) (env * s);
+        }
+        t += dur;
+    }
+    setRms (out, -18.0);
+    return out;
+}
+
+/** Guard layers (music over a percussion loop): 0 pad (detuned-saw chords, three voices per note +-9 cents, one-pole
+    low-pass, 0.3 s attack, a chord per bar), 1 offbeat pluck stabs (saw chords, 120 ms, falling low-pass), 2 FM
+    electric-piano chords (ratio 1, index 1.8 decaying, 1.4 s notes, two per bar). */
+inline Vec layer (double sr, double bpm, double seconds, uint64_t seed, int type)
+{
+    Rng r (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    const int chords[4][3] = { { 57, 60, 64 }, { 53, 57, 60 }, { 55, 59, 62 }, { 52, 55, 59 } };
+    const double beat = 60.0 / bpm, bar = 4.0 * beat;
+    for (int b = 0; b * beat < seconds; ++b)
+    {
+        const int* ch = chords[(b / 4) % 4];
+        double t0 = b * beat, len = beat;
+        if (type == 0) { if (b % 4) continue; len = bar; }
+        if (type == 1) { t0 += 0.5 * beat; len = 0.12; }
+        if (type == 2) { if (b % 2) continue; len = 1.4; }
+        for (int k = 0; k < 3; ++k)
+            for (int d = 0; d < (type == 2 ? 1 : 3); ++d)
+            {
+                const double f = mtof (ch[k] + (type == 0 ? 0 : -12)) * std::pow (2.0, (d - 1) * 9.0 / 1200.0);
+                const size_t a = (size_t) (t0 * sr), n = (size_t) ((len + 0.05) * sr);
+                double ph = r.uni(), lp = 0;
+                for (size_t i = 0; i < n && a + i < out.size(); ++i)
+                {
+                    const double t = (double) i / sr;
+                    ph += f / sr; ph -= std::floor (ph);
+                    double s, env;
+                    if (type == 2)
+                    {
+                        s = tsin (ph + (1.8 * std::exp (-t / 0.25) + 0.2) * tsin (ph) / (2.0 * kPi));
+                        env = std::min (1.0, t / 0.002) * std::exp (-t / 0.6) * std::min (1.0, std::max (0.0, (len + 0.05 - t) / 0.05));
+                    }
+                    else
+                    {
+                        const double cut = type == 0 ? 1800.0 : 600.0 + 3000.0 * std::exp (-t / 0.04);
+                        lp += (1.0 - std::exp (-2.0 * kPi * cut / sr)) * ((2.0 * ph - 1.0) - lp);
+                        s = lp;
+                        env = type == 0 ? std::min (1.0, t / 0.3) * std::min (1.0, std::max (0.0, (len + 0.05 - t) / 0.2))
+                                        : std::min (1.0, t / 0.002) * std::exp (-t / 0.05) * std::min (1.0, std::max (0.0, (len + 0.05 - t) / 0.01));
+                    }
+                    out[a + i] += (float) (0.2 * env * s);
+                }
+            }
+    }
+    setRms (out, -18.0);
+    return out;
+}
+
+/** Soft-clip master: drive into tanh, then -1 dBFS peak. */
+inline void master (Vec& v, float driveDb)
+{
+    const double g = std::pow (10.0, driveDb / 20.0) / std::max (1e-9, testkit::peak (v));
+    for (auto& s : v) s = (float) std::tanh (g * s);
+    const double pk = std::max (1e-9, testkit::peak (v));
+    for (auto& s : v) s = (float) (s * 0.891 / pk);
+}
+} // namespace r4
+
 //======================================================================================================
 namespace
 {
@@ -2569,6 +2833,69 @@ int main (int argc, char** argv)
     block = 512;
     const int r3Last = (int) results.size();
 
+    // ------------------------------------------------------------------ round 4: the r4:: family
+    // Written after the round-3 verifier's summary, with its own synthesis (see the r4 namespace): percussion-only loops
+    // (no snare, no clap) with tonal metal hats, long driven 808s, shakers, toms or a ride must be drums (the unsure
+    // fallback is allowed, a full mix is not); sub-bass glides alone must be bass (or unsure); the same loops under a pad,
+    // stabs, e-piano chords or a voice must not become drums once that layer is within 6 dB of the loop (a layer 12 dB
+    // down may be either, as "sig drums + pad" above). Conditions: rates, block sizes, levels, a soft-clip master, a room,
+    // a little noise.
+    std::printf ("  round-4 family (percussion-only loops, sub-bass glides, loops under a sustained or melodic layer):\n");
+    const int r4First = (int) results.size();
+    {
+        const double rates[3] = { 48000.0, 96000.0, 44100.0 };
+        const int blocks[4] = { 256, 512, 1024, 128 };
+        int k = 0;
+        auto next = [&] () { block = blocks[k % 4]; return rates[k++ % 3]; };
+        const char* ls[5] = { "minimal techno kick + hats", "trap 808 + hats", "garage kick + shaker", "tribal toms + shaker", "kick + ride" };
+        const double lbpm[5] = { 128.0, 140.0, 132.0, 112.0, 122.0 };
+        for (int st = 0; st < 5; ++st)
+            for (int v = 0; v < 4; ++v)
+            {
+                const double sr = next(), bpm = lbpm[st] + 3.0 * v;
+                Vec x = r4::loop (sr, bpm, 9.0, 8000u + (uint64_t) (st * 10 + v), st, v % 2, st == 1 && v >= 2 ? 1.2 : 0.8);
+                const char* cn[4] = { "", " ring hats, mastered", " + room", " + noise -40 dB, quiet" };
+                if (v == 1) r4::master (x, 8.0f);
+                if (v == 2) ho::room (x, sr, 1.1, -10.0f);
+                if (v == 3) { ho::addNoise (x, -40.0f, 8100u + (uint64_t) st); ho::gain (x, -16.0f); }
+                std::snprintf (nm, sizeof (nm), "r4 %s %.0f%s%s @%.0fk", ls[st], bpm, st == 1 && v >= 2 ? " (808 1.2 s)" : "", cn[v], sr / 1000.0);
+                add (nm, x, sr, A::kDrums, 0u, true, bpm, true);
+            }
+        const char* gs[3] = { "pure sine", "driven", "folded" };
+        for (int st = 0; st < 3; ++st)
+            for (int v = 0; v < 2; ++v)
+            {
+                const double sr = next();
+                Vec x = r4::subGlide (sr, 132.0 + 8.0 * v, 9.0, 8200u + (uint64_t) (st * 2 + v), st);
+                if (v) ho::gain (x, -12.0f);
+                std::snprintf (nm, sizeof (nm), "r4 sub-bass glides, %s%s @%.0fk", gs[st], v ? ", quiet" : "", sr / 1000.0);
+                add (nm, x, sr, A::kBass, 0u, false);
+            }
+        for (int st = 0; st < 3; ++st)
+        {
+            const double sr = next();
+            const Vec d = r4::loop (sr, 140.0, 9.0, 8300u + (uint64_t) st, st == 2 ? 2 : st), b = r4::subGlide (sr, 140.0, 9.0, 8310u + (uint64_t) st, st);
+            const Vec x = r3::over (d, b, 0.0);
+            std::snprintf (nm, sizeof (nm), "r4 %s + %s sub glides @%.0fk", ls[st == 2 ? 2 : st], gs[st], sr / 1000.0);
+            add (nm, x, sr, A::kDrums, kDenseOk, true, 140.0, true);
+        }
+        const char* gn[4] = { "pad chords", "offbeat stabs", "e-piano chords", "voice" };
+        for (int st = 0; st < 3; ++st)
+            for (int ly = 0; ly < 4; ++ly)
+                for (double rel : { -12.0, -6.0 })
+                {
+                    const double sr = next(), bpm = lbpm[st];
+                    const Vec d = r4::loop (sr, bpm, 9.0, 8400u + (uint64_t) (st * 8 + ly * 2 + (rel > -9.0)), st);
+                    const Vec l = ly < 3 ? r4::layer (sr, bpm, 9.0, 8500u + (uint64_t) (st * 8 + ly), ly) : ho::voice (sr, 9.0, 8500u + (uint64_t) (st * 8 + ly), 170.0, 0, bpm);
+                    Vec x = r3::over (d, l, rel);
+                    if ((k % 3) == 1) r4::master (x, 6.0f);
+                    std::snprintf (nm, sizeof (nm), "r4 %s + %s %+.0f dB%s @%.0fk", ls[st], gn[ly], rel, (k % 3) == 1 ? " mastered" : "", sr / 1000.0);
+                    add (nm, x, sr, A::kFullMix, rel < -9.0 ? bit (A::kDrums) : 0u, true, bpm, true);
+                }
+    }
+    block = 512;
+    const int r4Last = (int) results.size();
+
     // known limits, printed but not scored: hand percussion (pitched congas and bongos, cowbell, shaker) looks like
     // a sparse full mix; an organ playing its own bass line on the pedals is chords in the bass register
     std::printf ("  known limits (not scored):\n");
@@ -2634,6 +2961,27 @@ int main (int argc, char** argv)
         // the intended product behaviour; the bar guards against regressions (first passing run: 70 / 101)
         testkit::check (r3ok >= (int) (0.65 * r3n), "round 3: expected class for >= 65 % (the rest unsure, never wrong)", "%d / %d expected, %d acceptable",
                         r3ok, r3n, r3acc);
+    }
+    {
+        // round 4 (thresholds set before the family's first, blind run)
+        int perc = 0, percOk = 0, percMix = 0, sub = 0, subOk = 0, guard = 0, guardDrums = 0;
+        for (int i = r4First; i < r4Last; ++i)
+        {
+            const auto& res = results[(size_t) i];
+            const int c = res.rep.sourceClass;
+            const std::string& n = res.item.name;
+            if (res.item.truth == A::kDrums && n.find (" sub glides") == std::string::npos)
+            {
+                ++perc; percOk += c == A::kDrums;
+                percMix += c == A::kFullMix && res.rep.classConfidence >= A::kSureEnough;
+            }
+            else if (res.item.truth == A::kBass) { ++sub; subOk += c == A::kBass; }
+            else if (n.find ("-6 dB") != std::string::npos) { ++guard; guardDrums += c == A::kDrums; }
+        }
+        testkit::check (percMix == 0 && percOk >= (int) (0.8 * perc), "round 4: percussion-only loops are drums (>= 80 %), never a confident full mix",
+                        "%d / %d drums, %d confident full mix", percOk, perc, percMix);
+        testkit::check (guardDrums == 0, "round 4: a loop under a pad / stabs / keys / voice within 6 dB is never drums", "%d of %d", guardDrums, guard);
+        testkit::check (subOk >= 4, "round 4: sub-bass glides alone are bass (>= 4 of 6; else the unsure fallback)", "%d / %d", subOk, sub);
     }
     testkit::check (sigDrumsOk == sigDrums, "sig::drums at every tempo / seed / level / rate -> drums", "%d / %d", sigDrumsOk, sigDrums);
     testkit::check (sigMixOk == sigMix, "sig::fullMix (4..8 s, tempi, rates, levels, noise, loud bass) -> full mix", "%d / %d", sigMixOk, sigMix);
