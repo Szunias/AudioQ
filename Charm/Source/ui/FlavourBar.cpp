@@ -213,17 +213,16 @@ void FlavourBar::resized()
 
 void FlavourBar::paint (juce::Graphics& g)
 {
-    // Mode keys: the selected one is latched in and its LED is lit in that flavour's colour.
+    // Mode keys: the selected one has its LED lit (the lamp colour) and the brightest legend.
     for (int i = 0; i < kNumChips; ++i)
     {
         const auto idx = (size_t) i;
         const float sel = selectAmount[idx];
         const auto& chip = *chips[idx];
-        const bool latched = i == selected;
-        const auto face = Theme::key (g, chipBounds[idx], chip.isOver(), chip.isDown(), latched);
-        const float dy = face.getY() - (chipBounds[idx].getY() + 0.5f);   // a pressed key moves its legend too
+        const auto face = Theme::key (g, chipBounds[idx], chip.isOver(), chip.isDown());
+        const float dy = 0.5f * (face.getY() - (chipBounds[idx].getY() + 0.5f));   // a pressed key moves its legend too
 
-        Theme::led (g, ledCentres[idx].translated (0.0f, dy), kLedD, Theme::flavourLed (i), sel);
+        Theme::led (g, ledCentres[idx].translated (0.0f, dy), kLedD, accent, sel);
 
         g.setColour (Theme::textDim.interpolatedWith (Theme::text, juce::jmax (sel, chip.isOver() ? 0.6f : 0.0f)));
         labels[idx].draw (g, juce::AffineTransform::translation (0.0f, dy));

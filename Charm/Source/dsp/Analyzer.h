@@ -1754,8 +1754,8 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
             if (steady && r.onsetsPerSecond >= 4.0f)
             {
                 s.flavour = kTapeEcho; s.magic = 0.38f;
-                s.reason = probable ? "Probably a rhythmic vocal: gentle tempo-synced tape slaps, a safe starting point."
-                                    : "On a steady beat: a tempo-synced tape slap adds depth without blurring the words.";
+                s.reason = probable ? "Probably a rhythmic vocal: a gentle tempo-synced tape echo, a safe starting point."
+                                    : "On a steady beat: a tempo-synced tape echo adds depth without blurring the words.";
             }
             else
             {
@@ -1768,8 +1768,8 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
             if (steady && r.bpm < 100.0f)
             {
                 s.flavour = kDub; s.magic = 0.40f;
-                s.reason = probable ? "Probably a laid-back drum groove: gentle Dub echoes on the beat, a safe starting point."
-                                    : "A laid-back groove: deep, filtered Dub echoes locked to the beat.";
+                s.reason = probable ? "Probably a laid-back drum groove: gentle Dub echoes, a safe starting point."
+                                    : "A laid-back groove: deep, filtered Dub echoes.";
             }
             else
             {
@@ -1799,8 +1799,8 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
             break;
         case kGuitar:
             s.flavour = kTapeEcho; s.magic = 0.42f;
-            s.reason = probable ? "Probably guitar: gentle Tape Echo repeats in time, a safe starting point."
-                                : "Tape Echo repeats in time with the song.";
+            s.reason = probable ? "Probably guitar: gentle Tape Echo repeats, a safe starting point."
+                                : "Warm Tape Echo repeats.";
             break;
         default:
             s.flavour = kWide; s.magic = 0.20f;

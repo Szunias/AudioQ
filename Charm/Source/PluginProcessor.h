@@ -93,6 +93,13 @@ public:
     charm::Analyzer::Report getLastReport() const;
     /** What the last Listen result suggested (and applied): flavour, MAGIC, tone, Mix-Ready. */
     charm::Analyzer::Suggestion getLastSuggestion() const;
+    /** What the last applied Listen result did with the tempo: none (nothing reliable detected), adopted
+        (the BPM parameter was set to getListenTempoBpm()) or host (the host tempo was kept). */
+    enum class ListenTempo { none, adopted, host };
+    ListenTempo getListenTempo() const noexcept { return listenTempo.load(); }
+    /** True once the last published Listen result has been applied to the parameters (on the message thread). */
+    bool isListenResultApplied() const noexcept { return resultApplied.load(); }
+    float getListenTempoBpm() const noexcept { return listenTempoBpm.load(); }
     /** "Surprise me": a reproducible new variation (and, optionally, a different flavour), one undo step. */
     void surprise (bool changeFlavour);
 
@@ -144,12 +151,17 @@ private:
     /** The host delivered a tempo in the last processed block (SYNC on, a playhead and a BPM). Listen adopts
         the tempo it detected only when this is false: "SYNC on" alone does not mean a host clock exists. */
     std::atomic<bool> hostTempoSeen { false };
+    std::atomic<ListenTempo> listenTempo { ListenTempo::none };
+    std::atomic<float> listenTempoBpm { 0.0f };
+    std::atomic<bool> resultApplied { false };
 
     // Listen. Every Listen press and every Cancel starts a new request; a result is published (and later
     // applied) only for the request that is still current, so a Cancel during an analysis wins.
     std::atomic<ListenState> listenState { ListenState::idle };
     std::atomic<float> listenProgress { 0.0f };
-    std::atomic<double> samplesSinceListen { 0.0 };
+    std::atomic<double> samplesSinceListen { 0.0 };   // since the press
+    std::atomic<double> signalSinceListen { 0.0 };    // ... of them with signal (drives the progress)
+    std::atomic<double> silentRun { 0.0 };            // current run of silent samples
     std::atomic<uint32_t> listenRequest { 0 };
     mutable juce::SpinLock resultLock;
     charm::Analyzer::Report lastReport {};

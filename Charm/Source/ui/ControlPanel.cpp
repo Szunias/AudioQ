@@ -111,11 +111,11 @@ public:
 
     void setShowsMeter (bool shouldShow) { showsMeter = shouldShow; repaint(); }
 
-    /** 0..1 meter fill; repaints only the meter strip, and only when the number of lit segments changes. */
+    /** 0..1 meter fill; repaints only the meter strip, and only when it moved by a tenth of a segment. */
     void setMeter (float v)
     {
         v = juce::jlimit (0.0f, 1.0f, v);
-        if (juce::roundToInt (v * (float) kSegments) != juce::roundToInt (meter * (float) kSegments))
+        if (std::abs (v - meter) * (float) kSegments > 0.1f)
         {
             meter = v;
             repaint (meterArea().toNearestInt().expanded (1));
@@ -129,27 +129,14 @@ public:
         const juce::Point<float> c { cx, kKnobCentreY };
         const bool hot = isMouseOverOrDragging() || gestureActive || wheelGesture;
 
-        // track
-        track.clear();
-        track.addCentredArc (c.x, c.y, kArcR, kArcR, 0.0f, kArcStart, kArcEnd, true);
-        g.setColour (hot ? Theme::bg3.brighter (0.12f) : Theme::bg3);
-        g.strokePath (track, juce::PathStrokeType (kArcW, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-        // value arc (bipolar ones grow from 12 o'clock)
+        // printed scale: 11 ticks (the centre one longer on bipolar knobs), no lit arc - the pointer shows the value
         const float angle = kArcStart + norm * (kArcEnd - kArcStart);
-        const float from = bipolar ? 0.0f : kArcStart;
-        if (std::abs (angle - from) > 0.02f)
+        for (int k = 0; k <= 10; ++k)
         {
-            fill.clear();
-            fill.addCentredArc (c.x, c.y, kArcR, kArcR, 0.0f, juce::jmin (from, angle), juce::jmax (from, angle), true);
-            g.setColour (accent);
-            g.strokePath (fill, juce::PathStrokeType (kArcW, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        }
-
-        if (bipolar)   // neutral mark at 12 o'clock
-        {
-            g.setColour (Theme::textFaint);
-            g.fillEllipse (juce::Rectangle<float> (2.0f, 2.0f).withCentre (onCircle (c, kArcR + 5.5f, 0.0f)));
+            const float a = kArcStart + (kArcEnd - kArcStart) * (float) k / 10.0f;
+            const bool major = k == 0 || k == 10 || (bipolar && k == 5);
+            g.setColour (major ? Theme::textDim : (hot ? Theme::textDim : Theme::textFaint));
+            g.drawLine (juce::Line<float> (onCircle (c, kArcR - 2.0f, a), onCircle (c, kArcR + (major ? 4.0f : 2.0f), a)), 1.2f);
         }
 
         if (showFocusRing)   // reached with Tab: where the arrow keys will act
@@ -167,8 +154,8 @@ public:
         g.drawEllipse (cap.reduced (0.5f), 1.0f);
 
         // pointer
-        const auto p0 = onCircle (c, kCapR * 0.30f, angle);
-        const auto p1 = onCircle (c, kCapR * 0.82f, angle);
+        const auto p0 = onCircle (c, kCapR * 0.25f, angle);
+        const auto p1 = onCircle (c, kCapR * 0.88f, angle);
         g.setColour (Theme::text);
         g.drawLine ({ p0, p1 }, 2.2f);
 
@@ -181,16 +168,14 @@ public:
         g.setColour (hot ? Theme::text : Theme::text.withAlpha (0.86f));
         g.drawText (valueText, juce::Rectangle<float> (0.0f, kValueY, (float) getWidth(), 14.0f), juce::Justification::centred, false);
 
-        if (showsMeter)   // segmented gain-reduction meter: 10 steps of 1.2 dB
+        if (showsMeter)   // segmented gain-reduction meter: 10 steps of 1.2 dB, labelled so it is not read as the value
         {
             const auto m = meterArea();
-            const float segW = (m.getWidth() - (float) (kSegments - 1)) / (float) kSegments;
-            const int lit = juce::roundToInt (meter * (float) kSegments);
-            for (int i = 0; i < kSegments; ++i)
-            {
-                g.setColour (i < lit ? accent.withAlpha (0.55f + 0.45f * (float) (i + 1) / (float) kSegments) : Theme::bg3);
-                g.fillRect (juce::Rectangle<float> (m.getX() + (float) i * (segW + 1.0f), m.getY(), segW, m.getHeight()));
-            }
+            Theme::segmentRow (g, m, kSegments, meter * (float) kSegments, accent, 1.0f);
+            g.setFont (Theme::caps (8.5f, 0.04f));
+            g.setColour (Theme::textDim);
+            g.drawText ("GR", m.withX (m.getX() - 22.0f).withWidth (19.0f).expanded (0.0f, 3.0f), juce::Justification::centredRight, false);
+            g.drawText ("-12", m.withX (m.getRight() + 3.0f).withWidth (20.0f).expanded (0.0f, 3.0f), juce::Justification::centredLeft, false);
         }
     }
 
@@ -276,13 +261,13 @@ private:
         startTimer (450);
     }
 
-    static constexpr float kKnobCentreY = 32.0f, kArcR = 25.0f, kArcW = 3.5f, kCapR = 18.0f;
-    static constexpr float kLabelY = 65.0f, kValueY = 78.0f, kMeterY = 95.0f, kMeterW = 39.0f;
+    static constexpr float kKnobCentreY = 32.0f, kArcR = 25.0f, kCapR = 18.0f;
+    static constexpr float kLabelY = 65.0f, kValueY = 78.0f, kMeterY = 93.0f, kMeterW = 39.0f;
     static constexpr int kSegments = 10;
 
     juce::Rectangle<float> meterArea() const
     {
-        return { ((float) getWidth() - kMeterW) * 0.5f, kMeterY, kMeterW, 3.0f };
+        return { ((float) getWidth() - kMeterW) * 0.5f, kMeterY, kMeterW, 5.0f };
     }
 
     void parameterChanged (float plain)
@@ -315,7 +300,6 @@ private:
     float norm = 0.0f, dragNorm = 0.0f, wheelNorm = 0.0f, meter = 0.0f;
     juce::Point<float> lastPos;
     bool dragging = false, gestureActive = false, wheelGesture = false, showsMeter = false, showFocusRing = false;
-    juce::Path track, fill;
     juce::ParameterAttachment attachment;   // last: its callback touches the members above
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ArcKnob)
@@ -337,20 +321,31 @@ public:
 
     void setAccent (juce::Colour c) { accent = c; if (getToggleState()) repaint(); }
 
+    /** SYNC: the lit LED dips briefly on every beat of the tempo in use (pass false when there is no beat). */
+    void setBeat (bool onBeat)
+    {
+        if (onBeat != beat)
+        {
+            beat = onBeat;
+            if (getToggleState()) repaint();
+        }
+    }
+
     void paintButton (juce::Graphics& g, bool over, bool down) override
     {
         const bool on = getToggleState();
         const auto r = Theme::key (g, getLocalBounds().toFloat(), over, down);
 
-        Theme::led (g, { r.getX() + 11.0f, r.getCentreY() }, 6.0f, accent, on ? 1.0f : 0.0f);
+        Theme::led (g, { r.getX() + 11.0f, r.getCentreY() }, 6.0f, accent, on ? (beat ? 0.35f : 1.0f) : 0.0f);
 
-        g.setColour (on || over ? Theme::text : Theme::textDim);
+        g.setColour (on ? Theme::text : (over ? Theme::text.withAlpha (0.85f) : Theme::textDim));
         g.setFont (Theme::caps (10.0f, 0.08f));
         g.drawText (getButtonText(), r.withTrimmedLeft (21.0f).withTrimmedRight (4.0f), juce::Justification::centredLeft, false);
     }
 
 private:
     juce::Colour accent { 0xffe9a93b };
+    bool beat = false;
 };
 
 //======================================================================================================
@@ -404,18 +399,6 @@ public:
             h->notifyAccessibilityEvent (juce::AccessibilityEvent::valueChanged);
     }
 
-    /** Beat LED: lit for the first ~70 ms of every beat of the tempo the echoes use. */
-    void setBeatPhase (float phase, float bpm)
-    {
-        const float beatSeconds = 60.0f / juce::jlimit (20.0f, 999.0f, bpm);
-        const bool on = phase >= 0.0f && phase * beatSeconds < 0.07f;
-        if (on != beatOn)
-        {
-            beatOn = on;
-            repaint (beatLedArea().expanded (3.0f).getSmallestIntegerContainer());
-        }
-    }
-
     void resized() override { editor.setBounds (getLocalBounds()); }
 
     void paint (juce::Graphics& g) override
@@ -423,36 +406,37 @@ public:
         const auto r = getLocalBounds().toFloat().reduced (0.5f);
         const bool hot = ! host && (isMouseOverOrDragging() || gestureActive || wheelGesture);
 
-        g.setColour (Theme::bg0.withAlpha (0.55f));
-        g.fillRoundedRectangle (r, Theme::keyRadius);
+        if (! host)   // an input well while it is editable; following the host it is a plain readout
+        {
+            g.setColour (Theme::bg0.withAlpha (0.55f));
+            g.fillRoundedRectangle (r, Theme::keyRadius);
+        }
         g.setColour (gestureActive || wheelGesture || showFocusRing ? accent.withAlpha (0.6f) : Theme::line.brighter (hot ? 0.35f : 0.0f));
         g.drawRoundedRectangle (r, Theme::keyRadius, 1.0f);
 
-        Theme::led (g, beatLedArea().getCentre(), 5.0f, accent, beatOn ? 1.0f : 0.0f);
-
-        const auto numberFont = Theme::font (host ? 12.5f : 13.0f);
-        const auto unitFont = Theme::caps (9.0f, 0.08f);
-        const auto hostFont = Theme::caps (8.5f, 0.08f);
+        const auto numberFont = Theme::font (13.0f);
+        const auto unitFont = Theme::caps (9.0f, 0.06f);
+        const auto hostFont = Theme::caps (9.0f, 0.06f);
         const auto& number = host ? hostText : valueText;
-        const auto content = r.withTrimmedLeft (17.0f);
+        const auto content = r;
         const float wNum = juce::GlyphArrangement::getStringWidth (numberFont, number);
         const float wUnit = juce::GlyphArrangement::getStringWidth (unitFont, "BPM");
         const float wHost = host ? juce::GlyphArrangement::getStringWidth (hostFont, "HOST") + 1.0f : 0.0f;
         float total = (host ? wHost + 5.0f : 0.0f) + wNum + 4.0f + wUnit;
-        const bool showUnit = total <= content.getWidth() - 4.0f;
+        const bool showUnit = total <= content.getWidth() - 6.0f;
         if (! showUnit) total -= 4.0f + wUnit;
         float x = content.getCentreX() - total * 0.5f;
 
         if (host)
         {
-            g.setColour (Theme::textFaint);
+            g.setColour (Theme::textDim);
             g.setFont (hostFont);
             g.drawText ("HOST", juce::Rectangle<float> (x, r.getY() + 0.5f, wHost + 1.0f, r.getHeight()), juce::Justification::centredLeft, false);
             x += wHost + 5.0f;
         }
 
         g.setFont (numberFont);
-        g.setColour (host ? Theme::textDim : Theme::text);
+        g.setColour (Theme::text);
         g.drawText (number, juce::Rectangle<float> (x, r.getY(), wNum + 2.0f, r.getHeight()), juce::Justification::centredLeft, false);
         if (showUnit)
         {
@@ -461,8 +445,6 @@ public:
             g.drawText ("BPM", juce::Rectangle<float> (x + wNum + 4.0f, r.getY() + 0.5f, wUnit + 2.0f, r.getHeight()), juce::Justification::centredLeft, false);
         }
     }
-
-    juce::Rectangle<float> beatLedArea() const { return juce::Rectangle<float> (5.0f, 5.0f).withCentre ({ 10.0f, (float) getHeight() * 0.5f }); }
 
     void mouseDown (const juce::MouseEvent& e) override
     {
@@ -621,7 +603,6 @@ private:
 
     juce::RangedAudioParameter& prm;
     juce::TextEditor editor;
-    bool beatOn = false;
     juce::Colour accent { 0xffe9a93b };
     juce::String valueText, hostText;
     float dragPlain = 0.0f, wheelPlain = 0.0f;
@@ -671,7 +652,7 @@ public:
     void paint (juce::Graphics& g) override
     {
         const bool active = pressed || held;
-        const auto r = Theme::key (g, padArea(), isMouseOver(), active, false, 6.0f);
+        const auto r = Theme::key (g, padArea(), isMouseOver(), active, 6.0f);
 
         if (showFocusRing)
         {
@@ -679,21 +660,17 @@ public:
             g.drawRoundedRectangle (r.expanded (3.0f), 8.0f, 1.0f);
         }
 
-        // LED (lit while THROW is on, then following the send as the tail rings out), legend and state
-        const juce::Point<float> ledC { r.getX() + 17.0f, r.getY() + 21.0f };
+        // LED (lit while THROW is held, fading with the throw envelope), legend and state - the LISTEN key's layout
+        const juce::Point<float> ledC { r.getX() + 17.0f, r.getCentreY() };
         Theme::led (g, ledC, 8.0f, accent, juce::jmax (active ? 1.0f : 0.0f, level));
 
         const auto textRow = juce::Rectangle<float> (r.getX() + 31.0f, ledC.y - 8.0f, r.getWidth() - 43.0f, 16.0f);
-        g.setFont (Theme::caps (13.0f, 0.2f));
+        g.setFont (Theme::caps (12.5f, 0.2f));
         g.setColour (active || isMouseOver() ? Theme::text : Theme::text.withAlpha (0.9f));
         g.drawText ("THROW", textRow, juce::Justification::centredLeft, false);
-        g.setFont (Theme::caps (8.5f, 0.1f));
-        g.setColour (active ? accent : Theme::textFaint);
+        g.setFont (Theme::caps (9.0f, 0.08f));
+        g.setColour (active ? accent : Theme::textDim);
         g.drawText (active ? "THROWING" : "HOLD", textRow, juce::Justification::centredRight, false);
-
-        // send level as a segment meter: shows the throw and its tail
-        const auto meter = juce::Rectangle<float> (r.getX() + 12.0f, r.getBottom() - 18.0f, r.getWidth() - 24.0f, 5.0f);
-        Theme::segmentRow (g, meter, kSegments, level * (float) kSegments, accent);
     }
 
     /** The component is larger than the pad so its focus ring is not clipped; only the pad is clickable. */
@@ -761,7 +738,6 @@ private:
 
     void timerCallback() override { release(); }
 
-    static constexpr int kSegments = 16;
     juce::Colour accent { 0xffe9a93b };
     float level = 0.0f;
     bool pressed = false, held = false, byKey = false, showFocusRing = false;
@@ -881,7 +857,15 @@ void ControlPanel::setTelemetry (const charm::CharmTelemetry& t)
     }
 
     tempoField->setHost (t.hostTempo, t.bpm);
-    tempoField->setBeatPhase (t.motionPhase, t.bpm);
+
+    // SYNC's LED dips for ~70 ms on every beat. The phase arrives once per audio block; between blocks it is
+    // carried forward at the tempo in use, so the dip lands on the beat at any buffer size.
+    const double now = juce::Time::getMillisecondCounterHiRes() * 0.001;
+    if (t.serial != beatSerial) { beatSerial = t.serial; beatPhase = t.motionPhase; beatTime = now; }
+    const double age = now - beatTime;
+    const double phase = (double) beatPhase + age * (double) juce::jmax (1.0f, t.bpm) / 60.0;
+    const double intoBeat = (phase - std::floor (phase)) * 60.0 / (double) juce::jmax (1.0f, t.bpm);
+    syncPill->setBeat (age < 0.5 && t.motionPhase >= 0.0f && t.motionPhase <= 1.0f && intoBeat < 0.07);
     throwPad->setLevel (t.throwAmount);
 }
 

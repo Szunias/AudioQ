@@ -7,11 +7,12 @@
 /**
     The right-hand panel (200 x 420 design units): "FINE TUNE".
 
-        TONE   MIX          small arc knobs (bipolar arcs for Tone and Output)
-        MIX-READY  OUTPUT   Mix-Ready carries a tiny live ducking meter (0 .. -12 dB)
+        TONE   MIX          small pointer knobs with a printed scale (centre tick on Tone and Output)
+        MIX-READY  OUTPUT   Mix-Ready carries a labelled gain-reduction meter (GR, 0 .. -12 dB)
         [AUTO GAIN]  +1.8 dB
-        [120.0 BPM]  [SYNC] host tempo readout ("HOST 124.0 BPM") or a draggable / typeable BPM
-        [   THROW   ]       momentary dub throw, glows with the throw envelope
+        [120.0 BPM]  [SYNC] host tempo readout ("HOST 124.0 BPM") or a draggable / typeable BPM;
+                            SYNC's LED dips on every beat
+        [   THROW   ]       momentary dub throw; its LED follows the throw envelope
 
     Every control is bound to its parameter through a ParameterAttachment (gestures + undo via the
     APVTS undo manager). Knobs: drag (Shift / Ctrl / Cmd = fine), wheel, double-click = default.
@@ -53,6 +54,9 @@ private:
     juce::Rectangle<int> gainTextArea;
     float duckShown = 0.0f;
     int frameCounter = 0;
+    uint32_t beatSerial = 0;     // last telemetry frame the beat phase came from
+    float beatPhase = 0.0f;      // its beat phase (0..1)
+    double beatTime = -1.0e9;    // when it arrived (s)
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ControlPanel)
 };

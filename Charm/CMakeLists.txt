@@ -66,7 +66,15 @@ set(CHARM_DEFINITIONS
 
 target_compile_definitions(Charm PUBLIC ${CHARM_DEFINITIONS})
 
+# Embedded legend faces (Inter subset with tabular figures, SIL OFL 1.1: Resources/fonts/OFL.txt)
+juce_add_binary_data(CharmFonts
+    HEADER_NAME CharmFonts.h
+    NAMESPACE CharmFonts
+    SOURCES Resources/fonts/Inter-Regular.otf Resources/fonts/Inter-SemiBold.otf)
+set_target_properties(CharmFonts PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 set(CHARM_MODULES
+    CharmFonts
     juce::juce_audio_basics
     juce::juce_audio_devices
     juce::juce_audio_formats

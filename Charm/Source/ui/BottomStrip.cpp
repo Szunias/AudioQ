@@ -7,11 +7,11 @@ namespace
 
     const char* const kBarNames[] = { "DRIVE", "ECHO", "SPACE", "MOTION", "WIDTH" };
     const char* const kBarTips[] = {
-        "Drive: how hard CHARM is saturating your sound right now.",
-        "Echo: how loud the tape echoes are. The timing shows the note value and delay time.",
-        "Space: how much reverb and shimmer is blooming around the sound.",
+        "Drive: how far MAGIC pushes the saturation (lit while signal passes).",
+        "Echo: the echo level MAGIC sets. The timing shows the note value and the delay time.",
+        "Space: the reverb and shimmer level MAGIC sets.",
         "Motion: tempo-locked movement (pan, tremolo, filter, chorus) on the effect.",
-        "Width: how much the stereo image is being widened.",
+        "Width: how far the stereo image is widened.",
     };
 
     bool colourMoved (juce::Colour a, juce::Colour b) noexcept
@@ -91,15 +91,17 @@ void BottomStrip::resized()
         barTrack[(size_t) i] = { x, 40.0f, bw, 5.0f };
     }
 
-    // meters: [IN] [=====-----] [-18.2 LUFS]   [AUTO chip]
+    // meters: [IN ] [=====-----]  [-18.2 LUFS]
+    //         [OUT] [=====-----]  [-18.0 LUFS]
+    //         dBFS  -48 -24 -12 -6 0
     const float mx = rightArea.getX() + 18.0f;
-    const float labelW = 28.0f, readW = 74.0f, chipW = 54.0f;
-    const float meterW = w - 16.0f - chipW - 12.0f - readW - 8.0f - (mx + labelW);
-    inTrack  = { mx + labelW, 16.0f, meterW, 5.0f };
-    outTrack = { mx + labelW, 34.0f, meterW, 5.0f };
-    inReadout  = { inTrack.getRight() + 8.0f, 11.0f, readW, 14.0f };
-    outReadout = { inTrack.getRight() + 8.0f, 29.0f, readW, 14.0f };
-    chipArea = { w - 16.0f - chipW, 11.0f, chipW, 32.0f };
+    const float labelW = 30.0f, readW = 76.0f;
+    const float meterW = w - 16.0f - readW - 10.0f - (mx + labelW);
+    inTrack  = { mx + labelW, 11.0f, meterW, 5.0f };
+    outTrack = { mx + labelW, 24.0f, meterW, 5.0f };
+    inReadout  = { inTrack.getRight() + 10.0f, 6.5f, readW, 14.0f };
+    outReadout = { inTrack.getRight() + 10.0f, 19.5f, readW, 14.0f };
+    scaleRow = { mx, 33.0f, inTrack.getRight() - mx + 4.0f, 11.0f };
 }
 
 //======================================================================================================
@@ -126,8 +128,14 @@ void BottomStrip::setTelemetry (const charm::CharmTelemetry& t)
     const float dt = (float) juce::jlimit (0.0, 0.1, (now - lastTime) * 0.001);
     lastTime = now;
 
-    // activity bars (exponential smoothing, ~80 ms)
-    const float targets[kNumBars] = { t.drive, t.echo, t.space, t.motion, t.width };
+    // Activity: each stage's depth (set by MAGIC and MIX) while signal is passing through it. The gate follows the
+    // input and the wet bus, so echoes and reverb tails keep their meters lit while they ring out, and silence
+    // (or a stopped transport) turns everything off.
+    const float level = juce::jmax (t.inDb, t.wetDb);
+    const float presenceTarget = juce::jlimit (0.0f, 1.0f, (level + 66.0f) / 12.0f);
+    presence += (presenceTarget - presence) * (1.0f - std::exp (-dt / (presenceTarget > presence ? 0.03f : 0.25f)));
+    const float targets[kNumBars] = { t.drive * presence, t.echo * presence, t.space * presence,
+                                      t.motion * presence, t.width * presence };
     const float k = 1.0f - std::exp (-dt / 0.08f);
     for (int i = 0; i < kNumBars; ++i)
     {
@@ -139,7 +147,7 @@ void BottomStrip::setTelemetry (const charm::CharmTelemetry& t)
             // the caption above the bar changes colour when the stage starts / stops working (paint(): 0.02)
             const bool captionFlips = (shown > 0.02f) != (barDrawn[(size_t) i] > 0.02f);
             barDrawn[(size_t) i] = shown;
-            auto dirty = barTrack[(size_t) i].expanded (4.0f, 6.0f);
+            auto dirty = barTrack[(size_t) i].expanded (4.0f, 6.0f);   // (activity: exponential smoothing, ~80 ms)
             if (captionFlips) dirty = dirty.getUnion (barHead[(size_t) i]);
             repaint (dirty.getSmallestIntegerContainer());
         }
@@ -189,15 +197,6 @@ void BottomStrip::updateTexts (const charm::CharmTelemetry& t)
     if (in != inText)   { inText = in;   repaint (inReadout.getSmallestIntegerContainer()); }
     if (out != outText) { outText = out; repaint (outReadout.getSmallestIntegerContainer()); }
 
-    juce::String ag;
-    const float db = std::round (t.autoGainDb * 10.0f) / 10.0f;
-    if (std::abs (db) >= 0.05f)
-        ag << (db > 0.0f ? "+" : "") << juce::String (db, 1) << " dB";
-    if (ag != autoText)
-    {
-        autoText = ag;
-        repaint (chipArea.expanded (2.0f).getSmallestIntegerContainer());
-    }
 }
 
 //======================================================================================================
@@ -260,60 +259,35 @@ void BottomStrip::paint (juce::Graphics& g)
         g.drawText ("LUFS", r.withLeft (r.getRight() - unitW).translated (0.0f, 0.5f), juce::Justification::centredRight, false);
     }
 
-    // auto-gain readout
-    if (autoText.isNotEmpty())
+    // dBFS scale under the bars (the readouts beside them are short-term loudness)
+    g.setFont (Theme::caps (8.5f, 0.02f));
+    g.setColour (Theme::textDim);
+    g.drawText ("dBFS", scaleRow.withWidth (30.0f), juce::Justification::centredLeft, false);
+    g.setFont (Theme::font (9.0f));
+    for (float db : { -48.0f, -24.0f, -12.0f, -6.0f, 0.0f })
     {
-        const auto chip = chipArea.reduced (0.5f);
-        g.setColour (Theme::bg0.withAlpha (0.55f));
-        g.fillRoundedRectangle (chip, 4.0f);
-        g.setColour (Theme::line);
-        g.drawRoundedRectangle (chip, 4.0f, 1.0f);
-        g.setFont (caps (8.5f, 0.08f));
-        g.setColour (Theme::textFaint);
-        g.drawText ("AUTO", chip.withHeight (15.0f).translated (0.0f, 2.0f), juce::Justification::centred, false);
-        g.setFont (Theme::font (11.0f));
-        g.setColour (Theme::text);
-        g.drawText (autoText, chip.withTrimmedTop (14.0f).withTrimmedBottom (2.0f), juce::Justification::centred, false);
+        const float x = inTrack.getX() + inTrack.getWidth() * dbToUnit (db);
+        g.drawText (juce::String ((int) db), juce::Rectangle<float> (x - 12.0f, scaleRow.getY(), 24.0f, scaleRow.getHeight()),
+                    juce::Justification::centred, false);
     }
 }
 
-void BottomStrip::drawMeter (juce::Graphics& g, const Meter& m, juce::Rectangle<float> track, bool isOut)
+void BottomStrip::drawMeter (juce::Graphics& g, const Meter& m, juce::Rectangle<float> track, bool)
 {
-    g.setColour (Theme::bg0.withAlpha (0.85f));
-    g.fillRect (track);
-
-    // faint scale ticks at -48 / -36 / -24 / -12 / -6 dB
-    g.setColour (Theme::bg1.withAlpha (0.9f));
-    for (float db : { -48.0f, -36.0f, -24.0f, -12.0f, -6.0f })
-        g.fillRect (juce::Rectangle<float> (track.getX() + track.getWidth() * dbToUnit (db), track.getY(), 1.0f, track.getHeight()));
-
-    const float u = dbToUnit (m.drawn);
-    if (u > 0.002f)
+    // 30 LED segments of 2 dB from -60 to 0 dBFS: neutral, the lamp colour from -6 dB, red in the top 2 dB.
+    // The peak hold lights one segment.
+    constexpr int segments = 30;
+    constexpr float gap = 1.5f;
+    const float segW = (track.getWidth() - gap * (float) (segments - 1)) / (float) segments;
+    const float lit = dbToUnit (m.drawn) * (float) segments;
+    const int peakSeg = m.peakDrawn > kMinDb + 0.5f ? juce::jlimit (0, segments - 1, (int) (dbToUnit (m.peakDrawn) * (float) segments)) : -1;
+    for (int i = 0; i < segments; ++i)
     {
-        const auto lit = track.withWidth (track.getWidth() * u);
-        g.setColour (isOut ? Theme::text.withAlpha (0.78f) : Theme::textDim);
-        g.fillRect (lit);
-
-        // the top of the scale: -6 .. -1 dB in the lamp colour, above -1 dB red
-        const float warnX = track.getX() + track.getWidth() * dbToUnit (-6.0f);
-        const float hotX  = track.getX() + track.getWidth() * dbToUnit (-1.0f);
-        if (lit.getRight() > warnX)
-        {
-            g.setColour (Theme::lamp);
-            g.fillRect (juce::Rectangle<float> (warnX, track.getY(), juce::jmin (lit.getRight(), hotX) - warnX, track.getHeight()));
-        }
-        if (lit.getRight() > hotX)
-        {
-            g.setColour (Theme::hot);
-            g.fillRect (juce::Rectangle<float> (hotX, track.getY(), lit.getRight() - hotX, track.getHeight()));
-        }
-    }
-
-    if (m.peakDrawn > kMinDb + 0.5f)
-    {
-        const float px = track.getX() + track.getWidth() * dbToUnit (m.peakDrawn);
-        g.setColour (m.peakDrawn > -1.0f ? Theme::hot : Theme::text.withAlpha (0.85f));
-        g.fillRect (juce::Rectangle<float> (juce::jmin (px, track.getRight() - 1.5f), track.getY() - 1.5f, 1.5f, track.getHeight() + 3.0f));
+        const float topDb = kMinDb + 2.0f * (float) (i + 1);
+        const auto on = topDb > -2.0f ? Theme::hot : (topDb > -6.0f ? Theme::lamp : Theme::textDim);
+        const float amount = i == peakSeg ? 1.0f : juce::jlimit (0.0f, 1.0f, lit - (float) i);
+        g.setColour (Theme::bg0.withAlpha (0.85f).interpolatedWith (on, amount));
+        g.fillRect (juce::Rectangle<float> (track.getX() + (float) i * (segW + gap), track.getY(), segW, track.getHeight()));
     }
 }
 
@@ -324,10 +298,8 @@ juce::String BottomStrip::getTooltip()
         if (barHead[(size_t) i].getUnion (barTrack[(size_t) i]).expanded (4.0f, 4.0f).contains (p))
             return kBarTips[i];
 
-    if (chipArea.contains (p) && autoText.isNotEmpty())
-        return "Auto Gain is correcting the level by this much so the effect does not just sound louder.";
     if (rightArea.contains (p))
-        return "Input and output levels (bars, dBFS) and short-term loudness (LUFS). With Auto Gain on, "
-               "OUT stays close to IN while you turn MAGIC.";
-    return "Engine activity: each meter shows how hard that stage of CHARM is working right now.";
+        return "Input and output levels (bars: RMS, dBFS, with peak hold) and short-term loudness (LUFS). "
+               "With Auto Gain on, OUT stays close to IN while you turn MAGIC.";
+    return "Engine: each meter shows how deep that stage works (set by MAGIC and MIX) while signal passes through it.";
 }

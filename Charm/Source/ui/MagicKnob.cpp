@@ -16,7 +16,10 @@ namespace
     constexpr float kDiscR      = 98.0f;           // cap
     constexpr float kFaceR      = 88.0f;           // flat top inside the knurled skirt
     constexpr float kFocusR     = kTickOuter + 3.0f;
-    constexpr float kDirtyR     = kSegOuter + 3.0f;   // everything that moves with the value
+
+    // readout window under the dial (component-local, centred on the knob): MAGIC value | flavour
+    constexpr float kWinW = 168.0f, kWinH = 44.0f, kWinTop = 296.0f, kWinSplit = 62.0f;
+    constexpr float kChainY = 345.0f;   // signal-chain legend under the window
     constexpr float kGrabRadius = kSegOuter + 14.0f;
 
     // interaction
@@ -152,10 +155,10 @@ MagicKnob::MagicKnob (juce::AudioProcessorValueTreeState& state)
     setTooltip ("MAGIC - turn it up for more of the selected flavour.\n"
                 "Drag up/down or around the ring. Hold Shift for fine moves, double-click to reset.");
 
-    numberFont  = Theme::font (46.0f);
-    captionFont = Theme::caps (8.5f, 0.22f);
-    nameFont    = Theme::font (13.0f, true).withExtraKerningFactor (0.02f);
-    chainFont   = Theme::caps (7.5f, 0.06f);
+    numberFont  = Theme::font (24.0f);
+    captionFont = Theme::caps (9.0f, 0.1f);
+    nameFont    = Theme::font (15.0f, true);
+    chainFont   = Theme::caps (9.5f, 0.08f);
 
     magicParam = apvts.getParameter (kMagicID);
     flavourValue = apvts.getRawParameterValue (kFlavourID);
@@ -191,7 +194,7 @@ void MagicKnob::parameterChanged (float newValue)
 
     value = v;
     rebuildText();
-    repaintKnob (kDirtyR);
+    repaint();   // ring, pointer and the readout window
 
     if (auto* h = getAccessibilityHandler())
         h->notifyAccessibilityEvent (juce::AccessibilityEvent::valueChanged);
@@ -295,7 +298,10 @@ void MagicKnob::resized()
                                                 .translated (centre.x, centre.y));
     }
 
-    layoutLine (captionText, captionFont, "MAGIC", centre.x, centre.y - 42.0f, true);
+    window = { centre.x - kWinW * 0.5f, kWinTop, kWinW, kWinH };
+    captionText.clear();
+    captionText.addLineOfText (captionFont, "MAGIC", window.getX() + 10.0f, window.getY() + 14.0f);
+    captionText.addLineOfText (captionFont, "FLAVOUR", window.getX() + kWinSplit + 10.0f, window.getY() + 14.0f);
     shownNumber = shownFlavour = -1;
     rebuildText();
 
@@ -438,7 +444,7 @@ void MagicKnob::syncFlavour()
     if (f != shownFlavour)
     {
         rebuildText();
-        repaintKnob (kDiscR);
+        repaint (window.getUnion ({ 0.0f, kChainY, (float) getWidth(), (float) getHeight() - kChainY }).getSmallestIntegerContainer());
     }
 }
 
@@ -456,7 +462,8 @@ void MagicKnob::rebuildText()
     if (number != shownNumber)
     {
         shownNumber = number;
-        layoutLine (numberText, numberFont, juce::String (number), centre.x, centre.y - 3.0f, true);
+        numberText.clear();
+        numberText.addLineOfText (numberFont, juce::String (number), window.getX() + 10.0f, window.getBottom() - 9.0f);
     }
 
     const int f = flavourValue != nullptr
@@ -465,12 +472,9 @@ void MagicKnob::rebuildText()
     if (f != shownFlavour)
     {
         shownFlavour = f;
-        layoutLine (nameText, nameFont, charm::flavourName (f), centre.x, centre.y + 35.0f, false);
-
-        chainText.clear();
-        chainText.addFittedText (chainFont, juce::String::fromUTF8 (charm::flavourChain (f)),
-                                 centre.x - 71.0f, centre.y + 44.0f, 142.0f, 11.0f,
-                                 juce::Justification::centredTop, 1, 0.85f);
+        nameText.clear();
+        nameText.addLineOfText (nameFont, charm::flavourName (f), window.getX() + kWinSplit + 10.0f, window.getBottom() - 10.0f);
+        layoutLine (chainText, chainFont, juce::String::fromUTF8 (charm::flavourChain (f)), centre.x, kChainY + 10.0f, false);
         plateImage = {};   // the static text is composed into the plate cache
     }
 }
@@ -480,10 +484,11 @@ void MagicKnob::rebuildText()
 
 void MagicKnob::renderPlateBase (float scale)
 {
-    const float extent = kNumeralR + 12.0f;
-    const int w = juce::jmax (8, (int) std::ceil (2.0f * extent * scale));
-    plateArea = squareAround (extent).withSize ((float) w / scale, (float) w / scale);
-    plateBase = juce::Image (juce::Image::ARGB, w, w, true);
+    // the whole component: dial, readout window and legend
+    const int w = juce::jmax (8, (int) std::ceil ((float) getWidth() * scale));
+    const int h = juce::jmax (8, (int) std::ceil ((float) getHeight() * scale));
+    plateArea = { 0.0f, 0.0f, (float) w / scale, (float) h / scale };
+    plateBase = juce::Image (juce::Image::ARGB, w, h, true);
     plateImage = {};
 
     juce::Graphics ig (plateBase);
@@ -493,7 +498,7 @@ void MagicKnob::renderPlateBase (float scale)
     juce::Path disc;
     disc.addEllipse (squareAround (kDiscR));
     {
-        juce::Image shadow (juce::Image::SingleChannel, w, w, true);
+        juce::Image shadow (juce::Image::SingleChannel, w, h, true);
         {
             juce::Graphics sg (shadow);
             sg.setColour (juce::Colours::white);
@@ -501,7 +506,7 @@ void MagicKnob::renderPlateBase (float scale)
         }
         std::vector<float> plane;
         readPlane (shadow, plane);
-        blurPlane (plane, w, w, juce::roundToInt (5.0f * scale));
+        blurPlane (plane, w, h, juce::roundToInt (5.0f * scale));
         writePlane (plane, shadow);
         ig.setColour (juce::Colours::black.withAlpha (0.85f));
         ig.drawImageAt (shadow, 0, 0, true);
@@ -509,17 +514,24 @@ void MagicKnob::renderPlateBase (float scale)
 
     ig.addTransform (toPx);
 
-    // printed scale: major ticks and numerals 0..10
-    ig.setFont (Theme::font (9.0f));
+    // printed scale: major ticks and numerals 0..100, the same units as the readout
+    ig.setFont (Theme::font (9.5f));
     for (int k = 0; k <= 10; ++k)
     {
         const float a = kStartAngle + kSweep * (float) k / 10.0f;
         ig.setColour (Theme::textFaint);
         ig.drawLine (juce::Line<float> (pointOnCircle (kTickInner, a), pointOnCircle (kTickOuter, a)), 1.2f);
-        const auto p = pointOnCircle (kNumeralR, a);
+        const auto p = pointOnCircle (kNumeralR + (k == 10 ? 3.0f : 0.0f), a);
         ig.setColour (k == 0 || k == 10 ? Theme::textDim : Theme::textFaint);
-        ig.drawText (juce::String (k), juce::Rectangle<float> (20.0f, 12.0f).withCentre (p), juce::Justification::centred, false);
+        ig.drawText (juce::String (k * 10), juce::Rectangle<float> (26.0f, 12.0f).withCentre (p), juce::Justification::centred, false);
     }
+
+    // readout window: a recessed well with a divider between the two fields
+    ig.setColour (Theme::bg0.withAlpha (0.8f));
+    ig.fillRoundedRectangle (window, 4.0f);
+    ig.setColour (Theme::line);
+    ig.drawRoundedRectangle (window.reduced (0.5f), 4.0f, 1.0f);
+    ig.fillRect (juce::Rectangle<float> (window.getX() + kWinSplit, window.getY() + 8.0f, 1.0f, window.getHeight() - 16.0f));
 
     // LED wells: dark, with a faint tint of the lamp behind the lens
     ig.setColour (Theme::bg0.interpolatedWith (Theme::lamp, 0.08f));
@@ -559,15 +571,15 @@ void MagicKnob::renderPlateBase (float scale)
 
 void MagicKnob::composePlate (float scale)
 {
-    // the base plus the static text (caption, flavour name, signal chain); cheap, redone on flavour change
+    // the base plus the static text (field captions, flavour name, signal chain); cheap, redone on flavour change
     plateImage = plateBase.createCopy();
     juce::Graphics ig (plateImage);
     ig.addTransform (juce::AffineTransform::translation (-plateArea.getX(), -plateArea.getY()).scaled (scale));
-    ig.setColour (Theme::textFaint);
-    captionText.draw (ig);
     ig.setColour (Theme::textDim);
+    captionText.draw (ig);
+    ig.setColour (Theme::text);
     nameText.draw (ig);
-    ig.setColour (Theme::textFaint);
+    ig.setColour (Theme::textDim);
     chainText.draw (ig);
 }
 
@@ -598,19 +610,23 @@ void MagicKnob::paint (juce::Graphics& g)
     g.setImageResamplingQuality (juce::Graphics::lowResamplingQuality);
     drawCached (g, plateImage, plateArea);
 
-    // LED ring: segments light up to the value; the last one lights partly, so the ring moves smoothly
-    const float lit = value * (float) kSegments;
+    // LED ring: segment i sits at value i / (kSegments - 1), the same place as the pointer and the printed scale.
+    // It is fully lit once the value reaches it; the next one lights partly, so the ring moves smoothly.
+    const float pos = value * (float) (kSegments - 1);
     const auto well = Theme::bg0.interpolatedWith (Theme::lamp, 0.08f);
-    for (int i = 0; i < kSegments && (float) i < lit; ++i)
+    for (int i = 0; i < kSegments; ++i)
     {
-        g.setColour (well.interpolatedWith (Theme::lamp, juce::jlimit (0.0f, 1.0f, lit - (float) i)));
+        const float amount = i == 0 ? (value > 0.0005f ? 1.0f : 0.0f) : juce::jlimit (0.0f, 1.0f, pos - (float) (i - 1));
+        if (amount <= 0.0f)
+            break;
+        g.setColour (well.interpolatedWith (Theme::lamp, amount));
         g.fillPath (segments[(size_t) i]);
     }
 
-    // pointer: a line across the knurled skirt
+    // pointer: a line from the middle of the cap out across the knurled skirt
     const float a = kStartAngle + value * kSweep;
     g.setColour (Theme::text);
-    g.drawLine (juce::Line<float> (pointOnCircle (kFaceR - 1.0f, a), pointOnCircle (kDiscR - 0.5f, a)), 3.0f);
+    g.drawLine (juce::Line<float> (pointOnCircle (kFaceR * 0.45f, a), pointOnCircle (kDiscR - 0.5f, a)), 3.0f);
 
     g.setColour (Theme::text);
     numberText.draw (g);

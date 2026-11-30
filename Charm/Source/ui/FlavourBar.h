@@ -7,8 +7,8 @@
 /**
     Flavour selector (428 x 50 design units): six mode keys bound to the "FLAVOUR" choice parameter.
 
-    Each key is a hardware-style key with a small LED and the flavour's name. The selected key is latched
-    in and its LED is lit in that flavour's colour; the LED fades over ~70 ms when the selection moves.
+    Each key is a hardware-style key with a small LED and the flavour's name. The selected key's LED is lit in
+    the lamp colour and its legend is the brightest; the LED fades over ~70 ms when the selection moves.
 
     Click selects (one undoable gesture). With keyboard focus: Left/Right (and Home/End) move the
     selection. Each chip is an accessible radio button with the flavour tagline as its tooltip.
@@ -20,7 +20,7 @@ public:
     explicit FlavourBar (juce::AudioProcessorValueTreeState&);
     ~FlavourBar() override;
 
-    /** The editor's current (cross-faded) accent; used for the keyboard focus ring. */
+    /** The lamp colour: the selected key's LED and the keyboard focus ring. */
     void setAccent (juce::Colour);
 
     /** Currently selected flavour index (test hook). */
@@ -55,7 +55,7 @@ private:
 
     int selected = 0;
     bool showFocusRing = false;
-    juce::Colour accent { 0xffe9a93b };   // focus ring (the lamp colour)
+    juce::Colour accent { 0xffe9a93b };   // the lamp colour
     double lastTickMs = 0.0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (FlavourBar)

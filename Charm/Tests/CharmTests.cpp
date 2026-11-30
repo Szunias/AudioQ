@@ -794,14 +794,23 @@ void p15Editor()
     }
 
     {
-        // the Listen key's other states, for visual checks: listening (half way, on silence) and nothing heard
+        // the Listen key's other states, for visual checks: listening (part way through music) and nothing heard.
+        // Progress counts only audio with signal: 2 s of silence leave it at 0, 1.2 s of music take it to 40 % of the
+        // 3 s of fresh audio Listen waits for once the history (silent here) did not answer.
         Rig rig (sr);
         std::unique_ptr<juce::AudioProcessorEditor> ed (rig.p->createEditor());
         auto* ce = dynamic_cast<CharmAudioProcessorEditor*> (ed.get());
         rig.p->startListening();
-        const Vec silence ((size_t) (3.2 * sr), 0.0f);
+        const Vec silence ((size_t) (2.0 * sr), 0.0f);
         rig.run (silence, silence);
         waitFor ([] { return false; }, 0.4);
+        const float afterSilence = rig.p->getListenProgress();
+        const auto music = sig::fullMix (sr, 1.2);
+        rig.run (music, music);
+        waitFor ([] { return false; }, 0.4);
+        const float afterMusic = rig.p->getListenProgress();
+        report ("P15", "Listen progress counts only audio with signal", afterSilence < 0.01f && std::abs (afterMusic - 0.4f) < 0.05f,
+                juce::String (afterSilence, 2) + " after 2 s of silence, " + juce::String (afterMusic, 2) + " after 1.2 s of music");
         if (ce != nullptr) for (int k = 0; k < 12; ++k) ce->refreshFromProcessor();
         const bool listening = rig.p->getListenState() == CharmAudioProcessor::ListenState::listening;
         auto f1 = save (*ed, "charm_listening.png", 2.0f);

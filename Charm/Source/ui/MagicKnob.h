@@ -10,8 +10,8 @@
       - a printed scale (major ticks and numerals 0..10);
       - a ring of 41 LED segments that light up to the value in the lamp colour (the last segment lights
         partly, so the ring moves smoothly);
-      - a matte cap with a knurled skirt and an off-white pointer line across the skirt;
-      - on the cap: the value, the "MAGIC" legend, the flavour name and its signal chain.
+      - a plain matte cap with a knurled skirt and an off-white pointer line;
+      - under the dial, a recessed readout window (MAGIC value | flavour) and the flavour's signal chain.
 
     Nothing on it animates by itself: it changes only when the value or the flavour changes.
 
@@ -107,7 +107,7 @@ private:
     // cache at physical scale
     float cacheScale = 0.0f;
     juce::Image plateBase, plateImage;   // scale + wells + cap; plateImage adds the static text
-    juce::Rectangle<float> plateArea;
+    juce::Rectangle<float> plateArea, window;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MagicKnob)
 };

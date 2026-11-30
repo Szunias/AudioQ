@@ -29,12 +29,12 @@ inline const char* flavourName (int f)
 inline const char* flavourTagline (int f)
 {
     static const char* lines[] = {
-        "Tape delay (dotted 1/8 and 1/4) with wow and tape saturation; the repeats get darker as MAGIC rises.",
+        "Tape delay (dotted 1/8 and 1/4 by default) with wow and tape saturation; the repeats get darker as MAGIC rises.",
         "Large diffuse hall (2 to 6 s decay) with chorus and soft, diffused echoes; a touch of shimmer at the top.",
-        "Octave-up shimmer into a long, bright hall (3 to 10 s decay) with ping-pong echoes.",
-        "Saturation that gets harder as MAGIC rises, short 1/16 and 1/8 slaps and a moving filter.",
-        "Mid/side widening, short 11 / 17 ms side delays, chorus and a small room.",
-        "Dark ping-pong echoes (dotted 1/8) with high feedback, a moving filter and tape age.",
+        "Pitched shimmer (an octave up by default) into a long, bright hall (3 to 10 s decay) with ping-pong echoes.",
+        "Saturation that gets harder as MAGIC rises, short slaps (1/16 and 1/8 by default) and a moving filter.",
+        "Mid/side widening, Haas taps (11 ms left, 17 ms right), chorus and a small room.",
+        "Dark ping-pong echoes (dotted 1/8 by default) with high feedback, a moving filter and tape age.",
     };
     return lines[std::clamp (f, 0, (int) numFlavours - 1)];
 }
@@ -45,7 +45,7 @@ inline const char* flavourChain (int f)
     static const char* lines[] = {
         "TAPE DELAY \xc2\xb7 WOW \xc2\xb7 SATURATION",
         "HALL \xc2\xb7 CHORUS \xc2\xb7 DIFFUSE ECHO",
-        "SHIMMER +12 \xc2\xb7 LONG HALL",
+        "SHIMMER \xc2\xb7 LONG HALL \xc2\xb7 PING-PONG",
         "DRIVE \xc2\xb7 SLAP \xc2\xb7 FILTER",
         "M/S WIDTH \xc2\xb7 HAAS \xc2\xb7 CHORUS",
         "PING-PONG \xc2\xb7 FILTER \xc2\xb7 TAPE",

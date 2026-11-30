@@ -8,9 +8,10 @@
     The bottom strip (852 x 54 design units).
 
     Left (~60 %): "ENGINE" and five segmented LED meters (DRIVE, ECHO, SPACE, MOTION, WIDTH) that show
-    how hard each stage is working right now; the echo meter also shows its timing ("1/8. 281 ms").
-    Right (~40 %): IN / OUT level meters (-60..0 dBFS, peak hold), short-term loudness readouts and an
-    AUTO readout with the auto-gain correction when it is non-zero. Purely informative (no parameters).
+    how deep each stage works while signal passes through it (dark in silence); the echo meter also shows its
+    timing ("1/8. 281 ms").
+    Right (~40 %): IN / OUT level meters (30 LED segments, -60..0 dBFS, peak hold) with a dBFS scale, and
+    short-term loudness readouts. Purely informative (no parameters).
 */
 class BottomStrip : public juce::Component,
                     public juce::TooltipClient
@@ -43,9 +44,10 @@ private:
     std::array<float, kNumBars> barShown {}, barDrawn {};
     std::array<juce::Rectangle<float>, kNumBars> barTrack, barHead;
     Meter inMeter, outMeter;
-    juce::Rectangle<float> inTrack, outTrack, inReadout, outReadout, chipArea, leftArea, rightArea;
+    juce::Rectangle<float> inTrack, outTrack, inReadout, outReadout, scaleRow, leftArea, rightArea;
 
-    juce::String echoText, inText, outText, autoText;
+    juce::String echoText, inText, outText;
+    float presence = 0.0f;   // 0..1: signal passing (input or wet bus above about -60 dBFS)
     juce::Colour accent { 0xffe9a93b };
     double lastTime = 0.0;
     int textCounter = 0;

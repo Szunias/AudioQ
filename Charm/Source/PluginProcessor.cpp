@@ -3,7 +3,9 @@
 
 namespace
 {
-    constexpr double kListenSeconds = 6.0;    // fresh material Listen waits for when the history is empty / silent
+    constexpr double kListenSeconds = 6.0;          // window after which Listen gives up whatever it heard
+    constexpr double kFreshSeconds = 3.0;           // audio with signal Listen waits for when the history did not answer
+    constexpr double kSilenceGiveUpSeconds = 3.0;   // continuous silence after which Listen reports "no signal"
 
     juce::String percent (float v, int) { return juce::String (juce::roundToInt (v * 100.0f)) + " %"; }
 
@@ -84,9 +86,13 @@ public:
 
             // 1) Try the history first: if the last seconds already held music, answer at once.
             // 2) Otherwise wait for fresh audio and retry every 250 ms.
-            const double needed = kListenSeconds * owner.currentSampleRate;
-            const double have = owner.samplesSinceListen.load();
-            owner.listenProgress.store ((float) juce::jlimit (0.0, 1.0, have / needed));
+            const double sr = owner.currentSampleRate;
+            const double window = kListenSeconds * sr;
+            const double fresh = kFreshSeconds * sr;
+            const double have = owner.samplesSinceListen.load();     // time since the press
+            const double heard = owner.signalSinceListen.load();     // ... of it with signal
+            const double silent = owner.silentRun.load();            // current run of silence
+            owner.listenProgress.store ((float) juce::jlimit (0.0, 1.0, heard / fresh));
 
             charm::Analyzer::Report r {};
             bool ok = false;
@@ -94,8 +100,11 @@ public:
                 const juce::ScopedLock sl (owner.analyzerLock);   // prepareToPlay may re-prepare the analyser
                 ok = owner.analyzer.analyse (r);
             }
+            // The first attempt (right after the press) may answer from the history alone; every later one waits
+            // for kFreshSeconds of new audio with signal, so a few hundred ms of music never decide the result.
             const bool usable = ok && ! r.silent;
-            if (usable && (attemptsOnHistory++ == 0 || have >= needed * 0.5))
+            const bool firstAttempt = attemptsOnHistory++ == 0;
+            if (usable && (firstAttempt || heard >= fresh))
             {
                 const auto s = charm::Analyzer::suggest (r);
                 const auto msg = describeResult (r, s);   // built here: published together with the report
@@ -105,7 +114,7 @@ public:
                     owner.triggerAsyncUpdate();
                 attemptsOnHistory = 0;
             }
-            else if (have >= needed * 2.0)
+            else if ((silent >= kSilenceGiveUpSeconds * sr && heard < fresh) || have >= window * 2.0)
             {
                 if (publish (request, ListenState::failed,
                              "Start playback of the part you want to treat, then press Listen again.", nullptr, nullptr))
@@ -130,6 +139,7 @@ private:
         {
             owner.lastReport = *r;
             owner.lastSuggestion = *s;
+            owner.resultApplied.store (false);
             owner.pendingSuggestion = *s;
             owner.suggestionPending = true;
             owner.pendingRequest = request;
@@ -319,7 +329,20 @@ void CharmAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
     // Listen assistant: always feed the analyser (wait-free, cheap: it decimates internally)
     analyzer.push (L, R, n);
     if (listenState.load (std::memory_order_relaxed) == ListenState::listening)
+    {
+        // progress counts only audio that carries signal (peak above -60 dBFS); a run of silence is counted apart
+        float peak = 0.0f;
+        for (int i = 0; i < n; ++i)
+            peak = juce::jmax (peak, std::abs (L[i]), std::abs (R[i]));
         samplesSinceListen.store (samplesSinceListen.load (std::memory_order_relaxed) + n, std::memory_order_relaxed);
+        if (peak > 0.001f)
+        {
+            signalSinceListen.store (signalSinceListen.load (std::memory_order_relaxed) + n, std::memory_order_relaxed);
+            silentRun.store (0.0, std::memory_order_relaxed);
+        }
+        else
+            silentRun.store (silentRun.load (std::memory_order_relaxed) + n, std::memory_order_relaxed);
+    }
 
     // Bypass crossfade (20 ms). While fully bypassed the engine idles: its state is dropped once (cheap) and
     // the delay memory (up to ~6 MB at 192 kHz) is zeroed in bounded slices over the following bypassed
@@ -377,6 +400,8 @@ void CharmAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 void CharmAudioProcessor::startListening()
 {
     samplesSinceListen.store (0.0);
+    signalSinceListen.store (0.0);
+    silentRun.store (0.0);
     listenProgress.store (0.0f);
     listenThread->resetAttempts();
     {
@@ -428,7 +453,11 @@ void CharmAudioProcessor::handleAsyncUpdate()
         if (suggestionPending && pendingRequest == listenRequest.load()) { r = lastReport; s = pendingSuggestion; apply = true; }
         suggestionPending = false;
     }
-    if (apply) applySuggestion (r, s);
+    if (apply)
+    {
+        applySuggestion (r, s);
+        resultApplied.store (true);
+    }
 }
 
 void CharmAudioProcessor::setParam (const char* id, float plainValue)
@@ -454,8 +483,11 @@ void CharmAudioProcessor::applySuggestion (const charm::Analyzer::Report& r, con
     // saw (standalone, SYNC off, no playhead, or a host that sends no BPM: video editors, some VST3 hosts without
     // kTempoValid), not just the SYNC switch: with SYNC on and no host clock the echoes run at the manual BPM.
     const bool hostTempoInUse = pSync->load() > 0.5f && hostTempoSeen.load (std::memory_order_relaxed);
-    if (! hostTempoInUse && r.bpmConfidence >= 0.35f && r.bpm >= 40.0f && r.bpm <= 240.0f)
+    const bool reliable = r.bpmConfidence >= 0.35f && r.bpm >= 40.0f && r.bpm <= 240.0f;
+    if (! hostTempoInUse && reliable)
         setParam (ParamIDs::bpm, r.bpm);
+    listenTempoBpm.store (reliable ? r.bpm : 0.0f);
+    listenTempo.store (hostTempoInUse ? ListenTempo::host : (reliable ? ListenTempo::adopted : ListenTempo::none));
 }
 
 void CharmAudioProcessor::surprise (bool changeFlavour)
