@@ -875,8 +875,15 @@ void p15Editor()
         const bool listening = rig.p->getListenState() == CharmAudioProcessor::ListenState::listening;
         auto f1 = save (*ed, "charm_listening.png", 2.0f);
         report ("P15", "Listen key renders while listening", listening && f1.existsAsFile(), f1.getFullPathName());
-        const Vec more ((size_t) (10.0 * sr), 0.0f);
-        rig.run (more, more);
+    }
+    {
+        // nothing heard: silence only (music followed by silence is answered from the music, by design)
+        Rig rig (sr);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (rig.p->createEditor());
+        auto* ce = dynamic_cast<CharmAudioProcessorEditor*> (ed.get());
+        rig.p->startListening();
+        const Vec silence ((size_t) (4.0 * sr), 0.0f);
+        rig.run (silence, silence);
         waitFor ([&] { return rig.p->getListenState() == CharmAudioProcessor::ListenState::failed; }, 3.0);
         if (ce != nullptr) for (int k = 0; k < 12; ++k) ce->refreshFromProcessor();
         auto f2 = save (*ed, "charm_listen_failed.png", 2.0f);
