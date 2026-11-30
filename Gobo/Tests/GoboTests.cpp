@@ -10,6 +10,7 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "PluginProcessor.h"
+#include "PluginEditor.h"
 #include "dsp/PathAnalysis.h"
 #include "dsp/RealFFT.h"
 #include "TestSignals.h"
@@ -725,6 +726,42 @@ void t10Invariance()
     }
 }
 
+void t10bOversizeBlocks()
+{
+    // Some hosts send blocks larger than announced in prepareToPlay; output must stay identical.
+    const double sr = 48000.0;
+    auto path = sig::roomPath (sr, 4.1, 0.35, 50.0, -18.0f, 7);
+    auto sc = makeScenario (sr, 3.0, path, 0.0, true, 9);
+    Rig ref (sr, 512, 1, 2);
+    auto a = ref.run ({ sc.mic }, { sc.ref, sc.ref });
+
+    GoboAudioProcessor p;
+    juce::AudioProcessor::BusesLayout l;
+    l.inputBuses.add (juce::AudioChannelSet::mono());
+    l.inputBuses.add (juce::AudioChannelSet::stereo());
+    l.outputBuses.add (juce::AudioChannelSet::mono());
+    p.setBusesLayout (l);
+    p.setRateAndBufferSizeDetails (sr, 64);
+    p.prepareToPlay (sr, 64);                       // announces 64...
+    const int n = (int) sc.mic.size(), big = 3000;  // ...delivers 3000
+    juce::AudioBuffer<float> buf (3, big);
+    juce::MidiBuffer midi;
+    Vec out ((size_t) n, 0.0f);
+    for (int pos = 0; pos < n; pos += big)
+    {
+        const int m = juce::jmin (big, n - pos);
+        buf.setSize (3, m, false, false, true);
+        buf.copyFrom (0, 0, sc.mic.data() + pos, m);
+        buf.copyFrom (1, 0, sc.ref.data() + pos, m);
+        buf.copyFrom (2, 0, sc.ref.data() + pos, m);
+        p.processBlock (buf, midi);
+        std::copy (buf.getReadPointer (0), buf.getReadPointer (0) + m, out.begin() + pos);
+    }
+    double maxDiff = 0.0;
+    for (int i = 0; i < n; ++i) maxDiff = juce::jmax (maxDiff, (double) std::abs (out[(size_t) i] - a[0][(size_t) i]));
+    report ("T10", "blocks larger than announced: identical output", maxDiff == 0.0, "max diff " + juce::String (maxDiff));
+}
+
 void t12Adversarial()
 {
     const double sr = 48000.0;
@@ -885,6 +922,298 @@ void t15bParamRecall()
     report ("T15", "all parameters restored by setStateInformation", bad == 0, juce::String (bad) + " mismatches, " + juce::String ((int) state.getSize()) + " bytes");
 }
 
+
+void t19Nonlinear()
+{
+    const double sr = 48000.0;
+    const double secs = quick ? 10.0 : 14.0;
+    const int n = (int) (sr * secs);
+    auto b = sig::beat (sr, n, 191);
+    Vec ref = sig::add (b.first, b.second);
+    for (auto& x : ref) x *= 0.5f;
+    // overdriven monitor: soft clip before the room
+    Vec driven (ref);
+    const float k = std::tanh (1.5f);
+    float pk = 0.0f;
+    for (auto x : ref) pk = juce::jmax (pk, std::abs (x));
+    for (auto& x : driven) x = std::tanh (1.5f * x / pk) / k * pk;
+    auto bleed = sig::convolve (driven, sig::roomPath (sr, 4.1, 0.35, 120.0, -18.0f, 7));
+
+    for (float res : { 0.0f, 0.6f })
+    {
+        Rig rig (sr, 512, 1, 1);
+        rig.set (ids::pathLength, 120.0f);
+        rig.set (ids::residual, res);
+        auto out = rig.run ({ bleed }, { ref });
+        const double e = erle (out[0], bleed, {}, rig.latency(), sr, secs - 4.0, secs);
+        if (res == 0.0f) report ("T19", "overdriven speaker: linear ERLE >= 15 dB", e >= 15.0, dB (e));
+        else             report ("T19", "overdriven speaker + residual 60 %: total >= 20 dB", e >= 20.0, dB (e));
+    }
+}
+
+void t20MovingPath()
+{
+    const double sr = 48000.0;
+    const double secs = 12.0;
+    const int n = (int) (sr * secs);
+    auto ref = sig::pink (n, 201, 0.2f);
+    // direct delay modulated 2.0 -> 2.4 -> 2.0 ms over 6 s (windowed-sinc fractional delay)
+    Vec bleed ((size_t) n, 0.0f);
+    const float g = juce::Decibels::decibelsToGain (-18.0f);
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = i / sr;
+        const double d = (2.2 - 0.2 * std::cos (2.0 * juce::MathConstants<double>::pi * t / 6.0)) * 0.001 * sr;
+        const int i0 = (int) std::floor (i - d);
+        double acc = 0.0;
+        for (int j = i0 - 16; j <= i0 + 16; ++j)
+        {
+            if (j < 0 || j >= n) continue;
+            const double x = (i - d) - j;
+            const double sinc = std::abs (x) < 1e-9 ? 1.0 : std::sin (juce::MathConstants<double>::pi * x) / (juce::MathConstants<double>::pi * x);
+            const double w = 0.5 + 0.5 * std::cos (juce::MathConstants<double>::pi * x / 17.0);
+            acc += ref[(size_t) j] * sinc * w;
+        }
+        bleed[(size_t) i] = (float) acc * g;
+    }
+    {
+        // the speaker/room band-limits the bleed (as in every other path)
+        using C = juce::dsp::IIR::Coefficients<float>;
+        juce::dsp::IIR::Filter<float> hp (C::makeHighPass (sr, 80.0)), lp (C::makeLowPass (sr, 8000.0));
+        for (auto& v : bleed) v = lp.processSample (hp.processSample (v));
+    }
+    auto voice = sig::voice (sr, n, 202);
+    sig::scaleTo (voice, bleed, -6.0);
+    auto mic = sig::add (bleed, voice);
+
+    Rig rig (sr, 512, 1, 1);
+    rig.set (ids::residual, 0.0f);
+    rig.set (ids::pathLength, 40.0f);
+    rig.set (ids::speed, 1.0f);   // moving performers: fastest tracking
+    auto out = rig.run ({ mic }, { ref });
+    std::vector<double> e;
+    for (double t = 2.0; t + 0.5 <= secs; t += 0.5)
+        e.push_back (erle (out[0], bleed, voice, rig.latency(), sr, t, t + 0.5));
+    std::sort (e.begin(), e.end());
+    const double med = e[e.size() / 2];
+    report ("T20", "moving singer (0.2 ms/s, Speed 100 %): median ERLE >= 14 dB", med >= 14.0, dB (med));
+
+    const Vec micAl = delayed (mic, rig.latency());
+    double worst = -100.0;
+    const int win = (int) (0.2 * sr);
+    for (int a = rig.latency(); a + win < n; a += win)
+        worst = juce::jmax (worst, ratioDb (sig::energy (out[0], a, a + win), sig::energy (micAl, a, a + win)));
+    report ("T20", "moving singer: never louder than +0.5 dB", worst <= 0.5, dB (worst));
+}
+
+void t21AutoRef()
+{
+    const double sr = 48000.0;
+    const double secs = 16.0;
+    const int n = (int) (sr * secs);
+    auto pl = sig::roomPath (sr, 3.0, 0.2, 60.0, -18.0f, 3);
+    auto pr = sig::roomPath (sr, 5.5, 0.2, 60.0, -20.0f, 4);
+
+    // (i) correlated stereo reference: stays mono-sum
+    {
+        auto x = sig::pink (n, 211, 0.2f);
+        Vec xr (x);
+        for (size_t i = 0; i < xr.size(); ++i) xr[i] = 0.98f * x[i] + 0.02f * x[(i * 7919) % xr.size()];
+        auto bleed = sig::add (sig::convolve (x, pl), sig::convolve (xr, pr));
+        Rig rig (sr, 512, 1, 2);
+        rig.set (ids::residual, 0.0f);
+        rig.run ({ bleed }, { x, xr });
+        auto& tb = rig.p->getTelemetry(); tb.acquire();
+        report ("T21", "auto: correlated stereo reference stays mono-sum", tb.front().refModeInEffect == 0,
+                "C_LR " + juce::String (tb.front().refCoherence, 3));
+    }
+    // (ii) decorrelated stereo reference with distinct paths: promotes to dual and beats mono
+    {
+        auto l = sig::pink (n, 212, 0.2f), r = sig::pink (n, 213, 0.2f);
+        auto bleed = sig::add (sig::convolve (l, pl), sig::convolve (r, pr));
+        double eAuto = 0, eMono = 0;
+        int mode = -1;
+        for (int m : { 0, 1 })
+        {
+            Rig rig (sr, 512, 1, 2);
+            rig.set (ids::residual, 0.0f);
+            rig.set (ids::refMode, (float) m);
+            auto out = rig.run ({ bleed }, { l, r });
+            const double e = erle (out[0], bleed, {}, rig.latency(), sr, secs - 3.0, secs);
+            if (m == 0) { eAuto = e; auto& tb = rig.p->getTelemetry(); tb.acquire(); mode = tb.front().refModeInEffect; }
+            else eMono = e;
+        }
+        report ("T21", "auto: decorrelated reference promotes to dual, ERLE >= mono + 6 dB", mode == 1 && eAuto >= eMono + 6.0,
+                "auto " + dB (eAuto) + " vs mono " + dB (eMono));
+    }
+}
+
+void t22OffsetFinder()
+{
+    const double sr = 48000.0;
+    for (double offMs : { 37.0, 187.0, 480.0, -6.0 })
+    {
+        const double secs = 16.0;
+        const int n = (int) (sr * secs);
+        auto ref = sig::pink (n, 221, 0.2f);
+        auto bl = sig::convolve (ref, sig::roomPath (sr, 0.0, 0.15, 40.0, -16.0f, 5));
+        Vec bleed ((size_t) n, 0.0f), refIn ((size_t) n, 0.0f);
+        const int o = (int) std::round (std::abs (offMs) * 0.001 * sr);
+        for (int i = 0; i < n; ++i)
+        {
+            bleed[(size_t) i] = offMs >= 0 ? (i >= o ? bl[(size_t) (i - o)] : 0.0f) : bl[(size_t) i];
+            refIn[(size_t) i] = offMs >= 0 ? ref[(size_t) i] : (i >= o ? ref[(size_t) (i - o)] : 0.0f);
+        }
+        Rig rig (sr, 512, 1, 1);
+        rig.set (ids::residual, 0.0f);
+        rig.set (ids::pathLength, 40.0f);
+        rig.p->startOffsetSearch();
+        const int half = n / 2;
+        rig.run ({ Vec (bleed.begin(), bleed.begin() + half) }, { Vec (refIn.begin(), refIn.begin() + half) });
+        for (int k = 0; k < 50 && rig.p->getOffsetStatus().stage == OffsetFinder::Stage::analysing; ++k)
+            juce::Thread::sleep (20);
+        const auto st = rig.p->getOffsetStatus();
+        const bool found = st.stage == OffsetFinder::Stage::found && std::abs (st.lagMs - offMs) <= 0.25;
+        rig.p->applyFoundOffset();
+        auto out = rig.run ({ Vec (bleed.begin() + half, bleed.end()) }, { Vec (refIn.begin() + half, refIn.end()) });
+        const Vec tail (bleed.begin() + half, bleed.end());
+        const double e = erle (out[0], tail, {}, rig.latency(), sr, 4.0, secs / 2.0);
+        report ("T22", "offset finder " + juce::String (offMs, 0) + " ms: detected +-0.25 ms, ERLE >= 25 dB after Apply",
+                found && e >= 25.0, "found " + juce::String (st.lagMs, 2) + " ms (PSR " + juce::String (st.psrDb, 1) + " dB), ERLE " + dB (e));
+    }
+}
+
+void t22bAutoOffset()
+{
+    // Nobody presses anything: the watchdog notices the missing path and measures the offset.
+    const double sr = 48000.0;
+    const int n = (int) (sr * 16.0);
+    auto ref = sig::pink (n, 222, 0.2f);
+    auto bl = sig::convolve (ref, sig::roomPath (sr, 2.0, 0.15, 40.0, -16.0f, 6));
+    const Vec bleed = delayed (bl, (int) std::round (0.187 * sr));
+    Rig rig (sr, 512, 1, 1);
+    const int chunk = (int) (sr * 0.1);
+    for (int pos = 0; pos + chunk <= n; pos += chunk)
+    {
+        rig.run ({ Vec (bleed.begin() + pos, bleed.begin() + pos + chunk) }, { Vec (ref.begin() + pos, ref.begin() + pos + chunk) });
+        rig.p->housekeepingTick();   // what the 10 Hz timer does
+        if (rig.p->getOffsetStatus().stage == OffsetFinder::Stage::analysing)
+            for (int k = 0; k < 50 && rig.p->getOffsetStatus().stage == OffsetFinder::Stage::analysing; ++k) juce::Thread::sleep (10);
+    }
+    const auto st = rig.p->getOffsetStatus();
+    report ("T22", "watchdog finds a 187 ms record offset by itself", st.stage == OffsetFinder::Stage::found && std::abs (st.lagMs - 189.0) <= 0.5,
+            "found " + juce::String (st.lagMs, 2) + " ms, automatic " + juce::String (rig.p->wasOffsetSearchAutomatic() ? "yes" : "no"));
+}
+
+void t23AnalyzeMode()
+{
+    const double sr = 48000.0;
+    auto path = sig::roomPath (sr, 4.1, 0.35, 50.0, -18.0f, 7);
+    auto sc = makeScenario (sr, 6.0, path, -300.0, false, 231);
+    Rig rig (sr, 512, 1, 1);
+    rig.set (ids::reduction, 0.0f);
+    rig.set (ids::residual, 0.0f);
+    rig.set (ids::pathLength, 60.0f);
+    auto out = rig.run ({ sc.mic }, { sc.ref });
+    const int L = rig.latency();
+    double maxErr = 0.0;
+    for (int i = L + (int) sr; i < (int) out[0].size(); ++i) maxErr = juce::jmax (maxErr, (double) std::abs (out[0][(size_t) i] - sc.mic[(size_t) (i - L)]));
+    const double errDb = 20.0 * std::log10 (maxErr + 1e-30);
+    report ("T23", "analyze mode (Reduction 0 dB): output nulls with the delayed input", errDb <= -110.0, "peak error " + dB (errDb));
+    const auto a = rig.p->analysePath (0);
+    report ("T23", "analyze mode: path delay still measured (+-0.05 ms)", a.valid && std::abs (a.delayMs - 4.1) <= 0.05, juce::String (a.delayMs, 3) + " ms");
+}
+
+void t24CorrelatedDoubleTalk()
+{
+    const double sr = 48000.0;
+    const double secs = quick ? 12.0 : 16.0;
+    auto path = sig::roomPath (sr, 4.1, 0.35, 50.0, -18.0f, 7);
+    auto sc = makeScenario (sr, secs, path, 0.0, true, 241);
+    // rap: the vocal gated on the beat's 16th grid (rhythmically correlated with the reference)
+    const double sixteenth = 60.0 / 92.0 / 4.0;
+    for (size_t i = 0; i < sc.target.size(); ++i)
+    {
+        const double ph = std::fmod (i / sr, sixteenth) / sixteenth;
+        sc.target[i] *= ph < 0.7f ? 1.0f : 0.0f;
+    }
+    sc.mic = sig::add (sc.bleed, sc.target);
+    const double dev = targetDeviationWithResidual (sc, sr, 0.6f, secs - 8.0);
+    report ("T24", "rap on the 16th grid, residual 60 %: vocal deviation <= 1.5 dB", dev <= 1.5, dB (dev));
+}
+
+void t25Identities()
+{
+    const double sr = 48000.0;
+    auto path = sig::roomPath (sr, 4.1, 0.35, 50.0, -18.0f, 7);
+    auto sc = makeScenario (sr, 4.0, path, 0.0, true, 251);
+    auto runWith = [&] (std::function<void (Rig&)> setup)
+    {
+        Rig rig (sr, 512, 1, 2);
+        rig.set (ids::pathLength, 60.0f);
+        setup (rig);
+        return std::make_pair (rig.run ({ sc.mic }, { sc.ref, sc.ref })[0], rig.latency());
+    };
+    auto outR  = runWith ([] (Rig&) {});
+    auto remR  = runWith ([] (Rig& r) { r.set (ids::listen, 1.0f); });
+    auto dryR  = runWith ([] (Rig& r) { r.set (ids::mix, 0.0f); });
+    auto gainR = runWith ([] (Rig& r) { r.set (ids::outputGain, -6.0f); });
+    const int L = outR.second;
+    double e1 = 0.0, e2 = 0.0, g1 = 0.0, g2 = 0.0;
+    for (int i = L; i < (int) sc.mic.size(); ++i)
+    {
+        const float m = sc.mic[(size_t) (i - L)];
+        e1 = juce::jmax (e1, (double) std::abs (outR.first[(size_t) i] + remR.first[(size_t) i] - m));
+        e2 = juce::jmax (e2, (double) std::abs (dryR.first[(size_t) i] - m));
+        g1 += (double) outR.first[(size_t) i] * outR.first[(size_t) i];
+        g2 += (double) gainR.first[(size_t) i] * gainR.first[(size_t) i];
+    }
+    report ("T25", "output + removed == delayed input", 20 * std::log10 (e1 + 1e-30) <= -110.0, "peak error " + dB (20 * std::log10 (e1 + 1e-30)));
+    report ("T25", "mix 0 % == delayed input", 20 * std::log10 (e2 + 1e-30) <= -110.0, "peak error " + dB (20 * std::log10 (e2 + 1e-30)));
+    const double gdb = ratioDb (g2, g1);
+    report ("T25", "output gain -6 dB accurate to +-0.05 dB", std::abs (gdb + 6.0) <= 0.05, dB (gdb));
+}
+
+void t15cPresets()
+{
+    GoboAudioProcessor p;
+    auto& pm = p.getPresets();
+    int bad = 0;
+    for (int i = 0; i < pm.getNumFactoryPresets(); ++i)
+    {
+        pm.load (i);
+        for (const auto& [id, value] : pm.getPreset (i).values)
+            if (auto* prm = dynamic_cast<juce::RangedAudioParameter*> (p.getAPVTS().getParameter (id)))
+                if (std::abs (prm->convertFrom0to1 (prm->getValue()) - prm->convertFrom0to1 (prm->convertTo0to1 (value))) > 1e-3f)
+                {
+                    ++bad;
+                    std::printf ("    %s: %s = %.3f, expected %.3f\n", pm.getPreset (i).name.toRawUTF8(), id.toRawUTF8(), prm->convertFrom0to1 (prm->getValue()), value);
+                }
+    }
+    report ("T15", "all factory presets apply their values", bad == 0, juce::String (pm.getNumFactoryPresets()) + " presets, " + juce::String (bad) + " mismatches");
+
+    // undo restores the previous preset's values
+    pm.load (0);
+    p.getUndoManager().beginNewTransaction();
+    const float before = p.getAPVTS().getParameter (ids::pathLength)->getValue();
+    pm.load (1);
+    p.getUndoManager().undo();
+    const float after = p.getAPVTS().getParameter (ids::pathLength)->getValue();
+    report ("T15", "undo reverts a preset load", std::abs (before - after) < 1e-4f, juce::String (before, 3) + " -> " + juce::String (after, 3));
+
+    // A/B slots keep independent settings
+    pm.load (0);
+    p.selectAbSlot (1);
+    pm.load (4);   // gentle rebalance
+    const float bRed = p.getAPVTS().getParameter (ids::reduction)->getValue();
+    p.selectAbSlot (0);
+    const float aRed = p.getAPVTS().getParameter (ids::reduction)->getValue();
+    p.selectAbSlot (1);
+    const float bRed2 = p.getAPVTS().getParameter (ids::reduction)->getValue();
+    report ("T15", "A/B slots hold independent settings", std::abs (aRed - bRed) > 0.01f && std::abs (bRed - bRed2) < 1e-4f,
+            "A " + juce::String (aRed, 3) + ", B " + juce::String (bRed, 3));
+}
+
 void t17Performance()
 {
     const double sr = 48000.0;
@@ -978,6 +1307,80 @@ void expDoubleTalk()
         }
     }
 }
+
+void tGui()
+{
+    const double sr = 48000.0;
+    const juce::File outDir (juce::SystemStats::getEnvironmentVariable ("GOBO_SNAPSHOT_DIR",
+                             juce::File::getSpecialLocation (juce::File::tempDirectory).getFullPathName()));
+    outDir.createDirectory();
+
+    auto save = [&] (juce::Component& c, const juce::String& name)
+    {
+        auto img = c.createComponentSnapshot (c.getLocalBounds(), true, 1.0f);
+        juce::PNGImageFormat png;
+        auto f = outDir.getChildFile (name);
+        f.deleteFile();
+        if (auto os = f.createOutputStream())
+            png.writeImageToStream (img, *os);
+        return f;
+    };
+
+    // 1. no reference connected
+    {
+        Rig rig (sr, 512, 1, 0);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (rig.p->createEditor());
+        auto* ge = dynamic_cast<GoboAudioProcessorEditor*> (ed.get());
+        const int n = (int) (sr * 0.5);
+        rig.run ({ sig::pink (n, 3, 0.1f) }, { Vec ((size_t) n, 0.0f) });
+        if (ge != nullptr) ge->refreshFromProcessor();
+        auto f = save (*ed, "gobo_no_reference.png");
+        report ("T26", "editor renders the no-reference state", f.existsAsFile(), f.getFullPathName());
+    }
+
+    // 2. beat over monitors + vocal, learning then tracking: realistic live telemetry
+    Rig rig (sr, 512, 1, 2);
+    auto path = sig::roomPath (sr, 4.1, 0.35, 120.0, -18.0f, 7);
+    auto sc = makeScenario (sr, 14.0, path, -6.0, true, 5);
+    // vocal only in the second half (bleed-only intro for learning)
+    for (size_t i = 0; i < sc.target.size() / 2; ++i) sc.target[i] = 0.0f;
+    sc.mic = sig::add (sc.bleed, sc.target);
+    rig.set (ids::pathLength, 120.0f);
+
+    std::unique_ptr<juce::AudioProcessorEditor> ed (rig.p->createEditor());
+    auto* ge = dynamic_cast<GoboAudioProcessorEditor*> (ed.get());
+    rig.p->startLearn();
+
+    const int chunk = (int) (sr / 30.0);
+    const int total = (int) sc.mic.size();
+    for (int pos = 0; pos + chunk <= total; pos += chunk)
+    {
+        rig.run ({ Vec (sc.mic.begin() + pos, sc.mic.begin() + pos + chunk) },
+                 { Vec (sc.ref.begin() + pos, sc.ref.begin() + pos + chunk), Vec (sc.ref.begin() + pos, sc.ref.begin() + pos + chunk) });
+        if (ge != nullptr) ge->refreshFromProcessor();
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (1);
+    }
+
+    for (float scale : { 1.0f, 0.75f, 2.0f })
+    {
+        ed->setSize (juce::roundToInt (1000 * scale), juce::roundToInt (620 * scale));
+        auto f = save (*ed, "gobo_editor_" + juce::String (juce::roundToInt (scale * 100)) + ".png");
+        report ("T26", "editor renders at " + juce::String (juce::roundToInt (scale * 100)) + " %", f.existsAsFile(), f.getFullPathName());
+    }
+
+    // paint time at 1x (software renderer)
+    ed->setSize (1000, 620);
+    const auto t0 = juce::Time::getMillisecondCounterHiRes();
+    const int frames = 30;
+    for (int i = 0; i < frames; ++i)
+    {
+        if (ge != nullptr) ge->refreshFromProcessor();
+        auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+        juce::ignoreUnused (img);
+    }
+    const double avg = (juce::Time::getMillisecondCounterHiRes() - t0) / frames;
+    report ("T26", "full editor repaint < 8 ms at 1x (software renderer)", avg < 8.0, juce::String (avg, 2) + " ms per frame");
+}
 } // namespace
 
 //==============================================================================
@@ -1001,9 +1404,15 @@ int main (int argc, char** argv)
         { "T5 close mic", t5CloseMic },          { "T6 track hold", t6TrackHold },
         { "T7 partial", t7PartialReduction },    { "T8 late reference", t8LateReference },
         { "T9 path readout", t9PathReadout },    { "T10 invariance", t10Invariance },
+        { "T10b oversize blocks", t10bOversizeBlocks },
         { "T12 adversarial", t12Adversarial },   { "T13 robustness", t13Robustness },
-        { "T14 realtime safety", t14RealtimeSafety }, { "T15 state recall", t15StateRecall }, { "T15b param recall", t15bParamRecall },
+        { "T14 realtime safety", t14RealtimeSafety }, { "T15 state recall", t15StateRecall }, { "T15b param recall", t15bParamRecall }, { "T15c presets", t15cPresets },
+        { "T19 nonlinear", t19Nonlinear },       { "T20 moving path", t20MovingPath },
+        { "T21 auto reference", t21AutoRef },    { "T22 offset finder", t22OffsetFinder },
+        { "T22b auto offset", t22bAutoOffset }, { "T23 analyze", t23AnalyzeMode },        { "T24 correlated double talk", t24CorrelatedDoubleTalk },
+        { "T25 identities", t25Identities },
         { "T17 performance", t17Performance },   { "T18 baselines", t18Baselines },
+        { "T26 gui", tGui },
         { "EXP double talk", expDoubleTalk },
         { "PROF run", profRun },
     };
@@ -1012,6 +1421,8 @@ int main (int argc, char** argv)
     for (auto& t : tests)
     {
         if (! matches (t.name, filter)) continue;
+        const juce::String nm (t.name);
+        if ((nm.startsWith ("EXP") || nm.startsWith ("PROF")) && filter.isEmpty()) continue;   // opt-in
         std::printf ("\n%s\n", t.name);
         t.fn();
     }
