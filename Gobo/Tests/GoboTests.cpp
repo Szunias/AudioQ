@@ -909,13 +909,15 @@ void t15StateRecall()
 void t15bParamRecall()
 {
     juce::Random r (17);
-    GoboAudioProcessor a;
+    auto ap = std::make_unique<GoboAudioProcessor>();   // heap: ~425 KB each (Windows' main stack is 1 MB)
+    auto& a = *ap;
     for (auto* p : a.getParameters())
         if (p != a.getBypassParameter())
             p->setValueNotifyingHost (r.nextFloat());
     juce::MemoryBlock state;
     a.getStateInformation (state);
-    GoboAudioProcessor b;
+    auto bp = std::make_unique<GoboAudioProcessor>();
+    auto& b = *bp;
     b.setStateInformation (state.getData(), (int) state.getSize());
     int bad = 0;
     for (int i = 0; i < a.getParameters().size(); ++i)
@@ -1327,13 +1329,14 @@ void t15cPresets()
         const bool fresh = pm.getCurrentIndex() == -1 && pm.getCurrentName() == "Default";
         juce::MemoryBlock st;
         p.getStateInformation (st);
-        GoboAudioProcessor q;
-        q.setStateInformation (st.getData(), (int) st.getSize());
+        // heap: a processor is ~425 KB, and three on the stack overflow Windows' 1 MB main-thread stack
+        auto q = std::make_unique<GoboAudioProcessor>();
+        q->setStateInformation (st.getData(), (int) st.getSize());
         report ("T15", "fresh instance shows Default (no preset), and keeps it through a state round trip",
-                fresh && q.getPresets().getCurrentIndex() == -1, pm.getCurrentName());
-        GoboAudioProcessor r;
-        r.getPresets().next();
-        report ("T15", "Next from Default loads the first preset", r.getPresets().getCurrentIndex() == 0, r.getPresets().getCurrentName());
+                fresh && q->getPresets().getCurrentIndex() == -1, pm.getCurrentName());
+        auto r = std::make_unique<GoboAudioProcessor>();
+        r->getPresets().next();
+        report ("T15", "Next from Default loads the first preset", r->getPresets().getCurrentIndex() == 0, r->getPresets().getCurrentName());
     }
     int bad = 0;
     for (int i = 0; i < pm.getNumFactoryPresets(); ++i)
