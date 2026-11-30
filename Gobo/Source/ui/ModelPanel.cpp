@@ -31,6 +31,8 @@ namespace
     const juce::String& emDash()    { static const juce::String s = glyph (0x2014); return s; }
     const juce::String& ellipsis()  { static const juce::String s = glyph (0x2026); return s; }
     const juce::String& separator() { static const juce::String s = " " + glyph (0x00b7) + " "; return s; }
+    const juce::String& atLeast()   { static const juce::String s = glyph (0x2265); return s; }
+    const juce::String& atMost()    { static const juce::String s = glyph (0x2264); return s; }
 
     const juce::String& copyText()   { static const juce::String s ("Copy path report"); return s; }
     const juce::String& exportText() { static const juce::String s = "Export IR" + ellipsis(); return s; }
@@ -754,13 +756,19 @@ void ModelPanel::drawRemoved (juce::Graphics& g) const
     // Split: linear canceller and residual stage
     const auto label = theme::ui (11.0f), digits = theme::mono (11.0f);
     const float sub = baselineIn (subRow, digits);
-    const auto valueText = [&v] (int t) { return v.removedValid ? fixed (t / 10.0, 1) + " dB" : emDash(); };
+    const auto value = [&] (int t, float x)
+    {
+        if (! v.removedValid)
+            return drawRun (g, emDash(), digits, theme::textFaint, x, sub);
+
+        return drawRun (g, " dB", label, theme::textDim, drawRun (g, fixed (t / 10.0, 1), digits, theme::text, x, sub), sub);
+    };
 
     float x = drawRun (g, "linear ", label, theme::textDim, subRow.getX(), sub);
-    x = drawRun (g, valueText (v.linear), digits, theme::text, x, sub);
+    x = value (v.linear, x);
     x = drawRun (g, separator(), label, theme::textFaint, x, sub);
     x = drawRun (g, "residual ", label, theme::textDim, x, sub);
-    drawRun (g, valueText (v.residual), digits, theme::text, x, sub);
+    value (v.residual, x);
 }
 
 float ModelPanel::lampFade() const noexcept
@@ -834,7 +842,13 @@ juce::String ModelPanel::cellValue (Cell cell) const
         case peakCell:      return havePath ? fixed (path.peakDb, 1) + " dB" : emDash();
         case energyCell:    return havePath ? fixed (path.gainDb, 1) + " dB" : emDash();
         case rt60Cell:      return havePath && path.rt60 > 0.0 ? fixed (path.rt60, 2) + " s" : emDash();
-        case ratioCell:     return havePath && haveRef ? fixed (shownValues.bleedToSource / 10.0, 1, true) + " dB" : emDash();
+        case ratioCell:
+            if (! (havePath && haveRef))
+                return emDash();
+            // the engine clamps the ratio to +-60 dB: at the clamp it only says "at least"
+            if (std::abs (shownValues.bleedToSource) >= 600)
+                return (shownValues.bleedToSource > 0 ? atLeast() + "+60" : atMost() + minusSign() + "60") + " dB";
+            return fixed (shownValues.bleedToSource / 10.0, 1, true) + " dB";
         case refModeCell:   return haveRef ? juce::String (shownValues.refMode == 1 ? "Dual" : "Mono") : emDash();
         case coherenceCell: return haveRef ? fixed (shownValues.coherence / 100.0, 2) : emDash();
         case numCells:      break;
@@ -852,10 +866,12 @@ void ModelPanel::drawCard (juce::Graphics& g) const
     if (path.valid && ! path.startsBeforeWindow && ! path.unclear)
     {
         const auto digits = theme::mono (10.0f);
-        const juce::String word ("clarity "), value (fixed (path.clarityDb, 0) + " dB");
-        const float w = juce::GlyphArrangement::getStringWidth (prose, word) + juce::GlyphArrangement::getStringWidth (digits, value);
-        const float x = drawRun (g, word, prose, theme::textDim, header.getRight() - w, baseline);
-        drawRun (g, value, digits, theme::textDim, x, baseline);
+        const juce::String word ("clarity "), value (fixed (path.clarityDb, 0)), unit (" dB");
+        const float w = juce::GlyphArrangement::getStringWidth (prose, word) + juce::GlyphArrangement::getStringWidth (digits, value)
+                      + juce::GlyphArrangement::getStringWidth (prose, unit);
+        float x = drawRun (g, word, prose, theme::textDim, header.getRight() - w, baseline);
+        x = drawRun (g, value, digits, theme::textDim, x, baseline);
+        drawRun (g, unit, prose, theme::textDim, x, baseline);
     }
     else
     {
@@ -903,11 +919,11 @@ void ModelPanel::drawOffsetStatus (juce::Graphics& g) const
     {
         case Stage::idle:
             main ({ { "Reference alignment" } });
-            note ({ { "Finds offsets up to " }, { "500 ms", true } });
+            note ({ { "Finds offsets up to " }, { "500", true }, { " ms" } });
             break;
 
         case Stage::capturing:
-            main ({ { "Capturing " }, { fixed (o.captured / 10.0, 1) + " / " + fixed (OffsetFinder::kCaptureSeconds, 1) + " s", true } });
+            main ({ { "Capturing " }, { fixed (o.captured / 10.0, 1) + "/" + fixed (OffsetFinder::kCaptureSeconds, 1), true }, { " s" } });
             note ({ { o.automatic ? "Auto-check: path looks misaligned" : "Keep the reference playing" } });
             break;
 
@@ -919,14 +935,13 @@ void ModelPanel::drawOffsetStatus (juce::Graphics& g) const
         case Stage::found:
             if (o.applied)
             {
-                main ({ { "Ref offset " }, { fixed (o.refOffset / 100.0, 2) + " ms", true } });
-                note ({ { "Applied" + separator() + "lookahead " },
-                        { fixed (GoboParams::lookaheadMs (o.lookahead), 0) + " ms", true } });
+                main ({ { "Ref offset " }, { fixed (o.refOffset / 100.0, 2), true }, { " ms" } });
+                note ({ { "Applied" + separator() + "lookahead " }, { fixed (GoboParams::lookaheadMs (o.lookahead), 0), true }, { " ms" } });
             }
             else
             {
-                main ({ { "Found " }, { fixed (o.lag / 100.0, 2, true) + " ms", true } });
-                note ({ { "PSR " }, { juce::String (o.psr) + " dB", true }, { o.automatic ? separator() + "auto-check" : juce::String() } });
+                main ({ { "Found " }, { fixed (o.lag / 100.0, 2, true), true }, { " ms" } });
+                note ({ { "PSR " }, { juce::String (o.psr), true }, { " dB" + (o.automatic ? separator() + "auto-check" : juce::String()) } });
             }
             break;
 

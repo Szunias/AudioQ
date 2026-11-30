@@ -483,7 +483,17 @@ void GoboAudioProcessor::selectAbSlot (int slot)
     abStates[(size_t) abSlot] = apvts.copyState();
     abSlot = slot;
     if (abStates[(size_t) slot].isValid())
-        apvts.replaceState (abStates[(size_t) slot].createCopy());
+    {
+        // The measured alignment belongs to the session, not to a slot: switching A/B must not
+        // move (and so erase) the learned path.
+        auto incoming = abStates[(size_t) slot].createCopy();
+        for (const auto& id : { ids::refOffset, ids::lookahead })
+            if (auto* prm = apvts.getParameter (id))
+                for (auto child : incoming)
+                    if (child.hasType ("PARAM") && child.getProperty ("id").toString() == id)
+                        child.setProperty ("value", prm->convertFrom0to1 (prm->getValue()), nullptr);
+        apvts.replaceState (incoming);
+    }
 }
 
 void GoboAudioProcessor::copyAbSlotToOther()
@@ -503,7 +513,8 @@ void GoboAudioProcessor::housekeepingTick()
     // React to the lock event, not to the completion level: a Learn entered from a preset, A/B,
     // a restored state or the host UI must not be closed by the previous pass's completion.
     // A path converted to (or dropped at) a new sample rate must re-converge: leave Hold / Learn.
-    if (forceTrackPending.exchange (false) && juce::roundToInt (raw.adaptMode->load()) != GoboParams::track)
+    const bool rejected = engine.consumeModelRejected();
+    if ((forceTrackPending.exchange (false) || rejected) && juce::roundToInt (raw.adaptMode->load()) != GoboParams::track)
         setParamValue (ids::adaptMode, (float) GoboParams::track);
 
     const auto locks = engine.getLearnLockCount();
@@ -552,6 +563,20 @@ void GoboAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
     xml->setAttribute ("uiScale", (double) uiScale.load());
     xml->setAttribute ("preset", presets.getCurrentIndex());
 
+    // A/B slots (spec 4). Stored as children that are removed again before replaceState.
+    {
+        auto* ab = xml->createNewChildElement ("AB");
+        ab->setAttribute ("slot", abSlot);
+        for (int i = 0; i < 2; ++i)
+            if (abStates[(size_t) i].isValid())
+                if (auto st = abStates[(size_t) i].createXml())
+                {
+                    auto* slotEl = ab->createNewChildElement ("SLOT");
+                    slotEl->setAttribute ("index", i);
+                    slotEl->addChildElement (st.release());
+                }
+    }
+
     juce::MemoryBlock model;
     {
         const juce::ScopedLock sl (modelBlobLock);
@@ -583,6 +608,22 @@ void GoboAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
         if (! model.fromBase64Encoding (m->getAllSubText()))
             model.reset();
         xml->removeChildElement (m, true);
+    }
+
+    abStates = {};
+    abSlot = 0;
+    if (auto* ab = xml->getChildByName ("AB"))
+    {
+        abSlot = juce::jlimit (0, 1, ab->getIntAttribute ("slot", 0));
+        for (auto* slotEl : ab->getChildWithTagNameIterator ("SLOT"))
+            if (auto* st = slotEl->getFirstChildElement())
+                if (st->hasTagName (apvts.state.getType()))
+                {
+                    const int i = slotEl->getIntAttribute ("index", -1);
+                    if (i == 0 || i == 1)
+                        abStates[(size_t) i] = juce::ValueTree::fromXml (*st);
+                }
+        xml->removeChildElement (ab, true);
     }
 
     setUiScale ((float) xml->getDoubleAttribute ("uiScale", 1.0));

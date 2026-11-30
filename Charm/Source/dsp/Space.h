@@ -243,7 +243,7 @@ public:
         // control-rate one-pole smoothing coefficients (one step per kCtrl-sample tick)
         const float tickRate = sr / (float) kCtrl;
         auto coef = [tickRate] (float tau) { return 1.0f - std::exp (-1.0f / (tau * tickRate)); };
-        cFast  = coef (0.03f);
+        cDecay = coef (0.05f);
         cMed   = coef (0.06f);
         cSize  = coef (0.12f);
         cPitch = coef (0.08f);
@@ -304,6 +304,8 @@ public:
         target.shimmerInterval = safe (p.shimmerInterval, -24.0f, 24.0f, d.shimmerInterval);
         target.lowCut          = safe (p.lowCut, 20.0f, 2000.0f, d.lowCut);
         target.width           = safe (p.width, 0.0f, 1.0f, d.width);
+        targetLogDecay  = std::log (target.decay);
+        targetLogLowCut = std::log (target.lowCut);
     }
     const Params& getParams() const noexcept { return target; }
 
@@ -379,108 +381,124 @@ private:
     {
         const bool snap = needsSnap;
         needsSnap = false;
-        auto smooth = [snap] (float& v, float t, float c) { v = snap ? t : v + (t - v) * c; };
+        // One-pole smoothing at control rate; lands exactly on the target once within 1e-6 (so "static"
+        // can be detected and the per-line coefficient maths skipped).
+        auto smooth = [snap] (float& v, float t, float c)
+        {
+            v = (snap || std::abs (t - v) <= 1.0e-6f * std::max (1.0f, std::abs (t))) ? t : v + (t - v) * c;
+        };
 
         smooth (sm.size, target.size, cSize);
-        smooth (sm.logDecay, std::log (target.decay), cFast);
+        smooth (sm.logDecay, targetLogDecay, cDecay);
         smooth (sm.damping, target.damping, cMed);
         smooth (sm.diffusion, target.diffusion, cMed);
         smooth (sm.modulation, target.modulation, cMed);
         smooth (sm.shimmer, target.shimmer, cMed);
         smooth (sm.interval, target.shimmerInterval, cPitch);
-        smooth (sm.logLowCut, std::log (target.lowCut), cMed);
+        smooth (sm.logLowCut, targetLogLowCut, cMed);
         smooth (sm.width, target.width, cMed);
 
         const float invK = 1.0f / (float) kCtrl;
 
         // ---- size: smoothed, then slew-limited in the log domain so the longest line never changes length
-        // faster than kMaxSlew samples/sample: a size sweep bends the tail's pitch by at most ~2 % (tape-like),
+        // faster than kMaxSlew samples/sample: a size sweep bends the tail's pitch by at most ~3 % (tape-like),
         // instead of the big Doppler warble an unlimited glide gives.
-        const float logScaleTarget = std::log (sizeToScale (sm.size));
+        const float logScaleTarget = 2.5f * 0.6931472f * (sm.size - 0.5f);    // log (sizeToScale (size))
         if (snap) logScale = logScaleTarget;
-        else
+        else if (logScale != logScaleTarget)
         {
             const float longest = kBaseLen[kLines - 1] * std::exp (logScale) * srScale;
             const float maxStep = kMaxSlew * (float) kCtrl / longest;
             logScale += clampf (logScaleTarget - logScale, -maxStep, maxStep);
         }
-        const float scale = std::exp (logScale);
 
-        // ---- per-line delay, attenuation and damping
-        const float T60 = std::exp (sm.logDecay);
+        // ---- per-line length, attenuation and damping: only recomputed while size / decay / damping move
+        const bool coefsMoving = snap || logScale != cLogScale || sm.logDecay != cLogDecay || sm.damping != cDamping;
+        if (coefsMoving)
+        {
+            cLogScale = logScale; cLogDecay = sm.logDecay; cDamping = sm.damping;
+            const float scale = std::exp (logScale);
+            const float T60 = std::exp (sm.logDecay);
+            // Damping: RT60 at the reference frequency = T60 * hfRatio, while the low/mid RT60 stays at T60.
+            const float hfRatio = 1.0f / (1.0f + 6.0f * sm.damping * std::sqrt (sm.damping));
+            const float hfExtra = 1.0f / hfRatio - 1.0f;   // T0 * (1/T_hf - 1/T0)
+            float meanLoop = 0.0f;
+
+            for (int i = 0; i < kLines; ++i)
+            {
+                const float len = kBaseLen[i] * scale * srScale;
+                lineLen[i] = len;
+
+                // Per-pass amplitude for RT60 over the whole loop (line + mean group delay of its allpass):
+                //   g = 10^(-3 loop / (sr T60)) = exp(-ln(1000) loop / (sr T60)).
+                const float loopLen = len + (float) loopAp[i].delay;
+                meanLoop += loopLen;
+                const float g = std::exp (-6.907755f * loopLen / (sr * T60));
+
+                // Jot damping: H_i(z) = g (1 - b) / (1 - b z^-1). The DC gain g realises T60 exactly; b is chosen
+                // so the extra power loss per pass at w_ref is L = 10^(-6 loop hfExtra / (sr T60)), i.e.
+                // RT(w_ref) = T60 * hfRatio on every line regardless of its length:
+                //   |H/g|^2 = (1-b)^2 / (1 - 2 b cos w + b^2) = L -> b^2 - 2 A b + 1 = 0, A = (1 - L cos w) / (1 - L)
+                //   ->  b = A - sqrt(A^2 - 1)   (the root inside the unit circle; A >= 1 so 0 <= b < 1).
+                float b = 0.0f;
+                if (hfExtra > 1.0e-5f)
+                {
+                    const float L = std::max (std::pow (10.0f, -6.0f * loopLen * hfExtra / (sr * T60)), kMinHfLoss);
+                    if (L < 0.9999999f)
+                    {
+                        const float A = (1.0f - L * cosRef) / (1.0f - L);
+                        b = clampf (A - std::sqrt (std::max (0.0f, A * A - 1.0f)), 0.0f, 0.97f);
+                    }
+                }
+                lineGa[i] = g * (1.0f - b);
+                lineB[i] = b;
+            }
+            meanLoop /= (float) kLines;
+
+            // ---- wet level normalisation. The tank's steady-state energy gain is ~ 1 / (1 - g^2) (g of the
+            // mean loop). Half of it (in dB) is compensated: long decays still sound bigger, but the level
+            // range from 0.2 s to 20 s shrinks from ~20 dB to ~8 dB (keeps MAGIC sweeps and auto-gain calm).
+            const float gm2 = std::exp (-2.0f * 6.907755f * meanLoop / (sr * T60));
+            outGainTarget = kOutCal * std::sqrt (std::sqrt (1.0f - gm2));
+        }
+
         const float depth = sm.modulation * kModDepth * srScale;
-        // Damping: RT60 at the reference frequency = T60 * hfRatio, while the low/mid RT60 stays at T60.
-        const float hfRatio = 1.0f / (1.0f + 6.0f * sm.damping * std::sqrt (sm.damping));
-        const float hfExtra = 1.0f / hfRatio - 1.0f;   // T0 * (1/T_hf - 1/T0)
         bool tapsMoving = false;
-        float meanLoop = 0.0f;
-
         for (int i = 0; i < kLines; ++i)
         {
-            const float len = kBaseLen[i] * scale * srScale;
-
             // Slow modulation of the read position: mostly sine (incommensurate rates 0.11..1.13 Hz) plus a
             // little smoothed random drift, so the pattern never repeats. +-8 samples at 48 kHz for modulation 1
             // (max pitch deviation ~2 cents): enough to smear modal ringing, far from audible chorus.
             const float mod = depth * (0.75f * sinLfo[i].sine() + 0.25f * driftLfo[i].drift());
-            const double dNew = (double) len + (double) mod;
-
-            // Per-pass amplitude for RT60 over the whole loop (line + mean group delay of its allpass):
-            //   g = 10^(-3 loop / (sr T60)) = exp(-ln(1000) loop / (sr T60)).
-            const float loopLen = len + (float) loopAp[i].delay;
-            meanLoop += loopLen;
-            const float g = std::exp (-6.907755f * loopLen / (sr * T60));
-
-            // Jot damping: H_i(z) = g (1 - b) / (1 - b z^-1). The DC gain g realises T60 exactly; b is chosen so
-            // the extra power loss per pass at w_ref is L = 10^(-6 loop hfExtra / (sr T60)), i.e. RT(w_ref) =
-            // T60 * hfRatio on every line regardless of its length:
-            //   |H/g|^2 = (1-b)^2 / (1 - 2 b cos w + b^2) = L  ->  b^2 - 2 A b + 1 = 0,  A = (1 - L cos w) / (1 - L)
-            //   ->  b = A - sqrt(A^2 - 1)   (the root inside the unit circle; A >= 1 so 0 <= b < 1).
-            float b = 0.0f;
-            if (hfExtra > 1.0e-5f)
-            {
-                const float L = std::max (std::pow (10.0f, -6.0f * loopLen * hfExtra / (sr * T60)), kMinHfLoss);
-                if (L < 0.9999999f)
-                {
-                    const float A = (1.0f - L * cosRef) / (1.0f - L);
-                    b = clampf (A - std::sqrt (std::max (0.0f, A * A - 1.0f)), 0.0f, 0.97f);
-                }
-            }
-            const float ga = g * (1.0f - b);
+            const double dNew = (double) lineLen[i] + (double) mod;
 
             // Internal output taps sit at integer positions (exact reads, no interpolation cost); while size
             // moves they glide sample by sample with cubic reads, so there is no zipper.
-            const int tl = std::max (2, (int) std::lround (kTapFracL[i] * len));
-            const int tr = std::max (2, (int) std::lround (kTapFracR[i] * len));
+            const int tl = std::max (2, (int) std::lround (kTapFracL[i] * lineLen[i]));
+            const int tr = std::max (2, (int) std::lround (kTapFracR[i] * lineLen[i]));
 
             if (snap)
             {
                 dCur[i] = dNew; dInc[i] = 0.0;
-                gaCur[i] = ga; bCur[i] = b; gaInc[i] = bInc[i] = 0.0f;
+                gaCur[i] = lineGa[i]; bCur[i] = lineB[i]; gaInc[i] = bInc[i] = 0.0f;
                 tapLCur[i] = tl; tapRCur[i] = tr; tapLInc[i] = tapRInc[i] = 0.0;
             }
             else
             {
                 dCur[i] = dTgt[i]; gaCur[i] = gaTgt[i]; bCur[i] = bTgt[i];   // land exactly on the last target
                 dInc[i] = (dNew - dCur[i]) / (double) kCtrl;
-                gaInc[i] = (ga - gaCur[i]) * invK;
-                bInc[i] = (b - bCur[i]) * invK;
+                gaInc[i] = (lineGa[i] - gaCur[i]) * invK;
+                bInc[i] = (lineB[i] - bCur[i]) * invK;
                 tapLCur[i] = tapLTgt[i]; tapRCur[i] = tapRTgt[i];
                 tapLInc[i] = (double) (tl - tapLTgt[i]) / (double) kCtrl;
                 tapRInc[i] = (double) (tr - tapRTgt[i]) / (double) kCtrl;
                 tapsMoving = tapsMoving || tl != tapLTgt[i] || tr != tapRTgt[i];
             }
-            dTgt[i] = dNew; gaTgt[i] = ga; bTgt[i] = b;
+            dTgt[i] = dNew; gaTgt[i] = lineGa[i]; bTgt[i] = lineB[i];
             tapLTgt[i] = tl; tapRTgt[i] = tr;
         }
         tapsGliding = tapsMoving;
-        meanLoop /= (float) kLines;
-
-        // ---- wet level normalisation. The tank's steady-state energy gain is ~ 1 / (1 - g^2) (g of the mean
-        // loop). Half of it (in dB) is compensated: long decays still sound bigger, but the level range from
-        // 0.2 s to 20 s shrinks from ~20 dB to ~8 dB, which keeps MAGIC sweeps and the loudness matcher calm.
-        const float gm2 = std::exp (-2.0f * 6.907755f * meanLoop / (sr * T60));
-        const float outGain = kOutCal * std::sqrt (std::sqrt (1.0f - gm2));
+        const float outGain = outGainTarget;
 
         // ---- width (M/S) with power compensation for a decorrelated tail: |L|^2 = (1 + w^2) / 2 * P
         const float comp = std::sqrt (2.0f / (1.0f + sm.width * sm.width));
@@ -648,6 +666,8 @@ private:
                 shiftL.push (sl);    // keep the grain buffers current so shimmer can fade in at any time
                 shiftR.push (sr2);
                 shimRetL = shimRetR = 0.0f;
+                shEnv = outEnv = 0.0f;   // gain is exactly 0 here, so restarting the guards is inaudible
+                guard = 1.0f;
             }
 
             // ---- width (M/S)
@@ -669,7 +689,7 @@ private:
     static constexpr float kModDepth = 8.0f;          // samples at 48 kHz for modulation 1
     static constexpr float kModHz[kLines]   = { 0.11f, 0.17f, 0.23f, 0.31f, 0.43f, 0.59f, 0.83f, 1.13f };
     static constexpr float kDriftHz[kLines] = { 0.37f, 0.29f, 0.53f, 0.41f, 0.67f, 0.47f, 0.61f, 0.33f };
-    static constexpr float kMaxSlew = 0.02f;          // samples/sample length change of the longest line
+    static constexpr float kMaxSlew = 0.03f;          // samples/sample length change of the longest line
     // In-loop allpasses (1.6..4.2 ms, g 0.6).
     static constexpr float kLoopApMs[kLines] = { 2.11f, 3.07f, 1.63f, 3.71f, 2.53f, 4.19f, 1.87f, 2.89f };
     static constexpr float kLoopApG = 0.6f;
@@ -708,7 +728,10 @@ private:
     Params target;
     Smoothed sm;
     float sr = 48000.0f, srScale = 1.0f;
-    float cFast = 0.1f, cMed = 0.1f, cSize = 0.1f, cPitch = 0.1f, cosRef = 0.7f;
+    float cDecay = 0.1f, cMed = 0.1f, cSize = 0.1f, cPitch = 0.1f, cosRef = 0.7f;
+    float targetLogDecay = 0.9162907f, targetLogLowCut = 5.0106353f;
+    float cLogScale = 0.0f, cLogDecay = 0.0f, cDamping = 0.0f, outGainTarget = 1.0f;
+    float lineLen[kLines] {}, lineGa[kLines] {}, lineB[kLines] {};
     bool prepared = false, needsSnap = true;
     int ctrlLeft = 0;
 

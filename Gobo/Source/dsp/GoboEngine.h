@@ -291,6 +291,9 @@ public:
     /** True once the Learn pass that was requested last has locked. A pass that finished
         before the latest requestLearn() does not count (the audio thread may not have seen
         the new request yet). */
+    /** True once after a queued model was rejected (wrong rate / hop / corrupt): the path is empty. */
+    bool consumeModelRejected() noexcept { return modelRejected.exchange (false); }
+
     /** Increments every time a Learn pass locks (an event, unlike the isLearnComplete() level). */
     uint32_t getLearnLockCount() const noexcept { return learnLockCount.load(); }
 
@@ -751,7 +754,10 @@ private:
         pendingReady.store (false);
         juce::MemoryInputStream in (pendingBlob.getData(), pendingBlob.getSize(), false);
         if (pendingBlob.getSize() < 40 || in.readInt() != kModelMagic || in.readInt() != 2)
+        {
+            rejectPendingModel();
             return;
+        }
 
         const int b = in.readInt();
         const int P = in.readInt();
@@ -759,8 +765,12 @@ private:
         const int key = in.readInt();
         const int laIdx = in.readInt();
         const int off = in.readInt();
-        if (b != B || std::abs (sr - sampleRate) > 0.5 || P < 1 || P > maxPartitions || key < 0 || key > 2)
+        if (b != B || std::abs (sr - sampleRate) > 0.5 || P < 1 || P > maxPartitions || key < 0 || key > 2
+            || laIdx < 0 || laIdx > 3)
+        {
+            rejectPendingModel();
             return;
+        }
 
         canceller.reset();
         clearRealign();   // the restored filters are aligned to the blob's own lookahead / offset
@@ -796,6 +806,19 @@ private:
         modelStep = 0;
         modelEpoch.fetch_add (1);
         convergedSec = 1.0f;   // a restored path is trusted
+    }
+
+    /** A restored model that cannot be used means "no path" (spec 5.12), never "keep the old one". */
+    void rejectPendingModel() noexcept
+    {
+        canceller.reset();
+        clearRealign();
+        snapshotValid = false;
+        learnComplete.store (false);
+        convergedSec = 0.0f;
+        modelStep = 0;
+        modelEpoch.fetch_add (1);
+        modelRejected.store (true);
     }
 
     /** Copies one filter per hop into the outgoing model snapshot. */
@@ -1028,12 +1051,12 @@ private:
                 snapshotValid = true;
             }
 
-            // Learn plateau detection (every 0.5 s of wall time)
-            if (learning && refActive)
+            // Learn plateau detection (every 0.5 s of adapting time: bypass / realign pause it)
+            if (learning && refActive && s.adapt)
                 checkLearnPlateau();
         }
 
-        if (learning && refActive)
+        if (learning && refActive && s.adapt)
         {
             learnElapsed += hopSec;
             if (learnElapsed >= params.learnTimeSec)
@@ -1679,6 +1702,7 @@ private:
 
     std::atomic<bool> resetRequest { false }, learnRequest { false }, learnComplete { false };
     std::atomic<uint32_t> learnRequestedGen { 0 }, learnCompletedGen { 0 }, learnLockCount { 0 };
+    std::atomic<bool> modelRejected { false };
     uint32_t learnGen = 0;   // audio thread: the request generation of the pass in progress
     std::atomic<float> erleShared { 0.0f };
     std::atomic<bool> refActiveShared { false };

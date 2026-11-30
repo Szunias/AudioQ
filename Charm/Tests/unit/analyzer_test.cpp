@@ -195,7 +195,7 @@ inline Vec drums (double sr, double bpm, double seconds, unsigned seed, int styl
 
 // ---------------------------------------------------------------- vocal
 /** Glottal pulses with vibrato / portamento through moving formants, syllabic envelope, consonants. */
-inline Vec vocal (double sr, double seconds, unsigned seed, double lowHz = 110.0)
+inline Vec vocal (double sr, double seconds, unsigned seed, double lowHz = 110.0, double vibratoScale = 1.0)
 {
     Rand rnd (seed);
     const size_t n = (size_t) (seconds * sr);
@@ -257,7 +257,7 @@ inline Vec vocal (double sr, double seconds, unsigned seed, double lowHz = 110.0
         vibPh += vibRate / sr;
         const double vibAmt = std::min (1.0, std::max (0.0, (tl - 0.12) / 0.25)) * vibDepth;
         drift += 1e-4 * rnd.gauss() - drift * 2e-5;
-        midi += (vibAmt * std::sin (synth::kPi2 * vibPh)) / 100.0 + drift;
+        midi += vibratoScale * ((vibAmt * std::sin (synth::kPi2 * vibPh)) / 100.0 + drift);
         const double f0 = midiHz (midi);
         ph += f0 / sr;
         if (ph >= 1.0) ph -= 1.0;
@@ -665,6 +665,47 @@ int main (int argc, char** argv)
         testkit::check (! shortA.analyse (rr), "analyse() needs >= 1.5 s of audio", "buffered %.2f s", shortA.secondsBuffered());
     }
 
+    // -------------------------------------------------------------- onset detector, level independence, listen restart
+    {
+        // 5 short noise bursts per second
+        const double sr = 48000.0;
+        Vec clicks ((size_t) (sr * 8.0), 0.0f);
+        std::mt19937 g (9);
+        std::normal_distribution<float> nd (0.0f, 1.0f);
+        for (int k = 0; k < 40; ++k)
+            for (int i = 0; i < 960; ++i) clicks[(size_t) (k * 9600 + i)] = 0.3f * nd (g) * std::exp (-(float) i / 150.0f);
+        const auto rc = analyseSignal (clicks, sr);
+        testkit::check (std::abs (rc.onsetsPerSecond - 5.0f) < 0.35f, "onset rate of a 5 Hz click train", "%.2f onsets/s", rc.onsetsPerSecond);
+        bool sub = false;   // an isochronous 300 BPM pulse: any grouping 300 / k inside 60..190 is a valid answer
+        for (int k = 2; k <= 5; ++k) sub = sub || std::abs (rc.bpm - 300.0f / (float) k) < 1.0f;
+        testkit::check (sub, "click train tempo (300 BPM grouped into range)", "%.2f BPM", rc.bpm);
+
+        // the same loop from -50 dBFS to +6 dBFS RMS: identical answers
+        const Vec loop = synth::drums (sr, 104.0, 10.0, 55u, 0);
+        bool same = true;
+        float lo = 1e9f, hi = -1e9f;
+        for (float lvl : { -50.0f, -30.0f, -10.0f, 6.0f })
+        {
+            Vec x = loop;
+            synth::normalise (x, lvl);
+            const auto r = analyseSignal (x, sr);
+            same = same && ! r.silent && r.sourceClass == Analyzer::kDrums && std::abs (r.bpm - 104.0f) <= 1.0f;
+            lo = std::min (lo, r.bpm); hi = std::max (hi, r.bpm);
+        }
+        testkit::check (same, "level independence -50 .. +6 dBFS", "bpm %.2f .. %.2f, class drums", lo, hi);
+
+        // requestReset() from another thread starts a fresh window at the next push
+        Analyzer a;
+        a.prepare (sr, 512);
+        for (size_t off = 0; off + 512 <= loop.size(); off += 512) a.push (loop.data() + off, 512);
+        const double before = a.secondsBuffered();
+        a.requestReset();
+        const double pending = a.secondsBuffered();
+        a.push (loop.data(), 512);
+        testkit::check (before > 9.0 && pending > 9.0 && a.secondsBuffered() < 0.05, "requestReset() restarts listening at the next push",
+                        "%.2f s -> %.2f s -> %.3f s", before, pending, a.secondsBuffered());
+    }
+
     // -------------------------------------------------------------- tempo
     std::printf ("  tempo:\n");
     {
@@ -758,6 +799,16 @@ int main (int argc, char** argv)
                 if (gDump) dumpRow (name, r);
                 else if (r.sourceClass != cls) std::printf ("    miss: %-24s -> %s (%.2f)\n", name, Analyzer::className (r.sourceClass), r.classConfidence);
             }
+        // voices the prototypes were not drawn from: a pitch-corrected (flat, no vibrato) take and a high voice
+        for (int k = 0; k < 2; ++k)
+        {
+            const Vec x = k == 0 ? synth::vocal (48000.0, 9.0, 8080u, 130.0, 0.0) : synth::vocal (44100.0, 9.0, 8081u, 260.0, 1.0);
+            const auto r = analyseSignal (x, k == 0 ? 48000.0 : 44100.0);
+            confusion[Analyzer::kVocal][r.sourceClass]++;
+            correct += r.sourceClass == Analyzer::kVocal; ++total;
+            if (gDump) dumpRow (k == 0 ? "Vocal/flat (tuned) take" : "Vocal/high voice 260 Hz", r);
+            else if (r.sourceClass != Analyzer::kVocal) std::printf ("    miss: %s -> %s (%.2f)\n", k == 0 ? "flat vocal" : "high vocal", Analyzer::className (r.sourceClass), r.classConfidence);
+        }
         std::printf ("    held-out confusion:\n");
         for (int t = 0; t < Analyzer::kNumClasses; ++t)
         {
@@ -909,7 +960,8 @@ int main (int argc, char** argv)
         });
         int analyses = 0, good = 0, valid = 0;
         const auto t0 = std::chrono::steady_clock::now();
-        while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds (1500))
+        while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds (1500)
+               || (valid < 10 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds (20)))   // slow (sanitizer) builds
         {
             Analyzer::Report rep;
             const bool okA = a.analyse (rep);
@@ -922,7 +974,7 @@ int main (int argc, char** argv)
         }
         stop = true;
         producer.join();
-        testkit::check (valid > 5 && good == valid, "concurrent push/analyse: consistent reports", "%d/%d good (%d analyses, %.1f s of audio pushed)",
+        testkit::check (valid >= 10 && good == valid, "concurrent push/analyse: consistent reports", "%d/%d good (%d analyses, %.1f s of audio pushed)",
                         good, valid, analyses, (double) pushed.load() / sr);
     }
 

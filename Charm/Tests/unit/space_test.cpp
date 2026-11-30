@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <ctime>
 #include <random>
 
 using namespace testkit;
@@ -145,16 +146,19 @@ ShiftResult shiftSine (double rate, double hz, float semitones)
     return r;
 }
 
-double cpuPercent (double rate, const Space::Params& p, double seconds = 8.0)
+/** % of one core for stereo processing (block 256). Process CPU time (std::clock), best of 5 runs, so a busy
+    machine does not inflate the number; wall-clock time is returned too for reference. */
+double cpuPercent (double rate, const Space::Params& p, double seconds = 4.0, double* wallPercent = nullptr)
 {
     const Vec inL = noise (rate, seconds, 0.3f, 11), inR = noise (rate, seconds, 0.3f, 12);
     Vec oL (inL.size()), oR (inL.size());
-    double best = 1e9;
-    for (int rep = 0; rep < 3; ++rep)
+    double best = 1e9, bestWall = 1e9;
+    for (int rep = 0; rep < 5; ++rep)
     {
         Space s;
         setup (s, rate, p);
-        const double t = timeIt ([&]
+        const std::clock_t c0 = std::clock();
+        const double wall = timeIt ([&]
         {
             for (size_t i = 0; i < inL.size(); i += 256)
             {
@@ -162,8 +166,10 @@ double cpuPercent (double rate, const Space::Params& p, double seconds = 8.0)
                 s.process (inL.data() + i, inR.data() + i, oL.data() + i, oR.data() + i, n);
             }
         });
-        best = std::min (best, t);
+        best = std::min (best, (double) (std::clock() - c0) / CLOCKS_PER_SEC);
+        bestWall = std::min (bestWall, wall);
     }
+    if (wallPercent) *wallPercent = 100.0 * bestWall / seconds;
     return 100.0 * best / seconds;
 }
 
@@ -638,15 +644,17 @@ int main()
     }
 
     //================================================================================================
-    std::printf ("\nSpace: CPU (stereo, block 256, best of 3)\n");
+    std::printf ("\nSpace: CPU (stereo, block 256, process CPU time, best of 5)\n");
     {
         Space::Params p = defaults();
-        const double off = cpuPercent (sr, p);
+        double wallOff = 0, wallOn = 0;
+        const double off = cpuPercent (sr, p, 4.0, &wallOff);
         p.shimmer = 0.6f;
-        const double on = cpuPercent (sr, p);
-        check (off < 1.5, "CPU at 48 kHz, shimmer off (< 1.5 % of one core)", "%.3f %%", off);
-        check (on < 1.5, "CPU at 48 kHz, shimmer on  (< 1.5 % of one core)", "%.3f %%", on);
-        std::printf ("  [info] 96 kHz shimmer on: %.3f %%   192 kHz shimmer on: %.3f %%\n", cpuPercent (96000.0, p, 4.0), cpuPercent (192000.0, p, 2.0));
+        const double on = cpuPercent (sr, p, 4.0, &wallOn);
+        check (off < 1.5, "CPU at 48 kHz, shimmer off (< 1.5 % of one core)", "%.3f %% (wall %.3f %%)", off, wallOff);
+        check (on < 1.5, "CPU at 48 kHz, shimmer on  (< 1.5 % of one core)", "%.3f %% (wall %.3f %%)", on, wallOn);
+        std::printf ("  [info] shimmer on: 44.1 kHz %.3f %%   96 kHz %.3f %%   192 kHz %.3f %%\n",
+                     cpuPercent (44100.0, p, 2.0), cpuPercent (96000.0, p, 2.0), cpuPercent (192000.0, p, 1.0));
     }
 
     return summary();

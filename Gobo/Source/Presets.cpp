@@ -104,7 +104,9 @@ void PresetManager::load (int index)
     for (auto* param : apvts.processor.getParameters())
     {
         auto* ranged = dynamic_cast<juce::RangedAudioParameter*> (param);
-        if (ranged == nullptr || ranged->getParameterID() == "BYPASS")
+        // REF_OFFSET is a measured calibration of this session's routing, not part of a sound:
+        // a preset must not move (and so erase) the learned path.
+        if (ranged == nullptr || ranged->getParameterID() == "BYPASS" || ranged->getParameterID() == "REF_OFFSET")
             continue;
 
         float target = ranged->getDefaultValue();
@@ -137,7 +139,7 @@ bool PresetManager::saveUser (const juce::String& rawName)
     xml.setAttribute ("name", name);
     for (auto* param : apvts.processor.getParameters())
         if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*> (param))
-            if (ranged->getParameterID() != "BYPASS")
+            if (ranged->getParameterID() != "BYPASS" && ranged->getParameterID() != "REF_OFFSET")
             {
                 auto* e = xml.createNewChildElement ("PARAM");
                 e->setAttribute ("id", ranged->getParameterID());

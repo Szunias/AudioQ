@@ -190,13 +190,17 @@ public:
         reset();
     }
 
-    /** Clears the history (not concurrently with push/analyse). */
+    /** Any thread, wait-free: the next push() starts a fresh listening window (e.g. when Listen is pressed). */
+    void requestReset() noexcept { resetPending.store (true, std::memory_order_release); }
+
+    /** Clears the history (not concurrently with push/analyse; use requestReset() while running). */
     void reset() noexcept
     {
         std::fill (hist.begin(), hist.end(), 0.0f);
         histPos = 0; phase = 0;
         for (uint32_t i = 0; i < ringSize; ++i) ring[i].store (0.0f, std::memory_order_relaxed);
         everFull.store (false, std::memory_order_relaxed);
+        resetPending.store (false, std::memory_order_relaxed);
         writeIndex.store (0, std::memory_order_release);
     }
 
@@ -205,7 +209,7 @@ public:
     void push (const float* mono, int n) noexcept
     {
         if (! prepared || mono == nullptr) return;
-        uint32_t w = writeIndex.load (std::memory_order_relaxed);   // single producer: our own value
+        uint32_t w = beginPush();
         for (int i = 0; i < n; ++i) feed (mono[i], w);
         publish (w);
     }
@@ -215,7 +219,7 @@ public:
     {
         if (right == nullptr || right == left) { push (left, n); return; }
         if (! prepared || left == nullptr) return;
-        uint32_t w = writeIndex.load (std::memory_order_relaxed);
+        uint32_t w = beginPush();
         for (int i = 0; i < n; ++i) feed (0.5f * (left[i] + right[i]), w);
         publish (w);
     }
@@ -481,6 +485,20 @@ private:
     static constexpr float kOnsetDelta = 0.06f;
 
     //---------------------------------------------------------------------------------------- producer
+    /** Our own write index (single producer), after honouring a pending requestReset(). */
+    inline uint32_t beginPush() noexcept
+    {
+        if (resetPending.load (std::memory_order_relaxed) && resetPending.exchange (false, std::memory_order_acq_rel))
+        {
+            std::fill (hist.begin(), hist.end(), 0.0f);   // bounded: 2 * taps floats
+            histPos = 0; phase = 0;
+            everFull.store (false, std::memory_order_relaxed);
+            writeIndex.store (0, std::memory_order_release);   // a reader mid-copy sees the jump and retries
+            return 0;
+        }
+        return writeIndex.load (std::memory_order_relaxed);
+    }
+
     inline void feed (float s, uint32_t& w) noexcept
     {
         if (! (std::abs (s) < 1.0e6f)) s = 0.0f;   // NaN / inf / absurd values
@@ -741,7 +759,7 @@ private:
     std::unique_ptr<std::atomic<float>[]> ring;
     uint32_t ringSize = 0, ringMask = 0;
     std::atomic<uint32_t> writeIndex { 0 };
-    std::atomic<bool> everFull { false };
+    std::atomic<bool> everFull { false }, resetPending { false };
     static_assert (std::atomic<float>::is_always_lock_free, "lock-free atomic<float> required");
     static_assert (std::atomic<uint32_t>::is_always_lock_free, "lock-free atomic<uint32_t> required");
 
@@ -819,7 +837,7 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
     // duck (0..1, 0.5 = flavour default) grows with onset density, plus a per-source offset:
     //   duck = clamp (0.30 + 0.07 * onsetsPerSecond + offset, 0.15, 0.90)  (vocal +0.15, mix +0.10,
     //   drums +0.05, guitar +0.05, bass 0, pad -0.05)
-    static constexpr float kTypical[kNumClasses] = { 700.0f, 600.0f, 200.0f, 500.0f, 1100.0f, 550.0f };   // Hz, 0..6 kHz band
+    static constexpr float kTypical[kNumClasses] = { 850.0f, 800.0f, 220.0f, 600.0f, 1200.0f, 700.0f };   // Hz, 0..6 kHz band
     static constexpr float kDuckOffset[kNumClasses] = { 0.15f, 0.05f, 0.0f, -0.05f, 0.05f, 0.10f };
 
     Suggestion s;

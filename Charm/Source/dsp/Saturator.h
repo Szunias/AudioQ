@@ -227,15 +227,20 @@ struct FuzzCurve
     double f (double x) const noexcept     { return x >= 0.0 ? pos.f (x) : -neg.f (-x); }
     double anti (double x) const noexcept  { return x >= 0.0 ? pos.anti (x) : neg.anti (-x); }
     double slope (double x) const noexcept { return x >= 0.0 ? pos.slope (x) : neg.slope (-x); }
-    /** First-order ADAA: mean of f over [x0, x1]. Falls back to the midpoint when the interval collapses. */
+    /** First-order ADAA: mean of f over [x0, x1]. If both ends lie on the same flat top the mean is that
+        ceiling, which is exact and skips the division (the common case in deep clipping). Falls back to
+        the midpoint when the interval collapses. */
     double adaa (double x0, double x1) const noexcept
     {
+        if (x0 >= pos.w2 && x1 >= pos.w2) return pos.t;
+        if (x0 <= -neg.w2 && x1 <= -neg.w2) return -neg.t;
         const double d = x1 - x0;
         if (std::abs (d) < 1.0e-6) return f (0.5 * (x0 + x1));
         return (anti (x1) - anti (x0)) / d;
     }
 };
 } // namespace saturator_detail
+
 
 // ====================================================================================================
 
@@ -262,12 +267,13 @@ public:
 
     void prepare (double sampleRate, int maxBlockSize)
     {
-        (void) maxBlockSize;   // processing is chunked internally (kChunk), so no block-sized buffers
+        (void) maxBlockSize;   // processing runs in fixed control periods (kPeriod), so no block buffers
         sr = (float) std::max (8000.0, sampleRate);
         const float osr = 4.0f * sr;
 
-        // Stage 1: flat to 20 kHz where possible (44.1k: 20.0 kHz, 48k: 20.0 kHz), wider above 80 kHz.
-        // Stage 2: images of the 2x signal sit above 1.5 fs, so a very wide transition is enough.
+        // Stage 1: flat to 20 kHz (44.1k and 48k), wider transition above 80 kHz.
+        // Stage 2: the 2x signal only has content below fs/2 + transition, so its images sit above
+        // 1.5 fs and a very wide transition (0.22) is enough.
         double c1[8], c2[8];
         const double tbw1 = clampf ((float) (2.0 * (0.25 - 20000.0 / (2.0 * sr))), 0.04f, 0.22f);
         const int n1 = saturator_detail::halfbandCoefsFor (100.0, tbw1, 8);
@@ -288,7 +294,13 @@ public:
         cTapeHf = 1.0f - std::exp (-kTwoPi * kTapeHfHz / osr);
         cMemory = 1.0f - std::exp (-kTwoPi * kMemoryHz / sr);
         engageStep = 1.0f / (kEngageSeconds * sr);
-        for (auto& ch : chans) ch.dc.r = std::exp (-kTwoPi * kDcHz / sr);
+        dcR = std::exp (-kTwoPi * kDcHz / sr);
+
+        // one-pole coefficients per control period
+        cDrive = periodCoef (0.03f); cChar = periodCoef (0.05f); cBias = periodCoef (0.03f);
+        cTone = periodCoef (0.03f);  cMix = periodCoef (0.02f);
+        cFast = periodCoef (0.05f);  cSlow = periodCoef (0.3f);  cTrim = periodCoef (1.0f);
+        initPeriods = std::max (1, (int) std::lround (0.01f * sr / (float) kPeriod));
 
         for (int j = 0; j < kModelPoints; ++j)
             modelSin[j] = std::sin (kTwoPi * ((float) j + 0.5f) / (float) kModelPoints);
@@ -301,22 +313,19 @@ public:
 
     void reset()
     {
-        sDrive = target.drive; sChar = target.character; sBias = target.bias;
-        sTone = target.tone; sMix = target.mix;
-        resetProcessingState (kBiasRange * sBias);
-        engagePos = wantsEngage() ? 1.0f : 0.0f;
+        snapToTargets();
         ePreFast = eInSlow = eOutSlow = 0.0f;
-        lvlPreDb = -18.0f; levelInit = false;
+        lvlPreDb = kNominalDb;
+        levelInit = false; initCount = 0; initAccum = 0.0;
         trimDb = 0.0f;
+        periodLeft = 0;
+        accIn = accPre = accOut = 0.0;
         snapPending = true;
-        computeDerived (rampEnd);
-        updateGain (rampEnd);
-        for (int i = 0; i < kNumRamps; ++i) { rampCur[i] = rampEnd[i]; rampStep[i] = 0.0f; }
-        flagT = flagB = flagF = false;
     }
 
-    /** Stores the new targets. Smoothing happens in process(). The first call after reset() is applied
-        at once (no glide from the defaults). */
+    /** Stores new targets (any thread-safe point between process() calls). Smoothing happens at the
+        control rate inside process(). The first call after reset() is applied at once (no glide from
+        the defaults). */
     void setParams (const Params& p) noexcept
     {
         target.drive = clampf (p.drive, 0.0f, 1.0f);
@@ -326,49 +335,44 @@ public:
         target.mix = clampf (p.mix, 0.0f, 1.0f);
     }
 
-    /** In place. right may be nullptr (or equal to left) for mono. */
+    /** In place. right may be nullptr (or equal to left) for mono. The result does not depend on how the
+        host splits the stream into blocks: control updates happen every kPeriod samples of the stream. */
     void process (float* left, float* right, int numSamples) noexcept
     {
         if (! prepared || left == nullptr || numSamples <= 0) return;
-        const bool stereo = right != nullptr && right != left;
-
-        if (snapPending)
-        {
-            snapPending = false;
-            sDrive = target.drive; sChar = target.character; sBias = target.bias;
-            sTone = target.tone; sMix = target.mix;
-            engagePos = wantsEngage() ? 1.0f : 0.0f;
-            resetProcessingState (kBiasRange * sBias);
-            computeDerived (rampEnd);
-            updateGain (rampEnd);
-            for (int i = 0; i < kNumRamps; ++i) rampCur[i] = rampEnd[i];
-        }
+        if (right == left) right = nullptr;
+        if (snapPending) { snapPending = false; snapToTargets(); }
 
         for (int pos = 0; pos < numSamples;)
         {
-            const int len = std::min (kChunk, numSamples - pos);
-            processChunk (left + pos, stereo ? right + pos : nullptr, len);
+            if (periodLeft == 0) beginPeriod();
+            const int len = std::min (periodLeft, numSamples - pos);
+            if (periodBypassed) bypassSamples (left + pos, right != nullptr ? right + pos : nullptr, len);
+            else processSamples (left + pos, right != nullptr ? right + pos : nullptr, len);
             pos += len;
+            periodLeft -= len;
+            if (periodLeft == 0) endPeriod();
         }
     }
 
     // ---- informational ----
-    /** Low-frequency group delay (samples at the host rate) of the engaged path. The mix needs no
-        compensation for it because dry and wet share the path. The engine reports zero latency: at
+    /** Low-frequency group delay of the engaged path, in samples at the host rate (5.1 at 48 kHz). The mix
+        needs no compensation because dry and wet share the path. The engine reports zero latency: at
         drive 0 the path is bypassed. */
     float getGroupDelaySamples() const noexcept { return groupDelay; }
     /** Worst stopband attenuation of the two half-band stages (dB). */
     float getStopbandDb() const noexcept { return stopbandDb; }
     /** Current wet makeup gain (prediction x trim) in dB. */
     float getMakeupDb() const noexcept { return gainToDb (rampEnd[kGain]); }
+    /** Measured-trim part of the makeup (dB, +-6). */
     float getTrimDb() const noexcept { return trimDb; }
     bool isEngaged() const noexcept { return engagePos > 0.0f; }
 
 private:
     // ---- constants (tuned by ear and by the tests) ----
-    static constexpr int kChunk = 32;            // control-rate period (samples)
+    static constexpr int kPeriod = 32;           // control period (samples)
     static constexpr int kModelPoints = 16;      // phases of the AGC model sine
-    static constexpr float kAntiDenormal = 1.0e-15f;
+    static constexpr float kAntiDenormal = 1.0e-15f; // -300 dBFS DC: keeps recursive states out of denormals
     static constexpr float kTiltHz = 700.0f;     // tone pivot
     static constexpr float kTiltDb = 6.0f;       // emphasis per tone unit at each end of the tilt
     static constexpr float kTapeTone = -0.4f;    // tape adds HF pre-emphasis (HF saturates first)
@@ -383,6 +387,7 @@ private:
     static constexpr float kDcHz = 3.0f;         // -0.1 dB at 20 Hz, DC settles with tau = 53 ms
     static constexpr float kSilence = 1.0e-7f;   // -70 dBFS mean square: freeze level tracking below this
     static constexpr float kTrimRangeDb = 6.0f;
+    static constexpr float kNominalDb = -18.0f;  // assumed level before the first audible signal
 
     enum Ramp { kG, kInvG, kK, kWT, kWB, kWF, kB, kOff, kSlopeInv, kOffT, kSlopeInvT,
                 kMix, kGain, kGH, kDL, kInvDen, kHTape, kNumRamps };
@@ -392,17 +397,29 @@ private:
         float lpP = 0, lpD = 0, lpH = 0;          // tilt pre/de-emphasis and tape HF one-pole states
         float fir1 = 0, fir2 = 0;                 // HF compensation FIR history (oversampled)
         float uPrev = 0;                          // previous oversampled shaper input (u domain)
-        float vtPrev = 0, stPrev = 1;             // tape ADAA state (input, sqrt term)
-        float vbPrev = 0, sbPrev = 1;             // tube ADAA state
+        float vtPrev = 0, stPrev = 1;             // tape ADAA state (input incl. memory, sqrt term)
+        float sbPrev = 1;                         // tube ADAA state (sqrt term at uPrev + kTubeBias)
         double wPrev = 0;                         // fuzz ADAA state
         float m = 0, mPrev = 0;                   // tape memory (base rate; interpolated at 4x)
-        DcBlocker dc;
+        float dcX = 0, dcY = 0;                   // DC blocker
     };
 
-    // ------------------------------------------------------------------------------------------
+    float periodCoef (float seconds) const noexcept { return 1.0f - std::exp (-(float) kPeriod / (seconds * sr)); }
+
     bool wantsEngage() const noexcept
     {
         return (target.drive > 1.0e-5f || sDrive > 1.0e-3f) && (target.mix > 1.0e-5f || sMix > 1.0e-3f);
+    }
+
+    void snapToTargets() noexcept
+    {
+        sDrive = target.drive; sChar = target.character; sBias = target.bias;
+        sTone = target.tone; sMix = target.mix;
+        engagePos = wantsEngage() ? 1.0f : 0.0f;
+        resetProcessingState (kBiasRange * sBias);
+        computeDerived (rampEnd);
+        updateGain (rampEnd);
+        for (int i = 0; i < kNumRamps; ++i) { rampCur[i] = rampEnd[i]; rampStep[i] = 0.0f; }
     }
 
     /** Clears all filter / shaper states. The ADAA "previous input" states are primed to the silent
@@ -412,20 +429,13 @@ private:
         up1.reset(); up2.reset(); down2.reset(); down1.reset();
         for (auto& ch : chans)
         {
-            const float r = ch.dc.r;
             ch = Chan();
-            ch.dc.r = r;
             ch.uPrev = ch.vtPrev = b;
             ch.stPrev = saturator_detail::softS (b);
-            ch.vbPrev = b + kTubeBias;
-            ch.sbPrev = saturator_detail::softS (ch.vbPrev);
+            ch.sbPrev = saturator_detail::softS (b + kTubeBias);
             ch.wPrev = (double) (kFuzzGain * b - b);
         }
-    }
-
-    static float chunkCoef (float seconds, float rate, int len) noexcept
-    {
-        return 1.0f - std::exp (-(float) len / (seconds * rate));
+        flagT = flagB = flagF = false;
     }
 
     /** Derived control values from the smoothed parameters (all but kGain). */
@@ -510,66 +520,91 @@ private:
         d[kGain] = dbToGain (clampf (predDb + trimDb, -18.0f, 36.0f));
     }
 
-    void processChunk (float* left, float* right, int len) noexcept
+    // ------------------------------------------------------------------------------------------
+    void beginPeriod() noexcept
     {
-        // ---- parameter smoothing (one-pole per parameter, evaluated at the chunk end) ----
-        sDrive += (target.drive - sDrive) * chunkCoef (0.03f, sr, len);
-        sChar  += (target.character - sChar) * chunkCoef (0.05f, sr, len);
-        sBias  += (target.bias - sBias) * chunkCoef (0.03f, sr, len);
-        sTone  += (target.tone - sTone) * chunkCoef (0.03f, sr, len);
-        sMix   += (target.mix - sMix) * chunkCoef (0.02f, sr, len);
+        periodLeft = kPeriod;
+        accIn = accPre = accOut = 0.0;
 
-        const bool on = wantsEngage();
-        if (on && engagePos <= 0.0f)
+        // parameter smoothing: one-pole per parameter, evaluated at the period end
+        sDrive += (target.drive - sDrive) * cDrive;
+        sChar  += (target.character - sChar) * cChar;
+        sBias  += (target.bias - sBias) * cBias;
+        sTone  += (target.tone - sTone) * cTone;
+        sMix   += (target.mix - sMix) * cMix;
+
+        periodOn = wantsEngage();
+        if (periodOn && engagePos <= 0.0f)
         {
             // (Re)start from clean states. Their start-up transient is hidden: the crossfade weight is
             // still ~0 while it rings out.
             resetProcessingState (kBiasRange * sBias);
             trimDb = 0.0f;
             eOutSlow = eInSlow;
-            flagT = flagB = flagF = false;
         }
+        periodBypassed = ! periodOn && engagePos <= 0.0f;
+        periodFullyOn = periodOn && engagePos >= 1.0f;
 
         float d[kNumRamps];
         computeDerived (d);
         updateGain (d);
-        const float invLen = 1.0f / (float) len;
         for (int i = 0; i < kNumRamps; ++i)
         {
             rampCur[i] = rampEnd[i];
-            rampStep[i] = (d[i] - rampEnd[i]) * invLen;
+            rampStep[i] = (d[i] - rampEnd[i]) * (1.0f / (float) kPeriod);
             rampEnd[i] = d[i];
         }
+        if (periodBypassed) return;
 
-        if (! on && engagePos <= 0.0f)
-        {
-            // Fully bypassed: output == input. Keep tracking the input level so the auto gain is
-            // ready when the drive comes back.
-            double e = 0.0;
-            for (int n = 0; n < len; ++n)
-            {
-                e += (double) left[n] * left[n];
-                if (right != nullptr) e += (double) right[n] * right[n];
-            }
-            const float ms = (float) (e * invLen / (right != nullptr ? 2.0 : 1.0));
-            trackLevels (ms, ms, ms, len, false);
-            return;
-        }
-
-        // ---- shaper activity for this chunk (re-prime the ADAA states of a curve that comes back) ----
-        const bool useT = std::max (rampCur[kWT], d[kWT]) > 0.0f;
-        const bool useB = std::max (rampCur[kWB], d[kWB]) > 0.0f;
-        const bool useF = std::max (rampCur[kWF], d[kWF]) > 0.0f;
+        // Shaper activity for this period. A curve that comes back has its ADAA history re-primed from the
+        // current input, so it fades in (its weight ramps from 0) without a step.
+        useT = std::max (rampCur[kWT], d[kWT]) > 0.0f;
+        useB = std::max (rampCur[kWB], d[kWB]) > 0.0f;
+        useF = std::max (rampCur[kWF], d[kWF]) > 0.0f;
         for (auto& ch : chans)
         {
-            if (useT && ! flagT) { ch.m = ch.mPrev = 0.0f; ch.vtPrev = ch.uPrev; ch.stPrev = saturator_detail::softS (ch.vtPrev); }
-            if (useB && ! flagB) { ch.vbPrev = ch.uPrev + kTubeBias; ch.sbPrev = saturator_detail::softS (ch.vbPrev); }
-            if (useF && ! flagF) { ch.wPrev = (double) (kFuzzGain * ch.uPrev - rampCur[kB]); }
+            if (useT && ! flagT)
+            {
+                ch.m = ch.mPrev = 0.0f; ch.lpH = 0.0f;
+                ch.vtPrev = ch.uPrev; ch.stPrev = saturator_detail::softS (ch.vtPrev);
+            }
+            if (useB && ! flagB) ch.sbPrev = saturator_detail::softS (ch.uPrev + kTubeBias);
+            if (useF && ! flagF) ch.wPrev = (double) (kFuzzGain * ch.uPrev - rampCur[kB]);
         }
         flagT = useT; flagB = useB; flagF = useF;
+    }
 
-        const float dir = on ? engageStep : -engageStep;
-        const bool fullyOn = on && engagePos >= 1.0f;
+    void endPeriod() noexcept
+    {
+        for (int i = 0; i < kNumRamps; ++i) rampCur[i] = rampEnd[i];   // no drift between periods
+        if (! std::isfinite (accOut) || ! std::isfinite (accPre))
+        {
+            // Non-finite input reached the filters: recover instead of staying NaN forever.
+            resetProcessingState (rampEnd[kB]);
+            return;
+        }
+        const double norm = 0.5 / (double) kPeriod;
+        trackLevels ((float) (accIn * norm), (float) (accPre * norm), (float) (accOut * norm));
+    }
+
+    void bypassSamples (const float* left, const float* right, int len) noexcept
+    {
+        // Output == input (in place: nothing to write). Keep tracking the input level so the auto gain
+        // is ready when the drive comes back.
+        double e = 0.0;
+        for (int n = 0; n < len; ++n)
+        {
+            const double l = left[n], r = right != nullptr ? right[n] : left[n];
+            e += l * l + r * r;
+        }
+        accIn += e; accPre += e; accOut += e;
+    }
+
+    void processSamples (float* left, float* right, int len) noexcept
+    {
+        const float dir = periodOn ? engageStep : -engageStep;
+        Chan& cl = chans[0];
+        Chan& cr = chans[1];
         double eIn = 0.0, ePre = 0.0, eOut = 0.0;
 
         for (int n = 0; n < len; ++n)
@@ -583,8 +618,6 @@ private:
 
             // ---- pre-emphasis P (base rate): e = gH x + (gL - gH) LP(x) ----
             const float gH = rampCur[kGH], dL = rampCur[kDL];
-            Chan& cl = chans[0];
-            Chan& cr = chans[1];
             const float inL = xL + kAntiDenormal, inR = xR + kAntiDenormal;
             cl.lpP += cTilt * (inL - cl.lpP);
             cr.lpP += cTilt * (inR - cr.lpP);
@@ -601,10 +634,10 @@ private:
             float osL[4] = { qa[0], qa[1], qb[0], qb[1] };
             float osR[4] = { qa[2], qa[3], qb[2], qb[3] };
 
-            shape4 (cl, osL, useT, useB, useF);
-            shape4 (cr, osR, useT, useB, useF);
+            shape4 (cl, osL);
+            shape4 (cr, osR);
 
-            // ---- 4x down (odd-phase decimation: newer sample -> branch A0) ----
+            // ---- 4x down (odd-phase decimation: the newer sample of each pair goes to branch A0) ----
             float da[4] = { osL[1], osL[0], osR[1], osR[0] };
             float db[4] = { osL[3], osL[2], osR[3], osR[2] };
             down2.process (da);
@@ -615,14 +648,20 @@ private:
             const float wL = 0.5f * (dc[0] + dc[1]);
             const float wR = 0.5f * (dc[2] + dc[3]);
 
-            // ---- de-emphasis D = 1/P, solved sample by sample from e = gH x + dL ((1-a) x + a lp[n-1]) ----
+            // ---- de-emphasis D = 1/P, solved per sample from e = gH x + dL ((1-a) x + a lp[n-1]) ----
             const float invDen = rampCur[kInvDen];
             const float xdL = (wL - dL * aTilt * cl.lpD) * invDen;
             const float xdR = (wR - dL * aTilt * cr.lpD) * invDen;
             cl.lpD = cTilt * xdL + aTilt * cl.lpD;
             cr.lpD = cTilt * xdR + aTilt * cr.lpD;
-            const float yL = cl.dc.process (xdL);
-            const float yR = cr.dc.process (xdR);
+
+            // ---- DC blocker (one zero at DC, pole at 3 Hz). The input carries the -300 dBFS offset, so
+            //      only the output state can decay towards zero: flush it ----
+            const float yL = xdL - cl.dcX + dcR * cl.dcY;
+            const float yR = xdR - cr.dcX + dcR * cr.dcY;
+            cl.dcX = xdL; cr.dcX = xdR;
+            cl.dcY = std::abs (yL) < 1.0e-20f ? 0.0f : yL;
+            cr.dcY = std::abs (yR) < 1.0e-20f ? 0.0f : yR;
 
             eIn += (double) xL * xL + (double) xR * xR;
             ePre += (double) eL * eL + (double) eR * eR;
@@ -631,133 +670,152 @@ private:
             left[n] = xL + eng * (yL - xL);
             if (right != nullptr) right[n] = xR + eng * (yR - xR);
         }
-
-        for (int i = 0; i < kNumRamps; ++i) rampCur[i] = rampEnd[i];
-
-        if (! std::isfinite (eOut) || ! std::isfinite (ePre))
-        {
-            // Non-finite input reached the filters: recover instead of staying NaN forever.
-            resetProcessingState (rampEnd[kB]);
-            flagT = flagB = flagF = false;
-            return;
-        }
-        const double norm = 0.5 * invLen;
-        trackLevels ((float) (eIn * norm), (float) (ePre * norm), (float) (eOut * norm), len, fullyOn);
+        accIn += eIn; accPre += ePre; accOut += eOut;
     }
 
     /** Shapes one base-rate sample worth of 4 oversampled values in place, then does the oversampled-domain
-        mix and level normalisation. Works in the "u domain", u = G e + b (shaper units). */
-    void shape4 (Chan& ch, float* v, bool useT, bool useB, bool useF) noexcept
+        mix and level normalisation. Works in the "u domain", u = G e + b (shaper units). Each step is a
+        fixed 4-wide loop, so sqrt / divide run as packed SIMD. */
+    void shape4 (Chan& ch, float* v) noexcept
     {
         using namespace saturator_detail;
         const float G = rampCur[kG], invG = rampCur[kInvG], k = rampCur[kK], b = rampCur[kB];
         const float wT = rampCur[kWT], wB = rampCur[kWB], wF = rampCur[kWF];
         const float off = rampCur[kOff], slopeInv = rampCur[kSlopeInv];
-        const float mix = rampCur[kMix], gain = rampCur[kGain], hT = rampCur[kHTape];
-        const float m0 = ch.mPrev, dm = 0.25f * (ch.m - ch.mPrev);
-        float ytLast = 0.0f, vtMidLast = 0.0f;
+        const float mix = rampCur[kMix], gain = rampCur[kGain];
 
-        for (int i = 0; i < 4; ++i)
-        {
-            // ADAA returns the mean over one oversampled interval, and so does the aligned linear part.
-            // For the linear part that is the 2-tap average (1 + z^-1)/2, |H| = cos(w/2): -0.47 dB at
-            // 20 kHz (fs 48k). The symmetric FIR [-1/8, 5/4, -1/8] gives 1 + (1 - cos w)/4 ~ 1 + w^2/8,
-            // the series of 1/cos(w/2). Together they stay flat within 0.04 dB up to 20 kHz.
-            const float e = 1.25f * ch.fir1 - 0.125f * (v[i] + ch.fir2);
-            ch.fir2 = ch.fir1; ch.fir1 = v[i];
-            const float u = G * e + b;
-            const float lin = 0.5f * (u + ch.uPrev) - b;   // half-sample aligned with the ADAA output
-            float y = 0.0f;
-            if (useT)
-            {
-                const float vt = u + kMemoryAmount * (m0 + dm * (float) (i + 1));
-                const float st = softS (vt);
-                const float yt = (vt + ch.vtPrev) / (st + ch.stPrev);
-                vtMidLast = 0.5f * (vt + ch.vtPrev);
-                ytLast = yt;
-                ch.vtPrev = vt; ch.stPrev = st;
-                y += wT * yt;
-            }
-            if (useB)
-            {
-                const float vb = u + kTubeBias;
-                const float sb = softS (vb);
-                y += wB * ((vb + ch.vbPrev) / (sb + ch.sbPrev) - tubeOff) * tubeSlopeInv;
-                ch.vbPrev = vb; ch.sbPrev = sb;
-            }
-            if (useF)
-            {
-                const double w = (double) (kFuzzGain * u - b);
-                y += wF * 0.5f * (float) fuzz.adaa (ch.wPrev, w);
-                ch.wPrev = w;
-            }
-            ch.uPrev = u;
+        // ADAA returns the mean over one oversampled interval, and so does the aligned linear part.
+        // For the linear part that is the 2-tap average (1 + z^-1)/2, |H| = cos(w/2): -0.47 dB at
+        // 20 kHz (fs 48k). The symmetric FIR [-1/8, 5/4, -1/8] gives 1 + (1 - cos w)/4 ~ 1 + w^2/8,
+        // the series of 1/cos(w/2). Together they stay flat within 0.04 dB up to 20 kHz.
+        float xs[6] = { ch.fir2, ch.fir1, v[0], v[1], v[2], v[3] };
+        ch.fir2 = v[2]; ch.fir1 = v[3];
+        float us[5];
+        us[0] = ch.uPrev;
+        for (int i = 0; i < 4; ++i) us[i + 1] = G * (1.25f * xs[i + 1] - 0.125f * (xs[i] + xs[i + 2])) + b;
+        ch.uPrev = us[4];
 
-            const float yn = (y - off) * slopeInv;
-            float wet = lin + k * (yn - lin);
-            ch.lpH += cTapeHf * (wet - ch.lpH);           // tape: gentle HF loss (blend with a 9 kHz LP)
-            wet += hT * (ch.lpH - wet);
-            v[i] = (lin + mix * (gain * wet - lin)) * invG; // dry/wet blend, both through the same filters
-        }
+        float lin[4], y[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (int i = 0; i < 4; ++i) lin[i] = 0.5f * (us[i] + us[i + 1]) - b;   // half-sample aligned
 
-        // ---- tape memory: low-passed, soft-limited saturation error fed back into the tape input ----
-        // e = (normalised tape output) - (its linear part). It is zero while the curve is linear, so the
-        // clean signal is untouched. Under saturation it acts like remanence: recent large excursions
-        // bend the operating point slightly. The result is level-dependent low-mid thickening and the
-        // phase lag of a hysteresis loop.
-        ch.mPrev = ch.m;
         if (useT)
         {
-            const float err = (ytLast - rampCur[kOffT]) * rampCur[kSlopeInvT] - (vtMidLast - b);
+            // tape: soft curve on u + memory (memory interpolated linearly across the 4 sub-samples)
+            const float m0 = kMemoryAmount * ch.mPrev, dm = 0.25f * kMemoryAmount * (ch.m - ch.mPrev);
+            float vt[5], st[5];
+            vt[0] = ch.vtPrev; st[0] = ch.stPrev;
+            for (int i = 0; i < 4; ++i) vt[i + 1] = us[i + 1] + m0 + dm * (float) (i + 1);
+            for (int i = 1; i < 5; ++i) st[i] = std::sqrt (1.0f + kSoftC2 * vt[i] * vt[i]);
+            float yt[4];
+            for (int i = 0; i < 4; ++i) yt[i] = (vt[i] + vt[i + 1]) / (st[i] + st[i + 1]);
+            for (int i = 0; i < 4; ++i) y[i] += wT * yt[i];
+            ch.vtPrev = vt[4]; ch.stPrev = st[4];
+
+            // Tape memory: low-passed, soft-limited saturation error, fed back into the tape input.
+            // e = (normalised tape output) - (its linear part). It is zero while the curve is linear, so
+            // the clean signal is untouched. Under saturation it acts like remanence: recent large
+            // excursions bend the operating point slightly. The result is level-dependent low-mid
+            // thickening and the phase lag of a hysteresis loop.
+            const float err = (yt[3] - rampCur[kOffT]) * rampCur[kSlopeInvT] - (0.5f * (vt[3] + vt[4]) - b);
             const float el = err / (1.0f + std::abs (err));
+            ch.mPrev = ch.m;
             ch.m += cMemory * (el - ch.m);
             if (std::abs (ch.m) < 1.0e-20f) ch.m = 0.0f;
         }
+        if (useB)
+        {
+            // tube: the same soft curve, biased to an asymmetric operating point
+            float vb[5], sb[5];
+            for (int i = 0; i < 5; ++i) vb[i] = us[i] + kTubeBias;
+            sb[0] = ch.sbPrev;
+            for (int i = 1; i < 5; ++i) sb[i] = std::sqrt (1.0f + kSoftC2 * vb[i] * vb[i]);
+            for (int i = 0; i < 4; ++i) y[i] += wB * ((vb[i] + vb[i + 1]) / (sb[i] + sb[i + 1]) - tubeOff) * tubeSlopeInv;
+            ch.sbPrev = sb[4];
+        }
+        if (useF)
+        {
+            double w = ch.wPrev;
+            for (int i = 0; i < 4; ++i)
+            {
+                const double wn = (double) (kFuzzGain * us[i + 1] - b);
+                y[i] += wF * 0.5f * (float) fuzz.adaa (w, wn);
+                w = wn;
+            }
+            ch.wPrev = w;
+        }
+
+        float wet[4];
+        for (int i = 0; i < 4; ++i) wet[i] = lin[i] + k * ((y[i] - off) * slopeInv - lin[i]) + kAntiDenormal;
+        if (useT)
+        {
+            // tape: gentle HF loss (blend towards a 9 kHz one-pole low-pass), weight ramps with the tape share
+            const float hT = rampCur[kHTape];
+            for (int i = 0; i < 4; ++i)
+            {
+                ch.lpH += cTapeHf * (wet[i] - ch.lpH);
+                wet[i] += hT * (ch.lpH - wet[i]);
+            }
+        }
+        // dry/wet blend in the oversampled domain: both go through the same filters (and P / D)
+        for (int i = 0; i < 4; ++i) v[i] = (lin[i] + mix * (gain * wet[i] - lin[i])) * invG + kAntiDenormal;
     }
 
-    /** Level envelopes for the auto gain (stereo-linked mean squares of input, pre-emphasised input and output). */
-    void trackLevels (float msIn, float msPre, float msOut, int len, bool fullyOn) noexcept
+    /** Level envelopes for the auto gain (stereo-linked mean squares of input, pre-emphasised input and
+        output, one value per control period). */
+    void trackLevels (float msIn, float msPre, float msOut) noexcept
     {
-        const float cSlow = chunkCoef (0.3f, sr, len);
-        if (! levelInit && msPre > kSilence)
+        if (! levelInit && (initCount > 0 || msPre > kSilence))
         {
-            // first audible signal after reset: start the slow trackers from it instead of from nothing
-            levelInit = true;
-            ePreFast = msPre;
-            lvlPreDb = 10.0f * std::log10 (msPre);
+            // first audible signal after reset: average its first 10 ms and start the slow trackers there
+            initAccum += msPre;
+            if (++initCount >= initPeriods)
+            {
+                levelInit = true;
+                ePreFast = (float) (initAccum / initCount);
+                if (ePreFast > kSilence) lvlPreDb = 10.0f * std::log10 (ePreFast);
+            }
         }
-        ePreFast = sanitize (ePreFast + (msPre - ePreFast) * chunkCoef (0.05f, sr, len));
+        ePreFast = sanitize (ePreFast + (msPre - ePreFast) * cFast);
         eInSlow = sanitize (eInSlow + (msIn - eInSlow) * cSlow);
-        eOutSlow = fullyOn ? sanitize (eOutSlow + (msOut - eOutSlow) * cSlow) : eInSlow;
+        eOutSlow = periodFullyOn ? sanitize (eOutSlow + (msOut - eOutSlow) * cSlow) : eInSlow;
 
-        if (ePreFast > kSilence && eInSlow > kSilence)
+        if (levelInit && ePreFast > kSilence && eInSlow > kSilence)
         {
             lvlPreDb += (10.0f * std::log10 (ePreFast) - lvlPreDb) * cSlow;   // 300 ms, in dB
-            if (fullyOn && eOutSlow > 1.0e-12f)
+            if (periodFullyOn && eOutSlow > 1.0e-12f)
             {
                 const float errDb = 10.0f * std::log10 (eInSlow / eOutSlow);
-                trimDb = clampf (trimDb + errDb * chunkCoef (1.0f, sr, len), -kTrimRangeDb, kTrimRangeDb);
+                trimDb = clampf (trimDb + errDb * cTrim, -kTrimRangeDb, kTrimRangeDb);
             }
         }
     }
 
-    // ---- state ----
+    // ---- configuration ----
     float sr = 48000.0f;
-    bool prepared = false, snapPending = true;
+    bool prepared = false;
     saturator_detail::Polyphase4 up1, up2, down2, down1;
     saturator_detail::FuzzCurve fuzz;
     float groupDelay = 0.0f, stopbandDb = 0.0f;
-    float aTilt = 0.9f, cTilt = 0.1f, cTapeHf = 0.25f, cMemory = 0.03f, engageStep = 0.001f;
+    float aTilt = 0.9f, cTilt = 0.1f, cTapeHf = 0.25f, cMemory = 0.03f, engageStep = 0.001f, dcR = 0.9996f;
+    float cDrive = 0.1f, cChar = 0.1f, cBias = 0.1f, cTone = 0.1f, cMix = 0.1f, cFast = 0.01f, cSlow = 0.002f, cTrim = 0.001f;
+    int initPeriods = 15;
     float tubeOff = 0.0f, tubeSlopeInv = 1.0f;
     float modelSin[kModelPoints] {};
 
+    // ---- parameters / control ----
     Params target;
+    bool snapPending = true;
     float sDrive = 0, sChar = 0, sBias = 0, sTone = 0, sMix = 1;
     float rampCur[kNumRamps] {}, rampStep[kNumRamps] {}, rampEnd[kNumRamps] {};
-    bool flagT = false, flagB = false, flagF = false;
+    int periodLeft = 0;
+    bool periodOn = false, periodBypassed = true, periodFullyOn = false;
+    bool useT = false, useB = false, useF = false, flagT = false, flagB = false, flagF = false;
     float engagePos = 0.0f;
 
-    float ePreFast = 0.0f, eInSlow = 0.0f, eOutSlow = 0.0f, lvlPreDb = -18.0f, trimDb = 0.0f;
+    // ---- auto gain ----
+    double accIn = 0.0, accPre = 0.0, accOut = 0.0, initAccum = 0.0;
+    int initCount = 0;
+    float ePreFast = 0.0f, eInSlow = 0.0f, eOutSlow = 0.0f, lvlPreDb = kNominalDb, trimDb = 0.0f;
     bool levelInit = false;
 
     Chan chans[2];
