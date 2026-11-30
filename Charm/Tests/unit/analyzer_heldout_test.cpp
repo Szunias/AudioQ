@@ -2556,7 +2556,7 @@ Analyzer::Report analyseSignal (const Vec& x, double sr, int block = 512)
 {
     static Analyzer a;
     static double preparedRate = 0;
-    if (preparedRate != sr) { a.prepare (sr, block); preparedRate = sr; }
+    if (! charm::exactlyEqual (preparedRate, sr)) { a.prepare (sr, block); preparedRate = sr; }
     a.reset();
     for (size_t off = 0; off < x.size(); off += (size_t) block)
         a.push (x.data() + off, (int) std::min<size_t> ((size_t) block, x.size() - off));
@@ -3069,7 +3069,7 @@ int main (int argc, char** argv)
             for (int bs = 0; bs < 5; ++bs)
                 for (double rel : { 0.0, 6.0, 9.0 })
                 {
-                    if (ks == 2 && bs == 0 && rel == 6.0) continue;   // house kit + picked bass +6 dB: a known limit, printed below
+                    if (ks == 2 && bs == 0 && charm::exactlyEqual (rel, 6.0)) continue;   // house kit + picked bass +6 dB: a known limit, printed below
                     const double sr = next();
                     const bool dark = (k % 4) == 1, lim = (k % 3) == 2;
                     const double bpm = kbpm[ks] + 2.0 * bs;

@@ -744,7 +744,7 @@ Analyzer::Report analyseSignal (const Vec& x, double sr, int block = 512)
 {
     static Analyzer a;   // reused (prepare is the expensive part only on rate changes)
     static double preparedRate = 0;
-    if (preparedRate != sr) { a.prepare (sr, block); preparedRate = sr; }
+    if (! charm::exactlyEqual (preparedRate, sr)) { a.prepare (sr, block); preparedRate = sr; }
     a.reset();
     for (size_t off = 0; off < x.size(); off += (size_t) block)
         a.push (x.data() + off, (int) std::min<size_t> ((size_t) block, x.size() - off));
@@ -1280,7 +1280,7 @@ int main (int argc, char** argv)
                         rb.brightness, sb.tone, rd.brightness, sd.tone);
         Analyzer::Report silentRep;
         const auto ss = charm::suggest (silentRep);
-        testkit::check (ss.magic == 0.0f, "silence -> no effect suggested", "\"%s\"", ss.reason);
+        testkit::check (charm::exactlyEqual (ss.magic, 0.0f), "silence -> no effect suggested", "\"%s\"", ss.reason);
 
         // unsure (classConfidence < kSureEnough): a gentle, safe starting point that says so
         Analyzer::Report unsure = rep[A::kDrums];

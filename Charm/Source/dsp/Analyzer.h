@@ -1453,7 +1453,7 @@ inline void Analyzer::classify (Report& r) const noexcept
     // and stabs reach -8.3 at some seeds, guitar chops are mostly <= -10.5, but some FDTD and muted Karplus-Strong chops brighten)
     // only make a guitar answer less certain (below): no margin, so doubt rather than a class.
     const float crestOk = ramp (r.crestDb, 11.0f, 12.0f);
-    const bool envMeasured = f.levelDecay != 0.0f || f.toneDecay != 0.0f;
+    const bool envMeasured = ! exactlyEqual (f.levelDecay, 0.0f) || ! exactlyEqual (f.toneDecay, 0.0f);   // 0 = not measured
     const float chopShape = (1.0f - ramp (f.midSustain, 0.45f, 0.60f)) * ramp (f.dynamicRangeDb, 25.0f, 40.0f);
     const float heldNotes = envMeasured ? crestOk * (1.0f - chopShape)
                                             * std::max (ramp (f.levelDecay, -2.5f, -1.5f) * ramp (f.toneDecay, -2.5f, -1.5f),
