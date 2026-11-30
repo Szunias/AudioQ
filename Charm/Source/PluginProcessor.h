@@ -1,0 +1,140 @@
+#pragma once
+
+#include <juce_audio_processors/juce_audio_processors.h>
+#include "dsp/CharmEngine.h"
+#include "dsp/Analyzer.h"
+#include "Presets.h"
+#include <atomic>
+#include <memory>
+
+namespace ParamIDs
+{
+    inline constexpr const char* magic     = "MAGIC";
+    inline constexpr const char* flavour   = "FLAVOUR";
+    inline constexpr const char* tone      = "TONE";
+    inline constexpr const char* mix       = "MIX";
+    inline constexpr const char* duck      = "DUCK";
+    inline constexpr const char* variation = "VARIATION";
+    inline constexpr const char* autoGain  = "AUTO_GAIN";
+    inline constexpr const char* output    = "OUTPUT";
+    inline constexpr const char* sync      = "SYNC";
+    inline constexpr const char* bpm       = "BPM";
+    inline constexpr const char* throwFx   = "THROW";
+    inline constexpr const char* bypass    = "BYPASS";
+}
+
+/**
+    CHARM processor: parameters, host tempo, bypass crossfade, the Listen assistant
+    (analysis on a background thread, suggestions applied on the message thread as
+    one undoable step) and state.
+*/
+class CharmAudioProcessor : public juce::AudioProcessor,
+                            private juce::AsyncUpdater
+{
+public:
+    CharmAudioProcessor();
+    ~CharmAudioProcessor() override;
+
+    //==============================================================================
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override;
+    bool isBusesLayoutSupported (const BusesLayout&) const override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    using AudioProcessor::processBlock;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+
+    const juce::String getName() const override { return "CHARM"; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 12.0; }
+
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+
+    void getStateInformation (juce::MemoryBlock&) override;
+    void setStateInformation (const void*, int) override;
+
+    juce::AudioProcessorParameter* getBypassParameter() const override;
+
+    //==============================================================================
+    // Editor API (message thread)
+    juce::AudioProcessorValueTreeState& getAPVTS() noexcept { return apvts; }
+    juce::UndoManager& getUndoManager() noexcept { return undoManager; }
+    PresetManager& getPresets() noexcept { return *presets; }
+
+    bool pullTelemetry (charm::CharmTelemetry& t) noexcept { return engine.pullTelemetry (t); }
+    const charm::VisTap& getVisTap() const noexcept { return engine.getVisTap(); }
+
+    // Listen assistant
+    enum class ListenState { idle, listening, done, failed };
+    void startListening();
+    void cancelListening();
+    ListenState getListenState() const noexcept { return listenState.load(); }
+    float getListenProgress() const noexcept { return listenProgress.load(); }
+    /** Plain-language result of the last Listen ("Vocal at 92 BPM ... -> Dream 45 %"). */
+    juce::String getListenMessage() const;
+    /** The last analysis (valid when state == done). */
+    charm::Analyzer::Report getLastReport() const;
+    /** "Surprise me": a reproducible new variation (and, optionally, a different flavour), one undo step. */
+    void surprise (bool changeFlavour);
+
+    float getUiScale() const noexcept { return uiScale; }
+    void setUiScale (float s) noexcept { uiScale = s; }
+
+    static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
+
+private:
+    void handleAsyncUpdate() override;
+    void applySuggestion (const charm::Analyzer::Report&, const charm::Analyzer::Suggestion&);
+    void setParam (const char* id, float plainValue);
+    class ListenThread;
+
+    juce::UndoManager undoManager;
+    juce::AudioProcessorValueTreeState apvts;
+    std::unique_ptr<PresetManager> presets;
+
+    charm::CharmEngine engine;
+    charm::Analyzer analyzer;
+    juce::CriticalSection analyzerLock;   // analyse() (Listen thread) vs. prepare() (prepareToPlay)
+    std::unique_ptr<ListenThread> listenThread;
+
+    std::atomic<float>* pMagic = nullptr;
+    std::atomic<float>* pFlavour = nullptr;
+    std::atomic<float>* pTone = nullptr;
+    std::atomic<float>* pMix = nullptr;
+    std::atomic<float>* pDuck = nullptr;
+    std::atomic<float>* pVariation = nullptr;
+    std::atomic<float>* pAutoGain = nullptr;
+    std::atomic<float>* pOutput = nullptr;
+    std::atomic<float>* pSync = nullptr;
+    std::atomic<float>* pBpm = nullptr;
+    std::atomic<float>* pThrow = nullptr;
+    juce::AudioParameterBool* bypassParam = nullptr;
+
+    // audio-thread state
+    juce::AudioBuffer<float> bypassDry;
+    double currentSampleRate = 48000.0;
+    float bypassMix = 0.0f;      // 0 = processed, 1 = bypassed
+    float throwEnv = 0.0f;
+    bool wasFullyBypassed = false;
+
+    // Listen
+    std::atomic<ListenState> listenState { ListenState::idle };
+    std::atomic<float> listenProgress { 0.0f };
+    std::atomic<double> samplesSinceListen { 0.0 };
+    mutable juce::SpinLock resultLock;
+    charm::Analyzer::Report lastReport {};
+    charm::Analyzer::Suggestion pendingSuggestion {};
+    juce::String listenMessage;
+    bool suggestionPending = false;
+
+    float uiScale = 1.0f;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CharmAudioProcessor)
+};

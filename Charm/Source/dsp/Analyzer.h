@@ -1,0 +1,757 @@
+#pragma once
+
+#include "Common.h"
+#include "RealFFT.h"
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+/**
+    CHARM "Listen" assistant: analyses the incoming audio and proposes how to set the effect up.
+
+    Threads
+      push()     audio thread. Wait-free and allocation-free: a polyphase FIR decimator (to ~12 kHz)
+                 writes into a single-producer ring of std::atomic<float> (relaxed) and publishes an
+                 atomic write index (release). One producer only.
+      analyse()  one non-audio thread (never concurrently with itself). Copies the last 8 s (acquire;
+                 the copy is validated against overrun) and runs the analysis in a workspace that was
+                 allocated in prepare(): analyse() itself performs no allocation.
+      prepare() / reset() must not run concurrently with push() or analyse().
+
+    Pipeline (all at the decimated rate fa = sr / round (sr / 12000), i.e. 11.0 .. 12.6 kHz)
+      level      block RMS over 128-sample blocks; leading/trailing silence (< -60 dB re loudest block)
+                 is trimmed; levelDb = RMS over the sounding blocks; silent below -60 dBFS.
+      spectrum   1024-point Hann frames, hop 128 (~10.7 ms): energy-weighted centroid, ratio of energy
+                 below 250 Hz, spectral flatness (60 Hz .. 5 kHz, mean over sounding frames).
+      onsets     half-wave-rectified spectral flux of log-compressed magnitudes, log(1 + 10 |X| / ref),
+                 in quarter-octave bands (bands make the flux immune to vibrato), frame lag 2 hops.
+                 ref is the excerpt's own RMS, so everything is level independent.
+      tempo      autocorrelation of the onset novelty (flux minus its 1 s moving average); salience
+                 S(L) = A(L) + 0.5 A(2L) + 0.25 A(4L) on a 0.25 BPM grid 60..190 (cubic-interpolated
+                 lags), weighted by a log-Gaussian prior (centre 110 BPM, sigma 0.6 octave). The winner
+                 is refined to ~0.02 BPM by the comb of all its multiples. bpmConfidence = salience
+                 (normalised ACF, 1 = perfectly periodic) reduced when the octave competitor is close;
+                 that competitor is reported in bpmAlternative.
+      pitch      1024-sample frames, hop 256: normalised autocorrelation (window-corrected, Boersma)
+                 peak for 40..1000 Hz = harmonic/pitch salience; f0 track -> "pitch wobble" (median
+                 |delta f0| between voiced frames, cents per 20 ms: vibrato / scoops of a voice).
+      envelope   dynamic range (p90 - p10 of block levels), attack steepness (largest single-block
+                 share of each onset's rise: plucks/hits ~1, strums ~0.5, voices ~0.2, pads ~0).
+
+    Classifier: nearest prototype on normalised features (documented in classify()).
+*/
+namespace charm
+{
+class Analyzer
+{
+public:
+    enum SourceClass : int { kVocal = 0, kDrums, kBass, kKeysPad, kGuitar, kFullMix, kNumClasses };
+    enum : int { kTapeEcho = 0, kDream, kCrystal, kGrit, kWide, kDub, kNumFlavours };   // == Flavours.h order
+
+    struct Features
+    {
+        float flatness = 0;        ///< mean spectral flatness 60 Hz..5 kHz (0 tonal .. 1 white)
+        float lowRatio = 0;        ///< energy share below 250 Hz
+        float pitchSalience = 0;   ///< mean normalised-autocorrelation peak (0 noise .. 1 periodic)
+        float pitchWobble = 0;     ///< median |delta f0| between voiced frames, cents per 20 ms
+        float regularity = 0;      ///< tempo salience of the onset envelope (0..1)
+        float dynamicRangeDb = 0;  ///< p90 - p10 of 10 ms block levels
+        float attackSteepness = 0; ///< median largest-block share of onset rises (0 soft .. 1 instant)
+        float onsetStrength = 0;   ///< median flux peak height of detected onsets
+    };
+
+    struct Report
+    {
+        float bpm = 0, bpmConfidence = 0;        // onset-autocorrelation tempo, 60..190 BPM
+        int   sourceClass = kFullMix;            // 0 vocal, 1 drums, 2 bass, 3 keys/pad, 4 guitar, 5 full mix
+        float classConfidence = 0;               // 0..1 (probability of the winning class)
+        float brightness = 0;                    // spectral centroid (Hz)
+        float crestDb = 0;                       // peak-to-RMS (dB)
+        float onsetsPerSecond = 0;               // per sounding second
+        float levelDb = -120;                    // RMS dBFS of the sounding part
+        bool  silent = true;
+        // ---- extensions (not part of the minimal contract)
+        float bpmAlternative = 0;                // competing octave (bpm * 2 or bpm / 2), 0 if none is close
+        float seconds = 0;                       // sounding audio that was analysed
+        Features features;
+        float classScores[kNumClasses] {};       // softmax over prototype distances (sums to 1)
+    };
+
+    struct Suggestion
+    {
+        int   flavour = kTapeEcho;   // 0 Tape Echo, 1 Dream, 2 Crystal, 3 Grit, 4 Wide, 5 Dub
+        float magic = 0;             // 0..1
+        float tone = 0;              // -1..1 dark..bright (counteracts the source brightness)
+        float duck = 0.5f;           // 0..1 mix-ready strength (0.5 = flavour default)
+        const char* reason = "";     // plain-language explanation (static storage)
+    };
+
+    static constexpr double kTargetRate    = 12000.0;
+    static constexpr double kRingSeconds   = 10.5;
+    static constexpr double kWindowSeconds = 8.0;
+    static constexpr double kMinSeconds    = 1.5;    // less buffered audio than this: analyse() returns false
+
+    //==================================================================================================
+    void prepare (double sampleRate, int /*maxBlockSize*/ = 0)
+    {
+        inRate = sampleRate > 0 ? sampleRate : 48000.0;
+        decim = std::max (1, (int) std::lround (inRate / kTargetRate));
+        fa = inRate / decim;
+
+        // ---- anti-alias FIR (Kaiser windowed sinc, linear phase), 16 taps per output phase
+        taps = decim == 1 ? 1 : 16 * decim + 1;
+        fir.assign ((size_t) taps, 0.0f);
+        if (taps == 1) fir[0] = 1.0f;
+        else
+        {
+            const double fc = 0.42 / decim;   // cutoff re input rate (0.42 fa ~ 5 kHz)
+            const double beta = 7.0, mid = 0.5 * (taps - 1);
+            double sum = 0;
+            for (int i = 0; i < taps; ++i)
+            {
+                const double t = i - mid;
+                const double sinc = t == 0 ? 2.0 * fc : std::sin (2.0 * kPiD * fc * t) / (kPiD * t);
+                const double r = t / mid;
+                const double w = besselI0 (beta * std::sqrt (std::max (0.0, 1.0 - r * r))) / besselI0 (beta);
+                fir[(size_t) i] = (float) (sinc * w);
+                sum += sinc * w;
+            }
+            for (auto& c : fir) c = (float) (c / sum);
+        }
+        hist.assign ((size_t) (2 * taps), 0.0f);
+
+        // ---- ring (power of two >= 10.5 s)
+        ringSize = 1;
+        while (ringSize < (uint32_t) std::ceil (kRingSeconds * fa)) ringSize <<= 1;
+        ringMask = ringSize - 1;
+        ring.reset (new std::atomic<float>[ringSize]);
+
+        // ---- analysis workspace
+        maxSamples = (int) std::ceil (kWindowSeconds * fa);
+        xbuf.assign ((size_t) maxSamples, 0.0f);
+        fft  = std::make_unique<RealFFT> (kOrder);
+        fft2 = std::make_unique<RealFFT> (kOrder + 1);
+        fbuf.assign ((size_t) (2 * kN + 2), 0.0f);
+        power.assign ((size_t) (kN / 2 + 1), 0.0f);
+
+        win.resize ((size_t) kN);
+        for (int i = 0; i < kN; ++i) win[(size_t) i] = 0.5f - 0.5f * std::cos (kTwoPi * (float) i / (float) kN);
+        // window autocorrelation (for the Boersma correction of frame autocorrelations)
+        winAcf.assign ((size_t) kN, 0.0f);
+        {
+            std::vector<double> acc ((size_t) kN, 0.0);
+            for (int tau = 0; tau < kN; ++tau)
+            {
+                double s = 0;
+                for (int i = 0; i + tau < kN; ++i) s += (double) win[(size_t) i] * win[(size_t) (i + tau)];
+                acc[(size_t) tau] = s;
+            }
+            for (int tau = 0; tau < kN; ++tau) winAcf[(size_t) tau] = (float) (acc[(size_t) tau] / acc[0]);
+        }
+
+        // quarter-octave flux bands from 40 Hz to min (5.5 kHz, 0.46 fa)
+        bandEdges.clear();
+        {
+            const double binHz = fa / kN;
+            const double top = std::min (5500.0, 0.46 * fa);
+            int prev = std::max (2, (int) std::floor (40.0 / binHz));
+            bandEdges.push_back (prev);
+            for (double f = 40.0 * std::pow (2.0, 0.25); f < top * 1.0001; f *= std::pow (2.0, 0.25))
+            {
+                const int k = std::max (prev + 1, (int) std::lround (f / binHz));
+                if (k > kN / 2) break;
+                bandEdges.push_back (k);
+                prev = k;
+            }
+        }
+        numBands = (int) bandEdges.size() - 1;
+        bandCur.assign ((size_t) numBands, 0.0f);
+        bandHist.assign ((size_t) (numBands * (kFluxLag + 1)), 0.0f);
+
+        maxFrames = maxSamples / kHop + 2;
+        frameE.assign ((size_t) maxFrames, 0.0f);
+        frameFlat.assign ((size_t) maxFrames, 0.0f);
+        flux.assign ((size_t) maxFrames, 0.0f);
+        novelty.assign ((size_t) maxFrames, 0.0f);
+        blockE.assign ((size_t) maxFrames, 0.0f);
+        scratch.assign ((size_t) (2 * maxFrames + 16), 0.0f);
+        onsets.assign ((size_t) maxFrames, 0);
+        acf.assign ((size_t) maxFrames, 0.0f);
+        maxPitchFrames = maxSamples / kPitchHop + 2;
+        pitchSal.assign ((size_t) maxPitchFrames, 0.0f);
+        pitchHz.assign ((size_t) maxPitchFrames, 0.0f);
+
+        prepared = true;
+        reset();
+    }
+
+    /** Clears the history (not concurrently with push/analyse). */
+    void reset() noexcept
+    {
+        std::fill (hist.begin(), hist.end(), 0.0f);
+        histPos = 0; phase = 0;
+        for (uint32_t i = 0; i < ringSize; ++i) ring[i].store (0.0f, std::memory_order_relaxed);
+        everFull.store (false, std::memory_order_relaxed);
+        writeIndex.store (0, std::memory_order_release);
+    }
+
+    //==================================================================================================
+    /** Audio thread: wait-free, no allocation. */
+    void push (const float* mono, int n) noexcept
+    {
+        if (! prepared || mono == nullptr) return;
+        uint32_t w = writeIndex.load (std::memory_order_relaxed);   // single producer: our own value
+        for (int i = 0; i < n; ++i) feed (mono[i], w);
+        publish (w);
+    }
+
+    /** Audio thread: stereo convenience (mid = (L + R) / 2). right may be nullptr. */
+    void push (const float* left, const float* right, int n) noexcept
+    {
+        if (right == nullptr || right == left) { push (left, n); return; }
+        if (! prepared || left == nullptr) return;
+        uint32_t w = writeIndex.load (std::memory_order_relaxed);
+        for (int i = 0; i < n; ++i) feed (0.5f * (left[i] + right[i]), w);
+        publish (w);
+    }
+
+    double analysisRate() const noexcept { return fa; }
+    int decimationFactor() const noexcept { return decim; }
+    int firLength() const noexcept { return taps; }
+
+    /** Seconds of audio currently buffered (any thread). */
+    double secondsBuffered() const noexcept
+    {
+        if (! prepared) return 0.0;
+        const uint32_t w = writeIndex.load (std::memory_order_acquire);
+        const uint32_t avail = everFull.load (std::memory_order_relaxed) ? ringSize : std::min (w, ringSize);
+        return avail / fa;
+    }
+
+    //==================================================================================================
+    /** Analysis thread. Returns false (report = defaults, silent) when fewer than 1.5 s are buffered. */
+    bool analyse (Report& out)
+    {
+        Report r;
+        if (! prepared) { out = r; return false; }
+
+        const int n = snapshot();
+        if (n < (int) (kMinSeconds * fa)) { out = r; return false; }
+        const float* x = xbuf.data();
+
+        // ------------------------------------------------------------ level, trimming (128-sample blocks)
+        const int nb = n / kHop;
+        double maxBe = 0;
+        for (int b = 0; b < nb; ++b)
+        {
+            double e = 0;
+            for (int i = 0; i < kHop; ++i) { const double v = x[b * kHop + i]; e += v * v; }
+            blockE[(size_t) b] = (float) (e / kHop);
+            maxBe = std::max (maxBe, e / kHop);
+        }
+        const double activeThr = std::max (maxBe * 1.0e-6, 1.0e-13);
+        int firstB = -1, lastB = -1, activeBlocks = 0;
+        double activeE = 0;
+        for (int b = 0; b < nb; ++b)
+            if (blockE[(size_t) b] > activeThr)
+            {
+                if (firstB < 0) firstB = b;
+                lastB = b;
+                activeE += blockE[(size_t) b];
+                ++activeBlocks;
+            }
+        if (activeBlocks == 0) { r.levelDb = -120; r.silent = true; out = r; return true; }
+
+        const double meanSq = activeE / activeBlocks;
+        r.levelDb = (float) std::max (-120.0, 10.0 * std::log10 (meanSq + 1e-30));
+        r.seconds = (float) (activeBlocks * kHop / fa);
+        r.silent = r.levelDb < -60.0f;
+        if (r.silent) { out = r; return true; }
+
+        const int s0 = firstB * kHop, s1 = (lastB + 1) * kHop;
+        const int len = s1 - s0;
+        const float* y = x + s0;
+        const int bOff = firstB;                // block index of y[0]
+        const int nbr = lastB - firstB + 1;     // blocks in region
+
+        float peak = 0;
+        for (int i = 0; i < len; ++i) peak = std::max (peak, std::abs (y[i]));
+        r.crestDb = (float) (20.0 * std::log10 ((peak + 1e-20) / std::sqrt (meanSq)));
+
+        if (len < kN + 8 * kHop)
+        {
+            // too short to say more than its level
+            r.classConfidence = 0; r.sourceClass = kFullMix;
+            out = r;
+            return true;
+        }
+
+        // ------------------------------------------------------------ spectral frames
+        const int F = (len - kN) / kHop + 1;
+        const double binHz = fa / kN;
+        const int kLow = (int) std::floor (250.0 / binHz);
+        const int kFlat0 = std::max (1, (int) std::lround (60.0 / binHz));
+        const int kFlat1 = std::min (kN / 2, (int) std::lround (std::min (5000.0, 0.45 * fa) / binHz));
+        double wsum2 = 0;
+        for (int i = 0; i < kN; ++i) wsum2 += (double) win[(size_t) i] * win[(size_t) i];
+        const double eRef = 0.5 * kN * meanSq * wsum2;                 // expected one-sided frame energy
+        const double bandRef = eRef / numBands;
+        double cNum = 0, cDen = 0, lowE = 0;
+        double maxFrameE = 0;
+        std::fill (bandHist.begin(), bandHist.end(), 0.0f);
+
+        for (int t = 0; t < F; ++t)
+        {
+            const float* fr = y + t * kHop;
+            for (int i = 0; i < kN; ++i) fbuf[(size_t) i] = fr[i] * win[(size_t) i];
+            fft->forward (fbuf.data());
+            double e = 0, ef = 0, lsum = 0, num = 0, lowe = 0;
+            for (int k = 0; k <= kN / 2; ++k)
+            {
+                const float re = fbuf[(size_t) (2 * k)], im = fbuf[(size_t) (2 * k + 1)];
+                const float p = re * re + im * im;
+                power[(size_t) k] = p;
+                if (k >= 1) { e += p; num += p * k * binHz; if (k < kLow) lowe += p; }
+            }
+            // flatness over the musically relevant band, with a -60 dB floor re the band mean
+            for (int k = kFlat0; k <= kFlat1; ++k) ef += power[(size_t) k];
+            const int nk = kFlat1 - kFlat0 + 1;
+            const double floorP = ef / nk * 1.0e-6 + 1e-30;
+            for (int k = kFlat0; k <= kFlat1; ++k) lsum += std::log (power[(size_t) k] + floorP);
+            const double am = ef / nk + floorP;
+            frameFlat[(size_t) t] = (float) std::min (1.0, std::exp (lsum / nk) / am);
+            frameE[(size_t) t] = (float) e;
+            maxFrameE = std::max (maxFrameE, e);
+            cNum += num; cDen += e; lowE += lowe;
+
+            // banded log-magnitude flux
+            float* cur = &bandHist[(size_t) ((t % (kFluxLag + 1)) * numBands)];
+            const float* old = &bandHist[(size_t) (((t + 1) % (kFluxLag + 1)) * numBands)];   // t - kFluxLag
+            double fx = 0;
+            for (int bnd = 0; bnd < numBands; ++bnd)
+            {
+                double be = 0;
+                for (int k = bandEdges[(size_t) bnd]; k < bandEdges[(size_t) bnd + 1]; ++k) be += power[(size_t) k];
+                const float lv = (float) std::log1p (10.0 * std::sqrt (be / bandRef));
+                if (t >= kFluxLag) fx += std::max (0.0f, lv - old[bnd]);
+                cur[bnd] = lv;
+            }
+            flux[(size_t) t] = (float) (fx / numBands);
+        }
+        if (F > kFluxLag) for (int t = 0; t < kFluxLag; ++t) flux[(size_t) t] = flux[(size_t) kFluxLag];
+
+        r.brightness = (float) (cDen > 0 ? cNum / cDen : 0.0);
+        Features& ft = r.features;
+        ft.lowRatio = (float) (cDen > 0 ? lowE / cDen : 0.0);
+        {
+            double fs = 0; int cnt = 0;
+            for (int t = 0; t < F; ++t)
+                if (frameE[(size_t) t] > maxFrameE * 1.0e-4) { fs += frameFlat[(size_t) t]; ++cnt; }
+            ft.flatness = (float) (cnt > 0 ? fs / cnt : 0.0);
+        }
+
+        // ------------------------------------------------------------ onsets
+        const double frameRate = fa / kHop;
+        int numOnsets = 0;
+        {
+            const int half = std::max (1, (int) std::lround (0.2 * frameRate));   // +-200 ms local mean
+            double run = 0; int lo = 0, hi = -1;
+            int last = -1000;
+            const int minGap = (int) std::lround (0.05 * frameRate);
+            for (int t = 0; t < F; ++t)
+            {
+                while (hi < std::min (F - 1, t + half)) run += flux[(size_t) ++hi];
+                while (lo < t - half) run -= flux[(size_t) lo++];
+                const double localMean = run / (hi - lo + 1);
+                const float v = flux[(size_t) t];
+                bool isPeak = v > kOnsetDelta && v > localMean + kOnsetDelta;
+                for (int j = 1; j <= 3 && isPeak; ++j)
+                {
+                    if (t - j >= 0 && flux[(size_t) (t - j)] > v) isPeak = false;
+                    if (t + j < F && flux[(size_t) (t + j)] >= v) isPeak = false;
+                }
+                if (isPeak && t - last >= minGap) { onsets[(size_t) numOnsets++] = t; last = t; }
+            }
+        }
+        r.onsetsPerSecond = (float) (numOnsets / std::max (0.25, (double) r.seconds));
+        {
+            for (int i = 0; i < numOnsets; ++i) scratch[(size_t) i] = flux[(size_t) onsets[(size_t) i]];
+            ft.onsetStrength = numOnsets > 0 ? median (scratch.data(), numOnsets) : 0.0f;
+        }
+
+        // attack steepness from the 128-sample block envelope
+        {
+            int cnt = 0;
+            for (int i = 0; i < numOnsets; ++i)
+            {
+                const int bOn = onsets[(size_t) i] + kN / (2 * kHop);   // frame centre in region blocks
+                const int a0 = std::max (0, bOn - 4), a1 = std::min (nbr - 1, bOn + 20);
+                if (a1 <= a0 + 2) continue;
+                int bp = a0; float apk = 0;
+                for (int b = a0; b <= a1; ++b)
+                {
+                    const float a = std::sqrt (blockE[(size_t) (bOff + b)]);
+                    if (a > apk) { apk = a; bp = b; }
+                }
+                const int m0 = std::max (0, bp - 20);
+                float amin = apk; int bmin = bp;
+                for (int b = bp; b >= m0; --b)
+                {
+                    const float a = std::sqrt (blockE[(size_t) (bOff + b)]);
+                    if (a < amin) { amin = a; bmin = b; }
+                }
+                const float rise = apk - amin;
+                if (bp <= bmin || rise <= 1e-9f) continue;
+                float maxStep = 0;
+                for (int b = bmin + 1; b <= bp; ++b)
+                    maxStep = std::max (maxStep, std::sqrt (blockE[(size_t) (bOff + b)]) - std::sqrt (blockE[(size_t) (bOff + b - 1)]));
+                scratch[(size_t) cnt++] = maxStep / rise;
+            }
+            ft.attackSteepness = cnt > 0 ? median (scratch.data(), cnt) : 0.0f;
+        }
+
+        // ------------------------------------------------------------ tempo
+        tempo (F, frameRate, r);
+        ft.regularity = tempoSalience;
+
+        // ------------------------------------------------------------ pitch salience / wobble
+        pitch (y, len, ft);
+
+        // ------------------------------------------------------------ envelope dynamic range
+        {
+            const double maxDb = 10.0 * std::log10 (maxBe + 1e-30);
+            for (int b = 0; b < nbr; ++b)
+                scratch[(size_t) b] = (float) std::max (maxDb - 80.0, 10.0 * std::log10 ((double) blockE[(size_t) (bOff + b)] + 1e-30));
+            const float p10 = percentile (scratch.data(), nbr, 0.10f);
+            const float p90 = percentile (scratch.data(), nbr, 0.90f);
+            ft.dynamicRangeDb = p90 - p10;
+        }
+
+        classify (r);
+        out = r;
+        return true;
+    }
+
+    //==================================================================================================
+    static const char* className (int c) noexcept
+    {
+        static const char* names[] = { "Vocal", "Drums", "Bass", "Keys / Pad", "Guitar", "Full mix" };
+        return (c >= 0 && c < kNumClasses) ? names[c] : "Unknown";
+    }
+
+    static const char* flavourName (int f) noexcept
+    {
+        static const char* names[] = { "Tape Echo", "Dream", "Crystal", "Grit", "Wide", "Dub" };
+        return (f >= 0 && f < kNumFlavours) ? names[f] : "Unknown";
+    }
+
+    /** Maps a report to a starting point (see the mapping table in the implementation). */
+    static Suggestion suggest (const Report& r) noexcept;
+
+    /** Normalised feature vector used by the classifier (exposed for tests / UI explanations). */
+    static constexpr int kNumFeatures = 9;
+    static void featureVector (const Report& r, float v[kNumFeatures]) noexcept
+    {
+        const Features& f = r.features;
+        v[0] = clampf (std::sqrt (f.flatness / 0.5f), 0.0f, 1.0f);                        // noisiness
+        v[1] = clampf (std::log2 (std::max (r.brightness, 50.0f) / 100.0f) / 5.0f, 0.0f, 1.2f); // 100 Hz..3.2 kHz
+        v[2] = clampf (f.lowRatio, 0.0f, 1.0f);
+        v[3] = clampf (r.onsetsPerSecond / 8.0f, 0.0f, 1.2f);
+        v[4] = clampf (f.regularity, 0.0f, 1.0f);
+        v[5] = clampf (f.pitchSalience, 0.0f, 1.0f);
+        v[6] = clampf (f.pitchWobble / 15.0f, 0.0f, 1.2f);
+        v[7] = clampf (f.dynamicRangeDb / 30.0f, 0.0f, 1.2f);
+        v[8] = clampf (f.attackSteepness, 0.0f, 1.0f);
+    }
+
+private:
+    static constexpr double kPiD = 3.14159265358979323846;
+    static constexpr int kOrder = 10, kN = 1 << kOrder, kHop = 128, kPitchHop = 256, kFluxLag = 2;
+    static constexpr float kOnsetDelta = 0.06f;
+
+    //---------------------------------------------------------------------------------------- producer
+    inline void feed (float s, uint32_t& w) noexcept
+    {
+        if (! (std::abs (s) < 1.0e6f)) s = 0.0f;   // NaN / inf / absurd values
+        hist[(size_t) histPos] = s;
+        hist[(size_t) (histPos + taps)] = s;
+        if (++histPos == taps) histPos = 0;
+        if (++phase < decim) return;
+        phase = 0;
+        // hist[histPos .. histPos + taps) holds the last `taps` samples, oldest first (FIR is symmetric)
+        const float* hp = &hist[(size_t) histPos];
+        const float* h = fir.data();
+        float acc = 0.0f;
+        for (int j = 0; j < taps; ++j) acc += h[j] * hp[j];
+        ring[w & ringMask].store (acc, std::memory_order_relaxed);
+        ++w;
+    }
+
+    inline void publish (uint32_t w) noexcept
+    {
+        if (! everFull.load (std::memory_order_relaxed) && w >= ringSize) everFull.store (true, std::memory_order_relaxed);
+        writeIndex.store (w, std::memory_order_release);
+    }
+
+    //---------------------------------------------------------------------------------------- consumer
+    int snapshot() noexcept
+    {
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+            const uint32_t w = writeIndex.load (std::memory_order_acquire);
+            const uint32_t avail = everFull.load (std::memory_order_relaxed) ? ringSize : std::min (w, ringSize);
+            const uint32_t n = std::min (avail, (uint32_t) maxSamples);
+            const uint32_t start = w - n;
+            for (uint32_t i = 0; i < n; ++i) xbuf[i] = ring[(start + i) & ringMask].load (std::memory_order_relaxed);
+            const uint32_t w2 = writeIndex.load (std::memory_order_acquire);
+            if ((uint32_t) (w2 - w) <= ringSize - n) return (int) n;   // nothing we copied was overwritten
+        }
+        return 0;
+    }
+
+    static double besselI0 (double x) noexcept
+    {
+        double sum = 1, term = 1;
+        for (int k = 1; k < 64; ++k) { term *= (x / (2.0 * k)) * (x / (2.0 * k)); sum += term; if (term < sum * 1e-16) break; }
+        return sum;
+    }
+
+    static float median (float* v, int n) noexcept { return percentile (v, n, 0.5f); }
+
+    static float percentile (float* v, int n, float q) noexcept
+    {
+        if (n <= 0) return 0.0f;
+        const int k = std::min (n - 1, std::max (0, (int) std::lround (q * (n - 1))));
+        std::nth_element (v, v + k, v + n);
+        return v[k];
+    }
+
+    /** Cubic (Catmull-Rom) read of acf at a fractional lag. */
+    float acfAt (double lag, int maxLag) const noexcept
+    {
+        if (lag < 1.0 || lag > maxLag - 2) return 0.0f;
+        const int i = (int) lag;
+        const float f = (float) (lag - i);
+        const float xm1 = acf[(size_t) (i - 1)], x0 = acf[(size_t) i], x1 = acf[(size_t) (i + 1)], x2 = acf[(size_t) (i + 2)];
+        const float c1 = 0.5f * (x1 - xm1);
+        const float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
+        const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
+        return ((c3 * f + c2) * f + c1) * f + x0;
+    }
+
+    /** Harmonic-summation salience at bpm (no prior), normalised so a perfectly periodic envelope gives 1. */
+    float harmonicSalience (double bpm, double frameRate, int maxLag) const noexcept
+    {
+        const double T = 60.0 * frameRate / bpm;
+        static constexpr double mult[3] = { 1.0, 2.0, 4.0 };
+        static constexpr float wts[3] = { 1.0f, 0.5f, 0.25f };
+        float s = 0, ws = 0;
+        for (int m = 0; m < 3; ++m)
+            if (mult[m] * T <= maxLag - 2) { s += wts[m] * acfAt (mult[m] * T, maxLag); ws += wts[m]; }
+        return ws > 0 ? s / ws : 0.0f;
+    }
+
+    static float tempoPrior (double bpm) noexcept
+    {
+        const double d = std::log2 (bpm / kPriorCentre) / kPriorSigma;
+        return (float) std::exp (-0.5 * d * d);
+    }
+
+    void tempo (int F, double frameRate, Report& r) noexcept
+    {
+        tempoSalience = 0;
+        // novelty: flux minus its 1 s moving average, half-wave rectified, then mean removed
+        const int half = std::max (1, (int) std::lround (0.5 * frameRate));
+        double run = 0; int lo = 0, hi = -1;
+        double mean = 0;
+        for (int t = 0; t < F; ++t)
+        {
+            while (hi < std::min (F - 1, t + half)) run += flux[(size_t) ++hi];
+            while (lo < t - half) run -= flux[(size_t) lo++];
+            const float v = std::max (0.0f, (float) (flux[(size_t) t] - run / (hi - lo + 1)));
+            novelty[(size_t) t] = v;
+            mean += v;
+        }
+        mean /= F;
+        double e0 = 0;
+        for (int t = 0; t < F; ++t) { novelty[(size_t) t] -= (float) mean; e0 += (double) novelty[(size_t) t] * novelty[(size_t) t]; }
+        if (e0 <= 1e-12) { r.bpm = 0; r.bpmConfidence = 0; return; }
+
+        // unbiased, normalised autocorrelation up to 60 % of the excerpt
+        const int maxLag = std::min (F - 1, (int) (0.6 * F));
+        if (maxLag < (int) (60.0 * frameRate / 190.0) + 4) { r.bpm = 0; r.bpmConfidence = 0; return; }
+        const double norm0 = e0 / F;
+        for (int L = 0; L <= maxLag; ++L)
+        {
+            double s = 0;
+            const float* a = novelty.data();
+            for (int t = 0; t + L < F; ++t) s += (double) a[t] * a[t + L];
+            acf[(size_t) L] = (float) ((s / (F - L)) / norm0);
+        }
+
+        // coarse search: harmonic summation x prior on a 0.25 BPM grid
+        double best = 0; float bestW = -1e9f;
+        for (double bpm = kMinBpm; bpm <= kMaxBpm + 1e-9; bpm += 0.25)
+        {
+            const float s = harmonicSalience (bpm, frameRate, maxLag) * tempoPrior (bpm);
+            if (s > bestW) { bestW = s; best = bpm; }
+        }
+        if (best <= 0 || bestW <= 0) { r.bpm = 0; r.bpmConfidence = 0; return; }
+
+        // refinement: comb of all multiples of the period (sub-frame precision), +-1.5 %
+        double refined = best; float bestC = -1e9f;
+        for (double bpm = best * 0.985; bpm <= best * 1.015; bpm += 0.01)
+        {
+            const double T = 60.0 * frameRate / bpm;
+            float c = 0; int k = 0;
+            for (double lag = T; lag <= maxLag - 2; lag += T) { c += acfAt (lag, maxLag); ++k; }
+            if (k > 0) { c /= (float) k; if (c > bestC) { bestC = c; refined = bpm; } }
+        }
+
+        const float sal = clampf (harmonicSalience (refined, frameRate, maxLag), 0.0f, 1.0f);
+        const float wBest = std::max (1e-6f, harmonicSalience (refined, frameRate, maxLag) * tempoPrior (refined));
+        float amb = 0; double alt = 0;
+        for (double cand : { refined * 0.5, refined * 2.0, refined * 1.5, refined / 1.5 })
+        {
+            if (cand < kMinBpm - 0.5 || cand > kMaxBpm + 0.5) continue;
+            const float ratio = std::max (0.0f, harmonicSalience (cand, frameRate, maxLag) * tempoPrior (cand)) / wBest;
+            if (ratio > amb) { amb = ratio; alt = cand; }
+        }
+        amb = clampf (amb, 0.0f, 1.0f);
+        r.bpm = (float) clampf ((float) refined, (float) kMinBpm, (float) kMaxBpm);
+        r.bpmConfidence = clampf (sal * (1.0f - 0.5f * amb * amb), 0.0f, 1.0f);
+        r.bpmAlternative = amb > 0.6f ? (float) alt : 0.0f;
+        tempoSalience = sal;
+    }
+
+    void pitch (const float* y, int len, Features& ft) noexcept
+    {
+        const int P = (len - kN) / kPitchHop + 1;
+        if (P <= 0) { ft.pitchSalience = 0; ft.pitchWobble = 0; return; }
+        const int tauMin = std::max (2, (int) std::floor (fa / 1000.0));
+        const int tauMax = std::min (kN / 2, (int) std::ceil (fa / 40.0));
+        // frame energies (cheap) to select the frames that matter
+        double maxE = 0;
+        for (int t = 0; t < P; ++t)
+        {
+            double e = 0;
+            const float* fr = y + t * kPitchHop;
+            for (int i = 0; i < kN; i += 2) e += (double) fr[i] * fr[i];
+            pitchSal[(size_t) t] = (float) e;   // temporarily energy
+            maxE = std::max (maxE, e);
+        }
+        double salSum = 0; int salCnt = 0;
+        for (int t = 0; t < P; ++t)
+        {
+            const bool use = pitchSal[(size_t) t] > maxE * 1.0e-3;   // within 30 dB of the loudest frame
+            pitchSal[(size_t) t] = 0; pitchHz[(size_t) t] = 0;
+            if (! use) continue;
+            const float* fr = y + t * kPitchHop;
+            float* b = fbuf.data();
+            for (int i = 0; i < kN; ++i) b[i] = fr[i] * win[(size_t) i];
+            for (int i = kN; i < 2 * kN + 2; ++i) b[i] = 0.0f;
+            fft2->forward (b);
+            for (int k = 0; k <= kN; ++k)
+            {
+                const float p = b[2 * k] * b[2 * k] + b[2 * k + 1] * b[2 * k + 1];
+                b[2 * k] = p; b[2 * k + 1] = 0.0f;
+            }
+            fft2->inverse (b);
+            const float r0 = b[0];
+            if (r0 <= 1e-20f) continue;
+            // window-corrected normalised autocorrelation; pick the strongest local maximum
+            float bestV = 0; int bestTau = 0;
+            for (int tau = tauMin; tau <= tauMax; ++tau)
+            {
+                const float v = (b[tau] / r0) / winAcf[(size_t) tau];
+                const float vm = (b[tau - 1] / r0) / winAcf[(size_t) (tau - 1)];
+                const float vp = (b[tau + 1] / r0) / winAcf[(size_t) (tau + 1)];
+                if (v > vm && v >= vp && v > bestV) { bestV = v; bestTau = tau; }
+            }
+            if (bestTau == 0) { ++salCnt; continue; }
+            // prefer the shortest lag that is nearly as strong (avoids sub-harmonic picks)
+            for (int tau = tauMin; tau < bestTau; ++tau)
+            {
+                const float v = (b[tau] / r0) / winAcf[(size_t) tau];
+                const float vm = (b[tau - 1] / r0) / winAcf[(size_t) (tau - 1)];
+                const float vp = (b[tau + 1] / r0) / winAcf[(size_t) (tau + 1)];
+                if (v > vm && v >= vp && v > 0.9f * bestV) { bestTau = tau; break; }
+            }
+            const float vm = (b[bestTau - 1] / r0) / winAcf[(size_t) (bestTau - 1)];
+            const float v0 = (b[bestTau] / r0) / winAcf[(size_t) bestTau];
+            const float vp = (b[bestTau + 1] / r0) / winAcf[(size_t) (bestTau + 1)];
+            const float den = vm - 2.0f * v0 + vp;
+            const float off = std::abs (den) > 1e-9f ? clampf (0.5f * (vm - vp) / den, -0.5f, 0.5f) : 0.0f;
+            const float sal = clampf (bestV, 0.0f, 1.0f);
+            pitchSal[(size_t) t] = sal;
+            pitchHz[(size_t) t] = (float) (fa / (bestTau + off));
+            salSum += sal; ++salCnt;
+        }
+        ft.pitchSalience = salCnt > 0 ? (float) (salSum / salCnt) : 0.0f;
+
+        // wobble: |delta f0| between consecutive voiced frames (note changes / octave errors excluded)
+        int cnt = 0;
+        const double toPer20ms = 0.02 / (kPitchHop / fa);
+        for (int t = 1; t < P; ++t)
+        {
+            if (pitchSal[(size_t) t] < 0.75f || pitchSal[(size_t) (t - 1)] < 0.75f) continue;
+            const double d = std::abs (1200.0 * std::log2 (pitchHz[(size_t) t] / pitchHz[(size_t) (t - 1)]));
+            if (d < 100.0) scratch[(size_t) cnt++] = (float) (d * toPer20ms);
+        }
+        ft.pitchWobble = cnt >= 8 ? median (scratch.data(), cnt) : 0.0f;
+    }
+
+    void classify (Report& r) const noexcept;
+
+    static constexpr double kMinBpm = 60.0, kMaxBpm = 190.0, kPriorCentre = 110.0, kPriorSigma = 0.6;
+
+    // ---- configuration
+    double inRate = 48000.0, fa = 12000.0;
+    int decim = 4, taps = 65;
+    bool prepared = false;
+
+    // ---- producer state (audio thread only)
+    std::vector<float> fir, hist;
+    int histPos = 0, phase = 0;
+
+    // ---- shared ring
+    std::unique_ptr<std::atomic<float>[]> ring;
+    uint32_t ringSize = 0, ringMask = 0;
+    std::atomic<uint32_t> writeIndex { 0 };
+    std::atomic<bool> everFull { false };
+    static_assert (std::atomic<float>::is_always_lock_free, "lock-free atomic<float> required");
+    static_assert (std::atomic<uint32_t>::is_always_lock_free, "lock-free atomic<uint32_t> required");
+
+    // ---- analysis workspace (analysis thread only)
+    int maxSamples = 0, maxFrames = 0, maxPitchFrames = 0, numBands = 0;
+    std::vector<float> xbuf, fbuf, power, win, winAcf, bandCur, bandHist;
+    std::vector<int> bandEdges, onsets;
+    std::vector<float> frameE, frameFlat, flux, novelty, blockE, scratch, acf, pitchSal, pitchHz;
+    std::unique_ptr<RealFFT> fft, fft2;
+    float tempoSalience = 0;
+};
+
+//======================================================================================================
+inline void Analyzer::classify (Report& r) const noexcept
+{
+    float v[kNumFeatures];
+    featureVector (r, v);
+    // placeholder: filled in after measuring the synthetic set
+    r.sourceClass = kFullMix;
+    r.classConfidence = 0.0f;
+    for (int c = 0; c < kNumClasses; ++c) r.classScores[c] = 1.0f / kNumClasses;
+}
+
+inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
+{
+    Suggestion s;
+    (void) r;
+    return s;
+}
+
+/** Free-function form of Analyzer::suggest. */
+inline Analyzer::Suggestion suggest (const Analyzer::Report& r) noexcept { return Analyzer::suggest (r); }
+} // namespace charm
