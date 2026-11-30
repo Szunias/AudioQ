@@ -123,4 +123,13 @@ if(GOBO_BUILD_TESTS)
     add_test(NAME engine COMMAND GoboTests)
     add_test(NAME host_validation
              COMMAND GoboHostValidator "$<TARGET_FILE_DIR:Gobo_VST3>/../../../GOBO.vst3" --no-gui)
+
+    # The validator's realtime gate must honour AUDIOQ_CPU_GATE_SCALE like the suite's CPU gates (20x / scale),
+    # or a shared runner fails it at random. At scale 4 it must apply, and print, a 5x gate.
+    add_test(NAME host_validation_gate_scale
+             COMMAND GoboHostValidator "$<TARGET_FILE_DIR:Gobo_VST3>/../../../GOBO.vst3" --no-gui)
+    set_tests_properties(host_validation_gate_scale PROPERTIES
+        ENVIRONMENT "AUDIOQ_CPU_GATE_SCALE=4"
+        PASS_REGULAR_EXPRESSION "gate 5\\.0x realtime"
+        FAIL_REGULAR_EXPRESSION "FAIL")
 endif()

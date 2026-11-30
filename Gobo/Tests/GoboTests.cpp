@@ -1457,6 +1457,52 @@ void t28AuditRegressions()
                 nameA == pm.getPreset (0).name && ! editedA && nameB == pm.getPreset (4).name, nameA + " / " + nameB);
     }
 
+    // (c2) preset files are told apart the way the file system does: "Bravo" and "bravo" are two presets on
+    //      Linux (a rescan must not move the selection to the other one, and saving over it asks first), one
+    //      file on macOS and Windows (re-saving the loaded preset under the other spelling asks nothing)
+    {
+        ScopedPresetFolder folder;
+        auto p = std::make_unique<GoboAudioProcessor>();
+        auto& pm = p->getPresets();
+        auto storedReduction = [] (const juce::String& fileName)
+        {
+            if (auto xml = juce::XmlDocument::parse (PresetManager::getUserPresetFolder().getChildFile (fileName)))
+                for (auto* e : xml->getChildWithTagNameIterator ("PARAM"))
+                    if (e->getStringAttribute ("id") == ids::reduction) return (float) e->getDoubleAttribute ("value");
+            return 999.0f;
+        };
+        auto setReduction = [&p] (float v)
+        {
+            auto* prm = p->getAPVTS().getParameter (ids::reduction);
+            prm->setValueNotifyingHost (prm->convertTo0to1 (v));
+        };
+
+        setReduction (-10.0f);
+        pm.saveUser ("Bravo");
+        if (juce::File::areFileNamesCaseSensitive())
+        {
+            setReduction (-30.0f);
+            pm.saveUser ("bravo");
+            pm.load (presetIndex (pm, "bravo"));
+            pm.rescanUserPresets();   // what any Save or Delete does
+            const auto shown = pm.getCurrentName();
+            const auto ask = pm.getPresetReplacedBySaving ("Bravo");
+            pm.saveUser (shown);      // Save under the name the header shows
+            report ("T28", "case-variant user presets stay apart (rescan, Save asks before the other one)",
+                    shown == "bravo" && ask == "Bravo" && same (storedReduction ("Bravo.goboPreset"), -10.0f)
+                        && same (storedReduction ("bravo.goboPreset"), -30.0f),
+                    "header '" + shown + "', Save 'Bravo' asks '" + ask + "', files Bravo "
+                        + juce::String (storedReduction ("Bravo.goboPreset"), 0) + " / bravo " + juce::String (storedReduction ("bravo.goboPreset"), 0));
+        }
+        else
+        {
+            pm.load (presetIndex (pm, "Bravo"));
+            const auto ask = pm.getPresetReplacedBySaving ("bravo");
+            report ("T28", "case-variant name of the loaded preset is the same file here (Save asks nothing)",
+                    ask.isEmpty() && pm.getCurrentName() == "Bravo", "Save 'bravo' asks '" + ask + "'");
+        }
+    }
+
     // (d) every user action is its own undo step; GOBO's own Learn lock joins none
     {
         auto p = std::make_unique<GoboAudioProcessor>();
@@ -1538,6 +1584,44 @@ void t28AuditRegressions()
         report ("T28", "corrupt model header: rejected before allocating (largest < 4 MB)",
                 alloc::largest.load() < ((size_t) 4 << 20) && ! rig.p->hasLearnedPath(),
                 "largest allocation " + juce::String ((double) alloc::largest.load() / 1048576.0, 2) + " MB, " + juce::String (ms, 1) + " ms");
+    }
+
+    // (e2) a session saved in Hold whose MODEL is cut short (same rate, so no conversion looks at it): the audio
+    //      thread rejects the whole blob and the mode moves to Track, never Hold on an empty or half-read path
+    {
+        const int n = (int) (sr * 6.0);
+        auto ref = sig::pink (n, 7, 0.2f);
+        auto bleed = sig::convolve (ref, sig::roomPath (sr, 3.0, 0.15, 40.0, -16.0f, 5));
+        Rig a (sr, 512, 1, 1);
+        a.run ({ bleed }, { ref });
+        a.set (ids::adaptMode, (float) GoboParams::hold);
+        a.run ({ Vec (8192, 0.0f) }, { Vec (8192, 0.0f) });   // the audio thread publishes the model
+        juce::MemoryBlock st;
+        a.p->getStateInformation (st);
+        auto xml = juce::AudioProcessor::getXmlFromBinary (st.getData(), (int) st.getSize());
+        juce::MemoryBlock model;
+        size_t fullSize = 0;
+        if (auto* m = xml->getChildByName ("MODEL"))
+        {
+            model.fromBase64Encoding (m->getAllSubText());
+            fullSize = model.getSize();
+            model.setSize (fullSize - juce::jmin<size_t> (fullSize, 16));
+            m->deleteAllTextElements();
+            m->addTextElement (model.toBase64Encoding());
+        }
+        juce::MemoryBlock cut;
+        juce::AudioProcessor::copyXmlToBinary (*xml, cut);
+
+        Rig b (sr, 512, 1, 1);
+        b.p->setStateInformation (cut.getData(), (int) cut.getSize());
+        const int restoredMode = juce::roundToInt (plainValue (*b.p, ids::adaptMode));
+        b.run ({ Vec (512, 0.0f) }, { Vec (512, 0.0f) });   // the audio thread looks at the blob
+        b.p->housekeepingTick();
+        const int mode = juce::roundToInt (plainValue (*b.p, ids::adaptMode));
+        report ("T28", "model cut short by 16 bytes (same rate, saved in Hold): rejected, mode -> Track",
+                fullSize > 1000 && restoredMode == GoboParams::hold && mode == GoboParams::track && ! b.p->hasLearnedPath(),
+                "blob " + juce::String ((int) fullSize) + " bytes, mode restored " + juce::String (restoredMode) + " -> "
+                    + juce::String (mode) + ", learned path " + juce::String (b.p->hasLearnedPath() ? "yes" : "no"));
     }
 
     // (f) test material is the same on every platform (portable Gaussian noise; golden values from Linux)
@@ -1720,13 +1804,13 @@ void t17Performance()
         rig.set (ids::refMode, 2.0f);
         const double ms = perf::bestSegmentMs (segments, [&] (int k) { rig.run ({ micPart[(size_t) k], micPart[(size_t) k] }, { refL[(size_t) k], refR[(size_t) k] }); });
         const double pct = ms / (segSec * 1000.0) * 100.0;
-        report ("T17", "worst case (stereo, dual, 250 ms): < 9.5 % of one core", pct < 9.5 * cpuGateScale(), juce::String (pct, 2) + " %" + gateNote());
+        report ("T17", "worst case (stereo, dual, 250 ms): < 6.7 % of one core", pct < 6.7 * cpuGateScale(), juce::String (pct, 2) + " %" + gateNote());
     }
     {
         Rig rig (sr, 512, 1, 2);
         const double ms = perf::bestSegmentMs (segments, [&] (int k) { rig.run ({ micPart[(size_t) k] }, { refL[(size_t) k], refR[(size_t) k] }); });
         const double pct = ms / (segSec * 1000.0) * 100.0;
-        report ("T17", "default (mono mic, dual reference, 80 ms): < 2.0 % of one core", pct < 2.0 * cpuGateScale(), juce::String (pct, 2) + " %" + gateNote());
+        report ("T17", "default (mono mic, dual reference, 80 ms): < 1.5 % of one core", pct < 1.5 * cpuGateScale(), juce::String (pct, 2) + " %" + gateNote());
     }
 }
 
@@ -1869,7 +1953,7 @@ void tGui()
             juce::ignoreUnused (img);
         }
     }) / frames;
-    report ("T26", "full editor repaint < 10 ms at 1x (software renderer)", avg < 10.0 * cpuGateScale(), juce::String (avg, 2) + " ms per frame" + gateNote());
+    report ("T26", "full editor repaint < 8 ms at 1x (software renderer)", avg < 8.0 * cpuGateScale(), juce::String (avg, 2) + " ms per frame" + gateNote());
 }
 } // namespace
 

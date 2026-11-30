@@ -41,11 +41,12 @@ namespace
 
     juce::String sanitisedName (const juce::String& raw) { return raw.trim().replaceCharacters ("/\\:*?\"<>|", "_________"); }
 
-    // macOS and Windows file systems ignore case: "bravo" and "Bravo" are one file there
+    // juce::File compares paths the way the platform's file system does: "bravo" and "Bravo" are one file
+    // on macOS and Windows, but two different presets on Linux. Folding case everywhere would let a Save
+    // of one of them silently overwrite the other there.
     bool sameFile (const juce::File& a, const juce::File& b)
     {
-        return a != juce::File() && b != juce::File()
-            && a.getParentDirectory() == b.getParentDirectory() && a.getFileName().equalsIgnoreCase (b.getFileName());
+        return a != juce::File() && b != juce::File() && a == b;
     }
 }
 

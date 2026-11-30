@@ -100,33 +100,34 @@ deterministic synthetic signals and known acoustic paths, at 48 kHz with 512-sam
 
 | Scenario | Vocal SDR in → out | Bleed removed | Path readout | CPU (one core) |
 |---|---|---|---|---|
-| Beat over monitors (stereo beat, room RT60 0.35 s, vocal −3 dB re bleed) | −3.1 → 16.4 dB | 19.5 dB | 4.13 ms (true 4.10), RT60 0.36 s | 1.8 % |
-| Headphone click (vocal 20 dB above the bleed) | 20.2 → 30.7 dB | 10.5 dB | 0.40 ms (true 0.40) | 0.7 % |
-| Podcast crosstalk (Close-mic mode) | 13.4 → 27.9 dB | 14.5 dB | 2.60 ms (true 2.60) | 0.9 % |
-| 187 ms DAW record offset | −6.1 → 14.4 dB | 20.4 dB | 190.0 ms (true 190.0) | 1.2 % |
+| Beat over monitors (stereo beat, room RT60 0.35 s, vocal −3 dB re bleed) | −2.5 → 15.1 dB | 17.6 dB | 4.13 ms (true 4.10), RT60 0.37 s | 1.6 % |
+| Headphone click (vocal 20 dB above the bleed) | 20.2 → 30.1 dB | 9.8 dB | 14.00 ms, inverted: **wrong** (true 0.40 ms, see below) | 0.7 % |
+| Podcast crosstalk (Close-mic mode) | 13.4 → 27.8 dB | 14.5 dB | 2.60 ms (true 2.60) | 1.0 % |
+| 187 ms DAW record offset | −5.8 → 14.9 dB | 20.6 dB | 190.0 ms (true 190.0) | 1.2 % |
 
 **Selected test-suite results** (each one is an asserted pass/fail gate):
 
-- Pink-noise reference: ERLE 51 dB after 1 s and 61 dB at steady state; path misalignment −65 dB.
+- Pink-noise reference: ERLE 53 dB after 1 s and 64 dB at steady state; path misalignment −66 dB.
 - Path readout: delay within 0.001 ms and correct polarity for 0.5–40 ms paths; RT60 within 2 %.
 - Partial reduction: −6 / −12 / −24 dB reproduced to ±0.01 dB.
-- Late reference (2 ms) with 3 ms lookahead: 73 dB. Record offsets of 37 / 187 / 480 / −6 ms found within
-  0.02 ms; 69–116 dB removed after *Apply*. The watchdog finds a 187 ms offset on its own, with no user
+- Late reference (2 ms) with 3 ms lookahead: 71 dB. Record offsets of 37 / 187 / 480 / −6 ms found within
+  0.02 ms; 74–100 dB removed after *Apply*. The watchdog finds a 187 ms offset on its own, with no user
   action.
-- Long room (RT60 0.35 s, 120 ms model): 19 dB linear, 26 dB with the residual stage. With the residual
-  stage at 60 %, the vocal's band levels move by only 0.27 dB on average (0.32 dB for rap locked to the 16th
+- Long room (RT60 0.35 s, 120 ms model): 18 dB linear, 28 dB with the residual stage. With the residual
+  stage at 60 %, the vocal's band levels move by only 0.20 dB on average (0.21 dB for rap locked to the 16th
   grid).
-- Overdriven monitor (tanh soft-clip): 17.6 dB linear, 20.9 dB with the residual stage.
+- Overdriven monitor (tanh soft-clip): 20.9 dB linear, 25.5 dB with the residual stage.
 - Adversarial references (copy or inverse of the target, +20 dB unrelated noise, switching sources): never
   louder than the input by more than 0.5 dB in any 200 ms window.
 - Bit-identical output for host block sizes 1 to 4096 and random sizes; zero heap allocations on the audio
   thread; bit-identical session recall in Hold.
 - CPU: 1.3 % of one core with default settings; 6.4 % in the worst case (stereo, dual, 250 ms). The CPU and
-  repaint gates measure the thread's CPU time (best of three segments) and sit 1.5x above these readings, so a
-  busy machine does not fail them at random.
+  repaint gates are the design budget (1.5 % default, 6.7 % worst case, 8 ms full repaint) and measure the
+  thread's CPU time (best of three segments), so waiting on a busy machine does not count; shared CI runners
+  multiply the gates by AUDIOQ_CPU_GATE_SCALE (1.6).
 - Session and routing robustness (T27): dragging Ref Offset away and back in Hold keeps the path
-  (60.8 → 61.0 dB); a path learned at 48 kHz is resampled when the session reopens at 96 kHz (23.9 dB in
-  the first half second, against 14.2 dB from scratch) and the mode moves to Track; the offset search finds
+  (60.2 → 59.5 dB); a path learned at 48 kHz is resampled when the session reopens at 96 kHz (24.2 dB in
+  the first half second, against 13.8 dB from scratch) and the mode moves to Track; the offset search finds
   a 120 ms offset on a reverberant room (RT60 0.35 s). A/B slots are saved with the session.
 
 **Where it is weaker, stated plainly:**
@@ -140,6 +141,15 @@ deterministic synthetic signals and known acoustic paths, at 48 kHz with 512-sam
   Speed 100 %, and to about 10 dB at the default Speed.
 - **A short Learn → Hold pass is not better than Track on music.** Learning keeps improving for tens of
   seconds, so Track is the default.
+- **The path readout of a narrowband click is not reliable.** The headphone-click scenario's click is a
+  1 / 1.5 kHz tone burst, so the learned response is pinned down only in that band. Above it the path is
+  barely constrained, and the vocal (20 dB louder than the bleed) pushes a spurious high-frequency tap at
+  about 14 ms there. In Track mode that tap ends up larger than the direct path, so the readout shows
+  14.00 ms with inverted polarity instead of 0.40 ms. The readout does not flag it as unclear, because the
+  spurious tap is as sharp as a real one. After *Learn → Hold* (learning during the count-in) the readout
+  shows 0.40 ms, but the spurious tap is only 0.3 dB smaller, so treat that result as luck too. The
+  cancellation itself hardly suffers: 9.8 dB is removed in Track and 10.4 dB after *Learn → Hold*.
+  With broadband references (the beat, the podcast talker and the noise tests above) the readout is right.
 - **Acoustic cross-bleed** (hi-hat in a snare mic) is a second-tier use. Expect partial reduction, especially
   above about 5 kHz where the coherence between mics is low.
 
@@ -184,7 +194,7 @@ Gobo/build/GoboRender_artefacts/Release/GoboRender --out demo   # golden scenari
   slots, deletes, Save never silently overwrites another preset), every user action is one undo step, a corrupt
   model header is rejected before anything is allocated, and the test noise is identical on every platform.
 
-Current status (AUDIOQ_CPU_GATE_SCALE=1.6, as in CI): GoboTests 114/114 (112/112 with `--quick`),
+Current status (AUDIOQ_CPU_GATE_SCALE=1.6, as in CI): GoboTests 116/116 (114/114 with `--quick`),
 GoboHostValidator 340/340.
 
 ## Source layout

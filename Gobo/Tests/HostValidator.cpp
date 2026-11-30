@@ -524,8 +524,9 @@ int main (int argc, char** argv)
         });
         plugin->releaseResources();
         const double factor = segMs / juce::jmax (1.0e-3, ms), gate = 20.0 / perf::gateScale();
-        std::printf ("  stereo audio (+sidechain), best of %d x %.2f s: %.1f ms -> %.0fx realtime, %.2f%% of one core%s\n",
-                     segments, segMs / 1000.0, ms, factor, 100.0 / factor, perf::gateNote().toRawUTF8());
+        // The gate is printed on every run: ctest's host_validation_gate_scale checks it follows the scale
+        std::printf ("  stereo audio (+sidechain), best of %d x %.2f s: %.1f ms -> %.0fx realtime, %.2f%% of one core; gate %.1fx realtime%s\n",
+                     segments, segMs / 1000.0, ms, factor, 100.0 / factor, gate, perf::gateNote().toRawUTF8());
         expect (factor > gate, "at least " + juce::String (gate, 1) + "x realtime on one core");
     }
 
