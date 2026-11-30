@@ -70,6 +70,10 @@ public:
     // Editor API (message thread)
     juce::AudioProcessorValueTreeState& getAPVTS() noexcept { return apvts; }
     juce::UndoManager& getUndoManager() noexcept { return undoManager; }
+    /** UI undo/redo: records an open knob gesture first, so a click always undoes what the user just did. */
+    void undo() { paramUndo->undo(); }
+    void redo() { paramUndo->redo(); }
+    ParamUndo& getParamUndo() noexcept { return *paramUndo; }
     PresetManager& getPresets() noexcept { return *presets; }
 
     bool pullTelemetry (charm::CharmTelemetry& t) noexcept { return engine.pullTelemetry (t); }

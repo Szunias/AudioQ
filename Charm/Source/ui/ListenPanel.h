@@ -59,6 +59,8 @@ private:
     juce::Rectangle<float> cardArea, progressArea, hintArea;
     juce::Colour accent { 0xffffb547 };
     bool undoShowsRedo = false;
+    bool pillUndid = false;      // the pill itself undid the Listen step shown on the card
+    int serialAfterPill = 0;     // ParamUndo history serial right after that undo
     int pollCounter = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ListenPanel)

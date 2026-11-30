@@ -311,9 +311,11 @@ void CharmAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
     }
     if (bypassMix >= 1.0f && engine.clearPending())
     {
-        // bypass released before the engine's memory was fully zeroed: keep passing the dry signal (a few ms
-        // at most) and keep clearing in bounded slices, then fade in; never the whole remainder in one callback
-        engine.clearSome (kClearSlice + 64 * (size_t) n);
+        // bypass released before the engine's memory was fully zeroed: keep passing the dry signal and finish the
+        // clear in slices sized so the rest takes ~5 ms of audio (never the whole remainder in one small callback,
+        // never a long wait), then fade in
+        const double blocksIn5ms = std::max (1.0, 0.005 * currentSampleRate / (double) n);
+        engine.clearSome (std::max (kClearSlice + 64 * (size_t) n, (size_t) std::ceil ((double) engine.clearRemaining() / blocksIn5ms)));
         return;
     }
     wasFullyBypassed = false;
@@ -438,10 +440,12 @@ void CharmAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
     std::unique_ptr<juce::XmlElement> xml (state.createXml());
     xml->setAttribute ("uiScale", (double) uiScale);
     const auto& current = presets->getPreset (presets->getCurrentIndex());
-    // by identity (the list order can change); a detached session keeps the name it came with
-    xml->setAttribute ("presetName", presets->isDetached() ? presets->getDetachedName() : current.name);
-    xml->setAttribute ("presetFactory", presets->isDetached() ? presets->getDetachedFactory() : current.factory);
-    xml->setAttribute ("preset", presets->getCurrentIndex());   // legacy
+    const auto detached = presets->getDetached();
+    // by identity (the list order can change); a detached session keeps the name it came with, and its legacy
+    // index is -1 so a later restore can never mistake the placeholder selection for a real one
+    xml->setAttribute ("presetName", detached.on ? detached.name : current.name);
+    xml->setAttribute ("presetFactory", detached.on ? detached.factory : current.factory);
+    xml->setAttribute ("preset", detached.on ? -1 : presets->getCurrentIndex());   // legacy
     xml->setAttribute ("version", CHARM_VERSION_STRING);
     copyXmlToBinary (*xml, dest);
 }

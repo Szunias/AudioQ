@@ -22,7 +22,7 @@ class ParamUndo : private juce::AudioProcessorParameter::Listener
 {
 public:
     ParamUndo (juce::AudioProcessor& processor, juce::UndoManager& um, const juce::StringArray& excludedIDs)
-        : undo (um)
+        : manager (um)
     {
         for (auto* prm : processor.getParameters())
             if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (prm))
@@ -38,11 +38,17 @@ public:
         for (auto& t : tracked) t.param->removeListener (this);
     }
 
-    /** Starts an edit of several parameters that undoes as one step (nestable). */
+    /** Starts an edit of several parameters that undoes as one step (nestable). A knob gesture still open at
+        this moment (a drag, or a wheel/key gesture held open for a few hundred ms) is first recorded up to here
+        as its own step, and its remainder becomes a new step after the compound, so undoing everything always
+        gets back to the state before the gesture. */
     void beginCompound()
     {
         if (compoundDepth++ == 0)
+        {
+            flushOpenGestures (true);
             for (auto& t : tracked) t.before = t.param->getValue();
+        }
     }
 
     /** Ends the edit; records one step named `name` if anything changed. */
@@ -54,9 +60,17 @@ public:
         {
             const float now = t.param->getValue();
             if (std::abs (now - t.before) > 1.0e-6f) changes.push_back ({ t.param, t.before, now });
+            if (t.inGesture) t.gestureBefore = now;   // the rest of an open gesture starts from here
         }
         record (std::move (changes), name);
     }
+
+    /** Undo / redo for the UI: an open gesture is recorded (and closed) first, so the click undoes it. */
+    void undo() { flushOpenGestures (false); if (um().canUndo()) um().undo(); }
+    void redo() { flushOpenGestures (false); if (um().canRedo()) um().redo(); }
+
+    /** Changes whenever the recorded history or the position in it changes (record, undo, redo). */
+    int getSerial() const noexcept { return serial; }
 
     /** RAII helper for a compound edit. */
     struct Scope
@@ -93,16 +107,35 @@ private:
         bool firstPerform = true;
     };
 
+    juce::UndoManager& um() noexcept { return manager; }
+
+    /** Records every open gesture's change so far as its own step. keepOpen: the gesture continues (its rest is
+        a new step, see endCompound); otherwise it is closed and its eventual end records nothing. */
+    void flushOpenGestures (bool keepOpen)
+    {
+        for (auto& t : tracked)
+            if (t.inGesture)
+            {
+                const float now = t.param->getValue();
+                if (std::abs (now - t.gestureBefore) > 1.0e-6f)
+                    record ({ { t.param, t.gestureBefore, now } }, "Change " + t.param->getName (32));
+                t.gestureBefore = now;
+                t.inGesture = keepOpen;
+            }
+    }
+
     void record (std::vector<Change> changes, const juce::String& name)
     {
         if (changes.empty()) return;
+        ++serial;
         // perform (action, name) only renames the current transaction: open a new one so every edit is its own step
-        undo.beginNewTransaction (name);
-        undo.perform (new Action (*this, std::move (changes)));
+        manager.beginNewTransaction (name);
+        manager.perform (new Action (*this, std::move (changes)));
     }
 
     void apply (const std::vector<Change>& changes, bool forward)
     {
+        ++serial;
         const juce::ScopedValueSetter<bool> guard (applying, true);
         for (const auto& c : changes)
         {
@@ -140,9 +173,9 @@ private:
             record ({ { t->param, t->gestureBefore, now } }, "Change " + t->param->getName (32));
     }
 
-    juce::UndoManager& undo;
+    juce::UndoManager& manager;
     std::vector<Tracked> tracked;
-    int compoundDepth = 0;
+    int compoundDepth = 0, serial = 0;
     bool applying = false;
 
     JUCE_DECLARE_NON_COPYABLE (ParamUndo)

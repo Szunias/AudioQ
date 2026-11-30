@@ -82,6 +82,7 @@ public:
     /** Zeroes at most `samples` floats of pending delay memory; returns how many were zeroed. */
     size_t clearSome (size_t samples) noexcept { return clearer.step (samples); }
     size_t delayMemorySize() const noexcept { return clearer.total(); }
+    size_t clearRemaining() const noexcept { return clearer.remaining(); }
 
     /** In-place stereo processing. left/right may alias (mono: pass the same pointer twice). */
     void process (float* left, float* right, int n, const Settings& in)
@@ -137,7 +138,8 @@ private:
         sideLp = 0;
         magicSmooth.reset (lastMagic);
         widthRamp.reset (1.0f); echoGain.reset (0.0f); spaceGain.reset (0.0f); sendRamp.reset (0.0f);
-        outGain.reset (1.0f); throwSend.reset (1.0f); spaceSend.reset (1.0f); throwHold = 0; decayHold = 0;
+        outGain.reset (1.0f); userGain.reset (1.0f); throwSend.reset (1.0f); spaceSend.reset (1.0f);
+        throwHold = 0; decayHold = 0; inputActive = false;
         echoFold = 1.0f;
         first = true;
     }
@@ -212,6 +214,10 @@ private:
         // the output only at the flavour's own level (the next phrase is not thrown as well).
         const float thr = s.throwAmount;
         throwHold = std::max (thr, throwHold * std::exp (-(float) n / (3.0f * sr)));
+        // Free-time (Wide) throws lengthen the Space decay. The boost holds while the input is silent, so the thrown
+        // phrase rings out fully, and lets go within ~30 ms once new material plays (one tank serves both, and the
+        // next phrase must get the flavour's normal reverb). It decays in every flavour, so it never goes stale.
+        decayHold = std::max (freeTime ? thr : 0.0f, decayHold * std::exp (-(float) n / ((inputActive ? 0.03f : 4.0f) * sr)));
         float echoRet = p.echoLevel, echoSend = 1.0f, spaceRet = p.spaceLevel, spaceIn = 1.0f, decayBoost = 0.0f;
         if (! freeTime)
         {
@@ -225,9 +231,6 @@ private:
             ep.feedback = p.feedback;
             spaceRet = std::max (p.spaceLevel, 0.4f * throwHold);
             spaceIn = std::max (p.spaceLevel, 0.4f * thr) * (1.0f + 1.5f * thr) / std::max (spaceRet, 1.0e-6f);
-            // the longer decay has its own short hold (tau 0.5 s): long enough to let the thrown phrase bloom,
-            // short enough that a phrase sung a second later gets the flavour's normal reverb, not the throw's
-            decayHold = std::max (thr, decayHold * std::exp (-(float) n / (0.5f * sr)));
             decayBoost = 2.5f * decayHold;
         }
         ep.pingPong = p.pingPong; ep.lowCut = p.echoLowCut; ep.highCut = clampf (p.echoHighCut, 800.0f, 16000.0f);
@@ -355,14 +358,14 @@ private:
         const float ag = s.autoGain ? autoGain.gain() : 1.0f;
         outGain.glideTo (ag * dbToGain (s.outputDb), ramp);
 
-        // The knee's dry reference follows the user's Output gain, and auto gain may only lower it: an automatic
-        // boost never raises the ceiling (a boosted hot dry signal is limited like any other over).
-        const float userG = dbToGain (s.outputDb);
+        // The knee's dry reference follows the user's Output gain (gliding in step with the output ramp), and auto
+        // gain may only lower it: an automatic boost never raises the ceiling.
+        userGain.glideTo (dbToGain (s.outputDb), ramp);
         double inE = 0, outE = 0;
         for (int i = 0; i < n; ++i)
         {
             const float g = outGain.next();
-            const float gr = std::min (g, userG);
+            const float gr = std::min (g, userGain.next());
             L[i] = safety (L[i] * g, std::abs (dL[i] * gr));
             bR[i] = safety (bR[i] * g, std::abs (dR[i] * gr));
             inE += (double) dL[i] * dL[i] + (double) dR[i] * dR[i];
@@ -373,6 +376,7 @@ private:
 
         // ---------------------------------------------------------------- telemetry
         const double norm = 1.0 / (2.0 * n);
+        inputActive = inE * norm > 1.0e-6;
         auto todb = [] (double e) { return (float) (10.0 * std::log10 (e + 1e-12)); };
         CharmTelemetry& t = telemetry.back();
         t.inDb = todb (inE * norm); t.outDb = todb (outE * norm); t.wetDb = todb (wetE * norm);
@@ -428,8 +432,9 @@ private:
     OnePole magicSmooth;
     float lastMagic = 0;
     int rampLen = 960;
-    Ramp widthRamp, echoGain, spaceGain, sendRamp, outGain, throwSend, spaceSend;
+    Ramp widthRamp, echoGain, spaceGain, sendRamp, outGain, userGain, throwSend, spaceSend;
     float throwHold = 0, decayHold = 0, echoFold = 1.0f;
+    bool inputActive = false;   // the previous chunk's dry input was above -60 dBFS
     ClearSpans clearer;
     bool first = true;
     double freeBeats = 0;

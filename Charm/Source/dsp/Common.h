@@ -110,6 +110,13 @@ struct ClearSpans
         return done;
     }
     size_t total() const noexcept { size_t t = 0; for (const auto& sp : spans) t += sp.size; return t; }
+    size_t remaining() const noexcept
+    {
+        if (! pending) return 0;
+        size_t r = spans[span].size - pos;
+        for (size_t k = span + 1; k < spans.size(); ++k) r += spans[k].size;
+        return r;
+    }
 };
 
 /** RBJ biquad (transposed direct form II), per-channel state. */

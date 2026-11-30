@@ -313,8 +313,8 @@ HeaderBar::HeaderBar (CharmAudioProcessor& p) : proc (p)
 
     prevButton->onClick = [this] { proc.getPresets().previous(); updatePresetDisplay(); };
     nextButton->onClick = [this] { proc.getPresets().next(); updatePresetDisplay(); };
-    undoButton->onClick = [this] { if (proc.getUndoManager().canUndo()) proc.getUndoManager().undo(); refresh(); };
-    redoButton->onClick = [this] { if (proc.getUndoManager().canRedo()) proc.getUndoManager().redo(); refresh(); };
+    undoButton->onClick = [this] { proc.undo(); refresh(); };
+    redoButton->onClick = [this] { proc.redo(); refresh(); };
     menuButton->onClick = [this] { showMainMenu(); };
     presetButton->onClick = [this] { showPresetMenu(); };
     surpriseButton->onSurprise = [this] (bool changeFlavour) { proc.surprise (changeFlavour); refresh(); };
@@ -452,7 +452,7 @@ void HeaderBar::updatePresetDisplay()
     if (pm.getNumPresets() == 0) { presetButton->setPreset ({}, "No presets", false); return; }
     if (pm.isDetached())   // the session's preset is not on this machine (or an old session): no reference to compare
     {
-        presetButton->setPreset ("SESSION", pm.getCurrentName(), false);
+        presetButton->setPreset ({}, pm.getCurrentName(), false);   // no category label: the whole width for the name
         return;
     }
     const auto& preset = pm.getPreset (pm.getCurrentIndex());
@@ -587,8 +587,9 @@ void HeaderBar::showSaveDialog()
 {
     auto& pm = proc.getPresets();
     const auto& current = pm.getPreset (pm.getCurrentIndex());
-    const auto suggestion = pm.isDetached() ? (pm.getDetachedName().isNotEmpty() ? pm.getDetachedName() : juce::String ("My sound"))
-                                            : (current.factory ? current.name + " (mine)" : current.name);
+    const auto detached = pm.getDetached();
+    const auto suggestion = detached.on ? (detached.name.isNotEmpty() ? detached.name : juce::String ("My sound"))
+                                        : (current.factory ? current.name + " (mine)" : current.name);
 
     auto aw = std::make_unique<juce::AlertWindow> ("Save preset", "Name your sound. It will show up under User.",
                                                    juce::MessageBoxIconType::NoIcon, nullptr);
@@ -597,15 +598,17 @@ void HeaderBar::showSaveDialog()
     aw->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
     auto* raw = aw.get();
 
-    // only a user preset this instance actually has selected may be overwritten without asking
-    const juce::String loadedUserName = (pm.isDetached() || current.factory) ? juce::String() : current.name;
-    openDialog (std::move (aw), [this, raw, loadedUserName] (int result)
+    // only the user preset FILE this instance actually has selected may be overwritten without asking (names
+    // inside files can repeat, so compare files)
+    const juce::File loadedFile = (detached.on || current.factory) ? juce::File() : current.file;
+    openDialog (std::move (aw), [this, raw, loadedFile] (int result)
     {
         if (result != 1) return;
         const auto name = raw->getTextEditorContents ("name").trim();
         if (name.isEmpty()) return;
         juce::Component::SafePointer<HeaderBar> safe (this);
-        if (PresetManager::userPresetExists (name) && name != loadedUserName)
+        const auto target = PresetManager::userPresetFileFor (name);
+        if (target.existsAsFile() && target != loadedFile)
         {
             // never overwrite another user preset silently (asked after this dialog has closed)
             juce::MessageManager::callAsync ([safe, name]

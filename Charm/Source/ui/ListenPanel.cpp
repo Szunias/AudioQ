@@ -417,6 +417,7 @@ void ListenPanel::stateChanged()
 
         case State::done:
         {
+            pillUndid = false;   // a new result: the pill starts by offering to undo it
             report = proc.getLastReport();
             classText = charm::Analyzer::className (report.sourceClass);
             tempoText = report.bpmConfidence >= 0.35f ? juce::String (juce::roundToInt (report.bpm)) + " BPM" : juce::String();
@@ -471,11 +472,15 @@ void ListenPanel::rebuildMessageLayout()
 
 void ListenPanel::updateUndoButton()
 {
-    // Enabled only while the most recent undo (or redo) step is the Listen result itself.
+    // Enabled only while the most recent undo (or redo) step is the Listen result itself. After the pill has
+    // undone a Listen it offers Redo of that same step (even when the step below is an earlier Listen), until the
+    // history changes some other way (header undo/redo, a knob edit, a new Listen).
     auto& um = proc.getUndoManager();
-    const bool canUndo = um.canUndo() && um.getUndoDescription() == "Listen";
-    const bool canRedo = um.canRedo() && um.getRedoDescription() == "Listen";
-    undoShowsRedo = ! canUndo && canRedo;
+    const bool topIsListen = um.canUndo() && um.getUndoDescription() == "Listen";
+    const bool redoIsListen = um.canRedo() && um.getRedoDescription() == "Listen";
+    if (pillUndid && proc.getParamUndo().getSerial() != serialAfterPill) pillUndid = false;
+    undoShowsRedo = pillUndid ? redoIsListen : (! topIsListen && redoIsListen);
+    const bool canUndo = ! undoShowsRedo && topIsListen, canRedo = undoShowsRedo;
 
     const auto txt = undoShowsRedo ? juce::String ("Redo") : juce::String ("Undo");
     if (undoButton->getButtonText() != txt)
@@ -499,9 +504,8 @@ void ListenPanel::listenClicked()
 
 void ListenPanel::undoClicked()
 {
-    auto& um = proc.getUndoManager();
-    if (undoShowsRedo) { if (um.canRedo()) um.redo(); }
-    else if (um.canUndo()) um.undo();
+    if (undoShowsRedo) { proc.redo(); pillUndid = false; }
+    else { proc.undo(); pillUndid = true; serialAfterPill = proc.getParamUndo().getSerial(); }
     updateUndoButton();
 }
 

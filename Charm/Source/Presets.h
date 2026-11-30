@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <atomic>
 #include <functional>
 #include <vector>
 
@@ -49,13 +50,16 @@ public:
         ("detached": the header shows the session's name, Save never assumes an existing file). An old session
         without a name is trusted by index only inside the factory list. */
     void restoreCurrent (const juce::String& name, bool factory, int legacyIndex);
-    bool isDetached() const noexcept                { return detached; }
-    bool getDetachedFactory() const noexcept        { return detachedFactory; }
-    /** The session's preset name while detached ("" for an old session that only stored an index). */
-    juce::String getDetachedName() const            { return detachedName; }
+
+    /** Detached state, read consistently (restoreCurrent may run on a host thread while the UI polls). */
+    struct Detached { bool on = false, factory = false; juce::String name; };   // name "" = old session, index only
+    Detached getDetached() const;
+    bool isDetached() const                         { return getDetached().on; }
     void setCurrentIndexFromState (int index) noexcept { current = juce::jlimit (0, juce::jmax (0, (int) presets.size() - 1), index); }
     /** True if a user preset file with this (sanitised) name already exists. */
     static bool userPresetExists (const juce::String& name);
+    /** The file saveUser (name) writes. */
+    static juce::File userPresetFileFor (const juce::String& name);
 
 private:
     void addFactoryPresets();
@@ -63,7 +67,8 @@ private:
     juce::AudioProcessorValueTreeState& apvts;
     std::vector<Preset> presets;
     int numFactory = 0;
-    int current = 0;
-    bool detached = false, detachedFactory = false;
-    juce::String detachedName;
+    std::atomic<int> current { 0 };   // written by restoreCurrent (possibly a host thread), read by the UI
+    void setDetached (Detached d);
+    mutable juce::SpinLock detachedLock;
+    Detached detached;
 };

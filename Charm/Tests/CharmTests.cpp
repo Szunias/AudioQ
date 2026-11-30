@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <new>
 #include <typeinfo>
 
@@ -1153,6 +1154,113 @@ void p16Review()
                 c.p->getPresets().getCurrentName());
         c.p->getPresets().load (2);
         report ("P16", "loading a preset ends the detached state", ! c.p->getPresets().isDetached());
+    }
+
+    // ---- third review round
+    {
+        // MAGIC 0 stays linear while Output glides (hot signal vs. the same signal 40 dB down, scaled back)
+        double worst = -300;
+        for (int startAtMinus6 = 0; startAtMinus6 < 2; ++startAtMinus6)
+        {
+            std::vector<Vec> outs;
+            for (float amp : { 1.41f, 0.0141f })
+            {
+                Rig rig (sr);
+                rig.set (ParamIDs::magic, 0.0f);
+                rig.set (ParamIDs::autoGain, 0.0f);
+                if (startAtMinus6) { rig.set (ParamIDs::output, -6.0f); rig.p->reset(); }
+                const auto in = sine (sr, 1.0, 440.0, amp);
+                auto a = rig.run (slice (in, 0, 24576), slice (in, 0, 24576));
+                rig.set (ParamIDs::output, startAtMinus6 ? 0.0f : -6.0f);
+                auto b = rig.run (slice (in, 24576, in.size()), slice (in, 24576, in.size()));
+                Vec all (a[0]); all.insert (all.end(), b[0].begin(), b[0].end());
+                outs.push_back (all);
+            }
+            for (size_t i = 0; i < outs[0].size(); ++i)
+                worst = std::max (worst, dbOf (std::abs (outs[0][i] - outs[1][i] * 100.0f)));
+        }
+        report ("P16", "MAGIC 0 stays linear while Output glides (+3 dBFS sine)", worst < -90.0, juce::String (worst, 1) + " dBFS");
+    }
+    {
+        // a preset load landing in the middle of a Tone drag: undoing everything gets back to the start
+        Rig rig (sr);
+        auto& um = rig.p->getUndoManager();
+        um.clearUndoHistory();
+        std::vector<float> start;
+        for (auto* prm : rig.p->getParameters()) start.push_back (prm->getValue());
+        auto* toneP = rig.p->getAPVTS().getParameter (ParamIDs::tone);
+        toneP->beginChangeGesture();
+        toneP->setValueNotifyingHost (toneP->convertTo0to1 (0.4f));
+        rig.p->getPresets().load (1);
+        toneP->setValueNotifyingHost (toneP->convertTo0to1 (0.2f));
+        toneP->endChangeGesture();
+        int steps = 0;
+        while (um.canUndo() && steps < 10) { rig.p->undo(); ++steps; }
+        bool same = true;
+        for (int k = 0; k < rig.p->getParameters().size(); ++k)
+            same = same && std::abs (rig.p->getParameters()[k]->getValue() - start[(size_t) k]) < 1e-6f;
+        report ("P16", "a preset load during a drag of a parameter it sets: undo all = start", same, juce::String (steps) + " steps");
+    }
+    {
+        // the detached state survives a save, and Next from it starts at the top of the list
+        Rig a;
+        juce::MemoryBlock st;
+        a.p->getStateInformation (st);
+        auto xml = juce::AudioProcessor::getXmlFromBinary (st.getData(), (int) st.getSize());
+        xml->removeAttribute ("presetName");
+        xml->setAttribute ("preset", 13);
+        juce::MemoryBlock st2;
+        juce::AudioProcessor::copyXmlToBinary (*xml, st2);
+        Rig b;
+        b.p->setStateInformation (st2.getData(), (int) st2.getSize());
+        juce::MemoryBlock st3;
+        b.p->getStateInformation (st3);
+        Rig c;
+        c.p->setStateInformation (st3.getData(), (int) st3.getSize());
+        report ("P16", "a detached session stays detached after save and reopen", c.p->getPresets().isDetached(), c.p->getPresets().getCurrentName());
+        c.p->getPresets().next();
+        report ("P16", "Next from a detached session loads the first preset", ! c.p->getPresets().isDetached() && c.p->getPresets().getCurrentIndex() == 0);
+    }
+    {
+        // Wide: a throw still rings out for seconds in silence (the decay hold lets go only on new input)
+        const auto phrase = sig::vocal (sr, 1.0, 7);
+        Vec in (phrase); in.resize ((size_t) (sr * 4.0), 0.0f);
+        double late[2] {};
+        for (int k = 0; k < 2; ++k)
+        {
+            Rig rig (sr);
+            rig.set (ParamIDs::flavour, (float) charm::wide);
+            rig.set (ParamIDs::magic, 0.15f);
+            rig.set (ParamIDs::autoGain, 0.0f);
+            const size_t half = (size_t) (0.9 * sr);
+            if (k == 1) rig.set (ParamIDs::throwFx, 1.0f);
+            rig.run (slice (in, 0, half), slice (in, 0, half));
+            rig.set (ParamIDs::throwFx, 0.0f);
+            auto b = rig.run (slice (in, half, in.size()), slice (in, half, in.size()));
+            late[k] = rms (b[0], (size_t) (1.0 * sr), (size_t) (2.0 * sr));
+        }
+        const double d = dbOf (late[1] / std::max (late[0], 1e-12));
+        report ("P16", "Wide THROW still rings 1-2 s after release", d > 20.0, juce::String (d, 1) + " dB over no throw");
+    }
+
+    {
+        // a host restoring state on another thread while the UI reads the preset name (was a heap corruption)
+        Rig rig;
+        auto& pm = rig.p->getPresets();
+        std::atomic<bool> stop { false };
+        std::thread restorer ([&]
+        {
+            int k = 0;
+            while (! stop.load())
+                pm.restoreCurrent ((k++ & 1) ? "A Sound That Is Not Here" : "Another Missing Sound", false, -1);
+        });
+        size_t chars = 0;
+        const auto t0 = juce::Time::getMillisecondCounterHiRes();
+        while (juce::Time::getMillisecondCounterHiRes() - t0 < 1000.0)
+            chars += (size_t) pm.getCurrentName().length() + (size_t) pm.getDetached().name.length();
+        stop = true;
+        restorer.join();
+        report ("P16", "preset name read while another thread restores state (1 s stress)", chars > 0, juce::String ((juce::int64) chars) + " chars read");
     }
 
     report ("P16", "reported tail covers the worst case (>= 60 s)", Rig().p->getTailLengthSeconds() >= 60.0);

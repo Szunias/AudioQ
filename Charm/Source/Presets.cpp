@@ -83,15 +83,18 @@ void PresetManager::rescanUserPresets()
             presets.push_back (std::move (p));
         }
     }
-    current = juce::jlimit (0, juce::jmax (0, (int) presets.size() - 1), current);
+    current = juce::jlimit (0, juce::jmax (0, (int) presets.size() - 1), current.load());
     if (onChange) onChange();
 }
 
 juce::String PresetManager::getCurrentName() const
 {
-    if (detached) return detachedName.isNotEmpty() ? detachedName : juce::String ("Unsaved");
+    {
+        const auto d = getDetached();
+        if (d.on) return d.name.isNotEmpty() ? d.name : juce::String ("Unsaved");
+    }
     if (presets.empty()) return {};
-    return presets[(size_t) juce::jlimit (0, (int) presets.size() - 1, current)].name;
+    return presets[(size_t) juce::jlimit (0, (int) presets.size() - 1, current.load())].name;
 }
 
 void PresetManager::load (int index)
@@ -121,16 +124,26 @@ void PresetManager::load (int index)
     }
 
     current = index;
-    detached = false;
+    setDetached ({});
     if (onEndLoad) onEndLoad (p.name);
     if (onChange) onChange();
 }
 
+PresetManager::Detached PresetManager::getDetached() const
+{
+    const juce::SpinLock::ScopedLockType sl (detachedLock);
+    return detached;
+}
+
+void PresetManager::setDetached (Detached d)
+{
+    const juce::SpinLock::ScopedLockType sl (detachedLock);
+    detached = std::move (d);
+}
+
 void PresetManager::restoreCurrent (const juce::String& name, bool factory, int legacyIndex)
 {
-    detached = false;
-    detachedName = {};
-    detachedFactory = false;
+    setDetached ({});
     if (name.isNotEmpty())
     {
         int match = -1;
@@ -142,25 +155,36 @@ void PresetManager::restoreCurrent (const juce::String& name, bool factory, int 
             if (match < 0 || (! p.factory && p.file.getFileNameWithoutExtension() == name)) match = i;
         }
         if (match >= 0) { current = match; return; }
-        detached = true;
-        detachedName = name;
-        detachedFactory = factory;
+        setDetached ({ true, factory, name });
         current = 0;
         return;   // (no onChange: hosts may restore state off the message thread; the header polls)
     }
     if (legacyIndex >= 0 && legacyIndex < numFactory) { current = legacyIndex; return; }
-    detached = true;   // an old session pointing into the user list: that position means nothing here
+    setDetached ({ true, false, {} });   // an old session pointing into the user list (or a saved detached one)
     current = 0;
+}
+
+juce::File PresetManager::userPresetFileFor (const juce::String& rawName)
+{
+    const auto name = rawName.trim().replaceCharacters ("/\\:*?\"<>|", "_________");
+    return name.isEmpty() ? juce::File() : getUserPresetFolder().getChildFile (name + ".charmPreset");
 }
 
 bool PresetManager::userPresetExists (const juce::String& rawName)
 {
-    const auto name = rawName.trim().replaceCharacters ("/\\:*?\"<>|", "_________");
-    return name.isNotEmpty() && getUserPresetFolder().getChildFile (name + ".charmPreset").existsAsFile();
+    return userPresetFileFor (rawName).existsAsFile();
 }
 
-void PresetManager::next()     { load ((current + 1) % juce::jmax (1, (int) presets.size())); }
-void PresetManager::previous() { load ((current - 1 + (int) presets.size()) % juce::jmax (1, (int) presets.size())); }
+void PresetManager::next()
+{
+    const int n = juce::jmax (1, (int) presets.size());
+    load (isDetached() ? 0 : (current + 1) % n);   // detached: nothing is selected, start at the list's ends
+}
+void PresetManager::previous()
+{
+    const int n = juce::jmax (1, (int) presets.size());
+    load (isDetached() ? n - 1 : (current - 1 + n) % n);
+}
 
 bool PresetManager::saveUser (const juce::String& rawName)
 {
@@ -187,7 +211,7 @@ bool PresetManager::saveUser (const juce::String& rawName)
     rescanUserPresets();
     for (int i = numFactory; i < (int) presets.size(); ++i)
         if (presets[(size_t) i].file == written) current = i;   // by file: names inside files can repeat
-    detached = false;
+    setDetached ({});
     if (onChange) onChange();
     return true;
 }
