@@ -14,7 +14,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-24.04, windows-2022, macos-14 ]
+        # macOS runners are not available to this repository on every push (jobs are cancelled before they
+        # start), so macOS (AU) runs only when the workflow is started by hand.
+        os: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["ubuntu-24.04", "windows-2022", "macos-14"]') || fromJSON('["ubuntu-24.04", "windows-2022"]') }}
 
     steps:
       - uses: actions/checkout@v4
