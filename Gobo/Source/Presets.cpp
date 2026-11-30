@@ -117,6 +117,10 @@ void PresetManager::load (int index)
         ranged->endChangeGesture();
     }
 
+    // APVTS writes parameter changes into its (undoable) tree from a timer; flush now so the
+    // whole preset load lands in the transaction opened above and undoes as one step.
+    juce::ignoreUnused (apvts.copyState());
+
     current = index;
     if (onChange) onChange();
 }

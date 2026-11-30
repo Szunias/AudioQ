@@ -1,0 +1,182 @@
+# GOBO
+
+**Learn the bleed. Subtract it. Keep the take.**
+
+GOBO is a real-time, reference-based **bleed canceller** (VST3 / AU / Standalone, built with JUCE). If the
+sound that is bleeding into your mic exists as its own track, such as the beat you played on the monitors,
+the click in your headphones, a wedge feed or the other podcast host's mic, GOBO learns the exact acoustic
+path from that track into the mic and **subtracts a prediction of the bleed, in phase, live in the DAW**.
+
+A gobo is the movable isolation panel you put between sources in a studio. This one is virtual and works
+after the fact.
+
+- **It identifies the bleed; it does not guess it.** The bleed source goes to the sidechain. A partitioned
+  frequency-domain Kalman filter estimates the path (delay, polarity, gain, speaker, room and mic colouration)
+  and the linear prediction is subtracted. The wanted source keeps its phase and its transients.
+- **Partial removal is exact.** "Bleed −9 dB" is linear rebalancing with no gating or masking artefacts.
+- **You can see what it does.** The learned path is shown as an impulse response with delay, distance,
+  polarity and RT60. The dB actually removed and a per-band *linear ceiling* are on screen at all times.
+- **It is never worse than the input.** A guard rolls back a diverging model, and a per-band clamp keeps the
+  output at or below the input.
+
+## How it works
+
+```
+mic ──[delay 10 ms]────────────────┬─► Kalman canceller ─► e = mic − ŷ ─► post stage ─► out
+ref ──[delay 10 ms − LA + offset]──┘        │ learns h               (WOLA, perfect reconstruction)
+                                            └─ ŷ = h * ref           L = M − α·Ŷ   exact subtraction
+                                                                     O = G·L       optional residual stage
+```
+
+1. **Linear canceller.** Overlap-save partitioned-block frequency-domain adaptive filter with a diagonal
+   Kalman update (Enzner & Vary; Kuech et al.). The step size is never hand-tuned: it is large while the
+   model is uncertain and only the reference sounds, and it collapses on its own when the singer or talker
+   dominates. That is what makes it robust to double talk. Mono-sum and dual (2-input MISO) reference
+   topologies are supported, with exact coefficient mapping when **Auto** switches between them.
+2. **Never-worse protection.** In Track mode, snapshot rollback if the error ever exceeds the input. In Hold
+   mode, a subtraction gate. In every mode, a per-ERB-band output ≤ input clamp.
+3. **Residual suppressor (optional).** Estimates what the linear stage could not remove. It uses a
+   regression of residual power on model power, computed only on bleed-dominant frames so the performer does
+   not bias it, plus a late-tail term that extends the learned path's measured decay beyond the model length.
+   It applies only attenuation, with an onset-adaptive release so syllable starts are not clipped. At
+   Residual 0 the plugin is strictly linear.
+4. **Constant latency.** About 31 ms at 44.1 to 192 kHz (1504 samples at 48 kHz). It never changes with any
+   control, and bypass is latency-compensated.
+
+## Quick start
+
+1. Put GOBO on the **mic track**.
+2. Send the **bleed source** (beat, click, other mic) to GOBO's **sidechain**, unprocessed and exactly as
+   played. Pre-fader or post-fader both work.
+3. Press play. In **Track** mode (the default) GOBO learns continuously and keeps improving while the
+   performer is present. Use **Learn → Hold** only when you want to freeze a path, for example a static room
+   with very sparse material.
+
+| DAW | Sidechain routing |
+|---|---|
+| Reaper | Track channels 3/4 → GOBO's sidechain pins |
+| Ableton Live | *Sidechain* dropdown in the device header |
+| FL Studio | Route the bleed track to the mixer insert's sidechain |
+| Bitwig | Sidechain selector in the device |
+| Cubase / Nuendo | Activate side-chain, then route the bleed track to it |
+| Logic (AU) | Sidechain menu in the plugin header |
+| Standalone | Device inputs 1–2 = mic, 3–4 = reference |
+
+If the DAW recorded the take with a **record-offset error** (the bleed is hundreds of ms away from the
+reference), press **Find offset**. A GCC-PHAT search covers −10 ms to +500 ms and sets *Ref Offset* or
+*Lookahead* for you.
+
+## Controls
+
+| Group | Control | What it does |
+|---|---|---|
+| Remove | **Reduction** | How far the modelled bleed is turned down. *Full* is complete subtraction; partial values are exact linear rebalancing. |
+| | **Residual** | Strength of the residual suppressor (0 % = strictly linear). |
+| | **Floor** | Maximum attenuation of the residual stage. It never removes more than *Reduction* asks for. |
+| Model | **Adapt** | *Track* (continuous), *Learn* (fast learning, locks into *Hold* at the convergence plateau), *Hold* (frozen path, exact recall). |
+| | **Speed** | Tracking speed (20 s to 0.2 s). Raise it for moving performers. |
+| | **Path length** | How much of the room's response is modelled (10 to 250 ms). |
+| | **Lookahead** | Lets the model reach bleed that arrives *before* the reference (0/1/3/10 ms). Latency does not change. |
+| | **Ref Offset** | Extra reference delay for record-offset errors (0 to 500 ms); usually set by *Find offset*. |
+| | **Reference** | *Auto* (mono-sum, promoted to dual when the stereo reference is decorrelated), *Mono sum*, *Dual*. |
+| | **Source** | *Playback* (electrical reference) or *Close mic* (acoustic cross-bleed: adds causality and proximity constraints). |
+| | **Proximity** | Close mic only: the maximum per-band path gain. |
+| | **Focus** | Cancel only part of the spectrum (for example a click above 400 Hz). |
+| | **Ref gate** | Adaptation pauses when the reference is below this level. |
+| Output | **Listen** | *Output*, *Removed* (exact delta), *Model* (what GOBO thinks the bleed is), *Input* (level-matched, for a fair A/B). |
+| | **Mix / Output** | Latency-aligned dry/wet and output trim. |
+
+At **Reduction 0 dB** GOBO becomes a measurement tool: the output nulls with the input while it keeps
+showing the path, delay, polarity and RT60.
+
+## Measured results (honest numbers)
+
+All numbers come from the automated suite (`GoboTests`) and the render harness (`GoboRender`). Both use
+deterministic synthetic signals and known acoustic paths, at 48 kHz with 512-sample blocks.
+
+**Render harness, Track mode**, measured after the first half of each take:
+
+| Scenario | Vocal SDR in → out | Bleed removed | Path readout | CPU (one core) |
+|---|---|---|---|---|
+| Beat over monitors (stereo beat, room RT60 0.35 s, vocal −3 dB re bleed) | −3.1 → 16.4 dB | 19.5 dB | 4.13 ms (true 4.10), RT60 0.36 s | 1.8 % |
+| Headphone click (vocal 20 dB above the bleed) | 20.2 → 30.7 dB | 10.5 dB | 0.40 ms (true 0.40) | 0.7 % |
+| Podcast crosstalk (Close-mic mode) | 13.4 → 27.9 dB | 14.5 dB | 2.60 ms (true 2.60) | 0.9 % |
+| 187 ms DAW record offset | −6.1 → 14.4 dB | 20.4 dB | 190.0 ms (true 190.0) | 1.2 % |
+
+**Selected test-suite results** (each one is an asserted pass/fail gate):
+
+- Pink-noise reference: ERLE 51 dB after 1 s and 61 dB at steady state; path misalignment −65 dB.
+- Path readout: delay within 0.001 ms and correct polarity for 0.5–40 ms paths; RT60 within 2 %.
+- Partial reduction: −6 / −12 / −24 dB reproduced to ±0.01 dB.
+- Late reference (2 ms) with 3 ms lookahead: 73 dB. Record offsets of 37 / 187 / 480 / −6 ms found within
+  0.02 ms; 69–116 dB removed after *Apply*.
+- Long room (RT60 0.35 s, 120 ms model): 19 dB linear, 26 dB with the residual stage. With the residual
+  stage at 60 %, the vocal's band levels move by only 0.27 dB on average (0.32 dB for rap locked to the 16th
+  grid).
+- Overdriven monitor (tanh soft-clip): 17.6 dB linear, 20.9 dB with the residual stage.
+- Adversarial references (copy or inverse of the target, +20 dB unrelated noise, switching sources): never
+  louder than the input by more than 0.5 dB in any 200 ms window.
+- Bit-identical output for host block sizes 1 to 4096 and random sizes; zero heap allocations on the audio
+  thread; bit-identical session recall in Hold.
+- CPU: 1.3 % of one core with default settings; 6.4 % in the worst case (stereo, dual, 250 ms).
+
+**Where it is weaker, stated plainly:**
+
+- **Sparse or tonal references converge more slowly than noise-like ones.** On a deliberately sparse
+  synthetic beat (sustained pad, bass, isolated kicks), the linear stage reaches about 17–24 dB, while the
+  offline least-squares optimum for the same excitation is about 28–35 dB. The diagonal Kalman approximation
+  learns slowly in directions the music barely excites. Dense real-world mixes behave closer to the
+  noise-like case.
+- **Moving performers.** A singer moving fast (0.2 ms/s, about 7 cm/s) is tracked to about 15 dB median at
+  Speed 100 %, and to about 10 dB at the default Speed.
+- **A short Learn → Hold pass is not better than Track on music.** Learning keeps improving for tens of
+  seconds, so Track is the default.
+- **Acoustic cross-bleed** (hi-hat in a snare mic) is a second-tier use. Expect partial reduction, especially
+  above about 5 kHz where the coherence between mics is low.
+
+## Building
+
+```bash
+cmake -S Gobo -B Gobo/build -DCMAKE_BUILD_TYPE=Release      # fetches JUCE 8.0.10
+cmake --build Gobo/build --config Release --target Gobo_VST3 Gobo_Standalone
+```
+
+Pass `-DJUCE_DIR=/path/to/JUCE` to use a local JUCE checkout instead. Artefacts are written to
+`Gobo/build/Gobo_artefacts/Release/` (VST3, Standalone, and AU on macOS).
+
+## Testing
+
+```bash
+cmake --build Gobo/build --config Release --target GoboTests GoboHostValidator GoboRender
+Gobo/build/GoboTests_artefacts/Release/GoboTests            # measured DSP + processor + GUI checks (xvfb-run on Linux)
+Gobo/build/GoboHostValidator_artefacts/Release/GoboHostValidator Gobo/build/Gobo_artefacts/Release/VST3/GOBO.vst3
+Gobo/build/GoboRender_artefacts/Release/GoboRender --out demo   # golden scenarios -> WAV + metrics.json
+```
+
+- **GoboTests** drives the real `AudioProcessor`. Its checks cover convergence, identification, double
+  talk, partial reduction, late references, path readout, block-size and sample-rate invariance, the
+  never-worse guarantees, the soak test, real-time safety (an allocation counter), state recall, CPU,
+  nonlinear speakers, moving performers, Auto reference mode, the offset finder, the delta/mix identities
+  and GUI rendering time.
+- **GoboHostValidator** loads the built VST3 the way a DAW does. It checks every sample rate × block size
+  combination, random block sizes, parameter fuzzing with concurrent automation, state round trip, bypass
+  latency, sidechain layouts, the realtime factor and the editor.
+- CI (`.github/workflows/gobo.yml`) builds on Linux, Windows and macOS, runs both, and runs **pluginval at
+  strictness 10**.
+
+## Source layout
+
+```
+Gobo/Source/dsp/BleedCanceller.h   partitioned frequency-domain Kalman canceller
+Gobo/Source/dsp/GoboEngine.h       complete signal path, guards, residual stage, telemetry
+Gobo/Source/dsp/RealFFT.h          half-size complex real FFT (~4x faster than JUCE's fallback)
+Gobo/Source/dsp/OffsetFinder.h     GCC-PHAT record-offset finder
+Gobo/Source/dsp/PathAnalysis.h     delay / distance / polarity / RT60 readout
+Gobo/Source/ui/                    vector UI: path, spectrum, timeline, model panel, controls
+Gobo/Tests/                        GoboTests, HostValidator, synthetic signals
+Gobo/Tools/                        GoboRender harness, fast syntax checker
+```
+
+## License
+
+MIT. See [LICENSE](../LICENSE).

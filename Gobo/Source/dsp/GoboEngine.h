@@ -195,8 +195,9 @@ public:
             specM[(size_t) c].assign ((size_t) N * 2, 0.0f);
             specY[(size_t) c].assign ((size_t) N * 2, 0.0f);
         }
-        rawMic.assign ((size_t) maxBlock, 0.0f);
-        rawRef.assign ((size_t) maxBlock, 0.0f);
+        // process() works in chunks of at most one hop, so per-chunk buffers never need more
+        rawMic.assign ((size_t) B, 0.0f);
+        rawRef.assign ((size_t) B, 0.0f);
         binAlpha.assign ((size_t) K, 1.0f);
         binScratch.assign ((size_t) K, 0.0f);
         specScratchM.assign ((size_t) K, 0.0f);
@@ -205,8 +206,8 @@ public:
         cancMask.assign ((size_t) Kc, 1.0f);
         muScale.assign ((size_t) Kc, 1.0f);
 
-        micDelayCap = juce::nextPowerOfTwo (maxLookahead + maxBlock + 1);
-        keyDelayCap = juce::nextPowerOfTwo (maxRefDelay + maxBlock + 1);
+        micDelayCap = juce::nextPowerOfTwo (maxLookahead + B + 1);
+        keyDelayCap = juce::nextPowerOfTwo (maxRefDelay + B + 1);
         for (auto& d : micDelay) d.assign ((size_t) micDelayCap, 0.0f);
         for (auto& d : keyDelay) d.assign ((size_t) keyDelayCap, 0.0f);
 
@@ -730,6 +731,10 @@ private:
                 shiftFilter (c, f, realignDelta);
             if (--realignRemaining == 0)
             {
+                // a large shift moves (part of) the path out of the window: re-open the
+                // uncertainty so the model re-settles quickly around its new alignment
+                if (std::abs (realignDelta) > B)
+                    canceller.reopenUncertainty();
                 realignDelta = 0;
                 modelEpoch.fetch_add (1);
             }

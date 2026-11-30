@@ -1,0 +1,73 @@
+name: GOBO
+
+on:
+  push:
+    paths: [ "Gobo/**", ".github/workflows/gobo.yml" ]
+  pull_request:
+    paths: [ "Gobo/**", ".github/workflows/gobo.yml" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, windows-2022, macos-14 ]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev \
+            libxcomposite-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev xvfb ninja-build
+
+      - name: Configure
+        run: cmake -S Gobo -B Gobo/build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build Gobo/build --config Release --parallel --target Gobo_VST3 Gobo_Standalone GoboTests GoboHostValidator GoboRender
+
+      - name: Measured test suite (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a Gobo/build/GoboTests_artefacts/Release/GoboTests
+
+      - name: Measured test suite
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          exe=Gobo/build/GoboTests_artefacts/Release/GoboTests
+          [ -f "$exe.exe" ] && exe="$exe.exe"
+          "$exe" --quick
+
+      - name: Host validation (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a Gobo/build/GoboHostValidator_artefacts/Release/GoboHostValidator Gobo/build/Gobo_artefacts/Release/VST3/GOBO.vst3
+
+      - name: pluginval strictness 10 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          curl -sSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Linux.zip
+          unzip -q pluginval.zip
+          chmod +x pluginval
+          xvfb-run -a ./pluginval --strictness-level 10 --validate-in-process --output-dir pluginval-logs \
+            Gobo/build/Gobo_artefacts/Release/VST3/GOBO.vst3
+
+      - name: Render demo scenarios (Linux)
+        if: runner.os == 'Linux'
+        run: Gobo/build/GoboRender_artefacts/Release/GoboRender --out gobo-demo
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GOBO-${{ matrix.os }}
+          path: |
+            Gobo/build/Gobo_artefacts/Release/VST3
+            Gobo/build/Gobo_artefacts/Release/Standalone
+            Gobo/build/Gobo_artefacts/Release/AU
+            gobo-demo
+            pluginval-logs
+          if-no-files-found: ignore

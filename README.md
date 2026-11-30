@@ -81,6 +81,15 @@ Copy the `AudioQ.vst3` folder to your VST3 directory:
 - `AudioTransportSource` for playback with resampling
 - Thread-safe buffer access with `CriticalSection`; safety flag is atomic
 
+## Also in this repository: GOBO
+
+[**GOBO**](Gobo/README.md) is a separate plugin: a real-time, reference-based **bleed canceller**. Send the
+sound that is bleeding into a mic (the beat on the monitors, a headphone click, the other podcast mic) to
+its sidechain. It learns the acoustic path with a frequency-domain Kalman filter and subtracts the bleed in
+phase, live in the DAW, and shows the learned path (delay, distance, polarity, RT60) and the dB actually
+removed. VST3 / AU / Standalone, with a measured test suite, a VST3 host validator and CI with pluginval.
+See [Gobo/README.md](Gobo/README.md).
+
 ## Author
 
 **Igor Szuniewicz**

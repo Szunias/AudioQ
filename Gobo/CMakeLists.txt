@@ -112,6 +112,14 @@ if(GOBO_BUILD_TESTS)
 
     add_dependencies(GoboHostValidator Gobo_VST3)
 
+    juce_add_console_app(GoboRender PRODUCT_NAME "gobo_render")
+    target_sources(GoboRender PRIVATE Tools/gobo_render.cpp ${GOBO_SOURCES})
+    target_include_directories(GoboRender PRIVATE Source Tests)
+    target_compile_definitions(GoboRender PRIVATE ${GOBO_DEFINITIONS} JUCE_MODAL_LOOPS_PERMITTED=1)
+    target_link_libraries(GoboRender
+        PRIVATE ${GOBO_MODULES}
+        PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+
     add_test(NAME engine COMMAND GoboTests)
     add_test(NAME host_validation
              COMMAND GoboHostValidator "$<TARGET_FILE_DIR:Gobo_VST3>/../../../GOBO.vst3" --no-gui)

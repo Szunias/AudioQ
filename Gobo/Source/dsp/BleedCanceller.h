@@ -397,7 +397,7 @@ private:
         {
             case Topology::monoSum: return 2;
             case Topology::dual:    return f;
-            default:                return 0;
+            case Topology::monoSc:  return 0;
         }
     }
 
@@ -592,7 +592,7 @@ private:
                 const float* ei = Eim.data();
                 const float* st = stepScale.data();
                 float* bp = binPow.data();
-                float pe = 0.0f;
+                float partE = 0.0f;
                 for (int k = 0; k < K; ++k)
                 {
                     const float mu = st[k] * pp[k];
@@ -607,11 +607,11 @@ private:
 
                     const float w2 = nr * nr + ni * ni;
                     bp[k] += w2;
-                    pe += w2;
+                    partE += w2;
                     const float pk = a2 * (1.0f - 0.5f * mu * xp[k]) * pp[k] + qn * (w2 + s.deltaFloor);
                     pp[k] = pk < 1.0e-12f ? 1.0e-12f : (pk > 1.0e2f ? 1.0e2f : pk);
                 }
-                dg.partEnergy[(size_t) p] += pe;
+                dg.partEnergy[(size_t) p] += partE;
             }
 
             // gradient constraint, round-robin
