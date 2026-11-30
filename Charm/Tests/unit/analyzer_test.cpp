@@ -999,6 +999,14 @@ int main (int argc, char** argv)
         const bool safeMel = sm.flavour == A::kTapeEcho && sm.magic >= 0.25f && sm.magic <= 0.3f && std::strstr (sm.reason, "safe starting point") != nullptr;
         testkit::check (safe && safeMel, "unsure -> safe start (Wide, or Tape Echo for a melodic guess on a beat)", "%s %.2f, %s %.2f",
                         A::flavourName (su.flavour), su.magic, A::flavourName (sm.flavour), sm.magic);
+        // round 3: the unsure reason names what it sounds most like (guitar / keys / drums), but never a bass or vocal
+        // guess - the risky ones on dense material
+        Analyzer::Report unsureBass = unsure;
+        unsureBass.bestGuess = A::kBass;
+        const auto sub = charm::suggest (unsureBass);
+        testkit::check (std::strstr (su.reason, "drums") != nullptr && std::strstr (sm.reason, "guitar") != nullptr && std::strstr (sub.reason, "bass") == nullptr
+                            && std::strstr (sub.reason, "safe starting point") != nullptr && sub.magic <= 0.3f,
+                        "unsure reasons name the best guess, except a bass / vocal one", "\"%s\"", sm.reason);
         Analyzer::Report sure = rep[A::kDrums];
         sure.classConfidence = A::kSureEnough;
         testkit::check (charm::suggest (sure).flavour == sug[A::kDrums].flavour, "at kSureEnough the class suggestion applies", "%s",

@@ -76,14 +76,27 @@
                                       vs broadband (drums, mixes)
                    balance swing      p90 - p10 over frames of the above / below 250 Hz balance (dB):
                                       spectral change over time (kick vs snare vs hats)
+      timing     which register an event starts in - what a loud bass or a limiter cannot hide (round 3):
+                   presence bursts    2.4..5 kHz band >= 6 dB above its own minimum of the previous 80 ms (not
+                                      re the total energy: a hat 40 dB under a bass still counts), flatness >= 0.2,
+                                      >= -50 dB re the frame, >= 50 ms apart, per second
+                   top-only           those with no rise in the bands below 1.2 kHz (flux < 0.12): hats, shakers,
+                                      cymbals, sibilants. A bass's pick or slap, a hammer or a strum always starts
+                                      its note in the fundamental region too
+                   mid-only onsets    peaks of the 300 Hz..2.4 kHz flux with no rise below 250 Hz, per second: a
+                                      note, chord or syllable that starts above the bass register
 
     Classifier (see classify()): nearest prototype in a 17-D normalised feature space with per-class
-    tolerances (a hand-specified diagonal Gaussian per class), then explicit, explainable rules:
+    tolerances (a hand-specified diagonal Gaussian per class, plus a percussive-keys and a lead-line prototype
+    for playing styles the class prototypes cannot describe), then explicit, explainable rules:
       - layering: a source-like excerpt with something that source cannot produce is that source in a mix
         (a voice or a guitar over sub-bass, a bass under a top that moves on its own or is not periodic at
         the bass's pitch); the matching share moves to "full mix" (or drums / bass when they explain it);
       - dense broadband material (wide spectral extent with independent or noise-like activity above
         1.2 kHz) is never reported as bass or vocal, and a bass has most of its energy below 250 Hz;
+      - timing (round 3): hits up top that start nothing below 1.2 kHz are percussion (so not a bass, keys or
+        guitar on their own), notes that start above the bass register while nothing starts below it are another
+        instrument over the bass, a bass plays one note at a time, and a voice never starts a note instantly;
       - material unlike every prototype keeps an "unknown" share, and when no class reaches kSureEnough
         (ambiguous or atypical material) the report falls back to "full mix" (the gentlest suggestion)
         with classConfidence below kSureEnough, so suggest() picks a safe start.
@@ -120,9 +133,10 @@ public:
         float coherenceFrames = 0;       ///< share of pitch frames in which both bands carry energy (where upperCoherence is measured)
         float subBassDb = -60;           ///< 30..60 Hz share of the frame energy (dB) exceeded in 20 % of the frames
         float upperShareDb = -60;        ///< 1.2..4.5 kHz share of the total energy (dB)
-        float presenceTransientsPerSecond = 0;  ///< bursts in the 2.4..5 kHz band re its own recent floor, per second
+        // timing descriptors: which register an event starts in (see the header comment)
+        float presenceTransientsPerSecond = 0;  ///< bursts in the 2.4..5 kHz band re that band's own recent floor, per second
         float topOnlyTransientsPerSecond = 0;   ///< those with no rise below 1.2 kHz (hats, shakers, cymbals, sibilants)
-        float midOnlyOnsetsPerSecond = 0;  ///< 300 Hz..2.4 kHz onsets with no rise below 250 Hz, per second
+        float midOnlyOnsetsPerSecond = 0;       ///< 300 Hz..2.4 kHz onsets with no rise below 250 Hz (notes above the bass register)
     };
 
     struct Report
@@ -389,13 +403,16 @@ public:
         const int kFlat1 = std::min (kN / 2, (int) std::lround (std::min (5000.0, 0.45 * fa) / binHz));
         const int kUp0 = (int) std::lround (1200.0 / binHz);   // upper band 1.2 kHz .. kFlat1
         const int kPr0 = (int) std::lround (2400.0 / binHz);   // presence band 2.4 kHz .. kFlat1
-        const int kLm1 = (int) std::lround (1200.0 / binHz);   // low-mid flux: the bands below 1.2 kHz
-        int numLmBands = 0;
-        const int kMid0 = (int) std::lround (300.0 / binHz);   // mid flux: 300 Hz .. 2.4 kHz
-        int numLoBands = 0, numMidBands = 0;
-        for (int bnd = 0; bnd < numBands; ++bnd) numLmBands += bandEdges[(size_t) bnd + 1] <= kLm1 ? 1 : 0;
-        for (int bnd = 0; bnd < numBands; ++bnd) numLoBands += bandEdges[(size_t) bnd + 1] <= kLow ? 1 : 0;
-        for (int bnd = 0; bnd < numBands; ++bnd) numMidBands += (bandEdges[(size_t) bnd] >= kMid0 && bandEdges[(size_t) bnd + 1] <= kPr0) ? 1 : 0;
+        // register fluxes for the timing descriptors (quarter-octave bands wholly inside each register): low (< 250 Hz),
+        // low-mid (< 1.2 kHz) and mid (300 Hz .. 2.4 kHz)
+        const int kLm1 = (int) std::lround (1200.0 / binHz), kMid0 = (int) std::lround (300.0 / binHz);
+        int numLoBands = 0, numLmBands = 0, numMidBands = 0;
+        for (int bnd = 0; bnd < numBands; ++bnd)
+        {
+            numLoBands += bandEdges[(size_t) bnd + 1] <= kLow ? 1 : 0;
+            numLmBands += bandEdges[(size_t) bnd + 1] <= kLm1 ? 1 : 0;
+            numMidBands += (bandEdges[(size_t) bnd] >= kMid0 && bandEdges[(size_t) bnd + 1] <= kPr0) ? 1 : 0;
+        }
         double wsum2 = 0;
         for (int i = 0; i < kN; ++i) wsum2 += (double) win[(size_t) i] * win[(size_t) i];
         const double eRef = 0.5 * kN * meanSq * wsum2;                 // expected one-sided frame energy
@@ -439,6 +456,7 @@ public:
                 frameUp[(size_t) t] = (float) ue;
                 upE += ue;
                 frameUpFlat[(size_t) t] = (float) std::min (1.0, std::exp (ul / nu) / (ue / nu + fl));
+                // presence band 2.4 .. ~5 kHz, the same way (the timing descriptors' percussion detector)
                 double pe = 0, pl = 0;
                 for (int k = kPr0; k <= kFlat1; ++k) pe += power[(size_t) k];
                 const int np = kFlat1 - kPr0 + 1;
@@ -530,8 +548,9 @@ public:
         }
         r.onsetsPerSecond = (float) (numOnsets / std::max (0.25, len / fa));   // per second of the trimmed excerpt
         {
-            // mid-only onsets: peaks of the 300 Hz .. 2.4 kHz flux (+-3 frames, above its +-200 ms mean + delta,
-            // >= 50 ms apart) with no rise below 250 Hz: a note, chord or syllable that starts above the bass register
+            // mid-only onsets: peaks of the 300 Hz .. 2.4 kHz flux (+-3 frames, above its +-200 ms mean + delta and at
+            // least 3x that mean, >= 50 ms apart) with no rise below 250 Hz: a note, chord or syllable that starts above
+            // the bass register. The 3x keeps out the ongoing motion of one sustained note (detuned saws beating, a slide)
             const int half = std::max (1, (int) std::lround (0.2 * frameRate));
             const int minGap = (int) std::lround (0.05 * frameRate);
             double run = 0; int lo = 0, hi = -1, last = -1000, nMid = 0;
@@ -540,7 +559,8 @@ public:
                 while (hi < std::min (F - 1, t + half)) run += frameMidFlux[(size_t) ++hi];
                 while (lo < t - half) run -= frameMidFlux[(size_t) lo++];
                 const float v = frameMidFlux[(size_t) t];
-                bool pk = v > kOnsetDelta && v > run / (hi - lo + 1) + kOnsetDelta && t - last >= minGap;
+                const double mean = run / (hi - lo + 1);
+                bool pk = v > kOnsetDelta && v > mean + kOnsetDelta && v > 3.0 * mean && t - last >= minGap;   // sudden, not ongoing motion
                 for (int j = 1; j <= 3 && pk; ++j)
                 {
                     if (t - j >= 0 && frameMidFlux[(size_t) (t - j)] > v) pk = false;
@@ -1036,9 +1056,6 @@ private:
                 ++tr; lastT = t;
                 float lm = 0;
                 for (int j = std::max (0, t - 1); j <= std::min (F - 1, t + 1); ++j) lm = std::max (lm, frameLmFlux[(size_t) j]);
-#ifdef CHARM_ANALYZER_DEBUG
-                std::printf ("      LM t=%4d lmFlux %.3f prFlat %.2f pr/frame %.1f dB\n", t, lm, framePrFlat[(size_t) t], 10 * std::log10 (u / frameE[(size_t) t]));
-#endif
                 if (lm < 0.12f) ++topOnly;
             }
             ft.presenceTransientsPerSecond = (float) (tr / std::max (0.25, len / fa));
@@ -1135,10 +1152,16 @@ inline void Analyzer::classify (Report& r) const noexcept
     //   drums   noise-like top, bursts, wide extent, large balance swing, independent low / top
     //   mix     polyphonic top (~0.6) not periodic at the low band's pitch, wide extent; dense or sparse
     //           (breaks, dub, acoustic: a wide range of dynamics, balance swing and comodulation)
-    // Each squared z-score is capped at 3^2 so a single odd feature cannot veto a class. The keys/pad
-    // prototype describes sustained keys and pads; percussive keys (piano, plucked synths) usually land
-    // in "guitar". Provenance: the first ten columns come from the original classifier (set on the unit
-    // test's synth:: material); the shape columns and the widened drums / mix / bass tolerances were set
+    // Each squared z-score is capped at 3^2 so a single odd feature cannot veto a class. Two classes have a
+    // second prototype for a playing style the first cannot describe (round 3): "piano" (percussive keys -
+    // piano, Rhodes, e-piano: instant attack, high crest, chords rather than a busy line, no noise) speaks for
+    // keys / pad, whose first prototype describes sustained keys and pads, when the bass register carries energy
+    // (a left hand), else for guitar (a clean picked guitar has the same envelope); "lead" (a monophonic line above the
+    // bass register with an instant attack and bends / vibrato) speaks half for guitar and half for keys, because
+    // nothing here tells a driven guitar lead from a saw or PWM synth lead reliably - such a line comes out unsure
+    // (full mix, best guess guitar or keys) unless other evidence decides. Their defining properties are not
+    // capped (see the loop). A class's likelihood is that of its best prototype. Provenance: the first ten
+    // columns come from the original classifier (set on the unit test's synth:: material); the shape columns and the widened drums / mix / bass tolerances were set
     // from the physics above and checked on CharmSignals.h material and on an independent generator family
     // (analyzer_heldout_test.cpp). Round 2 (after an independent verifier's corpus showed stem-forward mixes
     // called "vocal" / "bass" and sparse reggae mixes called "drums"; its summary was in view, so that corpus
@@ -1146,6 +1169,9 @@ inline void Analyzer::classify (Report& r) const noexcept
     // comodulation widened (a sparse mix - breaks, dub, acoustic - has the dynamics of a drum loop and bands
     // that move independently); guitar crest widened (a high-gain guitar has a 5..9 dB crest, a clean pluck
     // 12..18). The layering rules in 2) are the main fix; these columns only stop the prototypes fighting them.
+    // Round 3 (after the round-2 verifier's summary: kit + loud bass, piano left hands and a dub mix called "bass", a
+    // driven blues lead called "vocal"): the piano and lead prototypes, written from the physics above in round
+    // numbers and checked on the r3:: family of analyzer_heldout_test.cpp, which was written for this round.
     //
     //               noisy  bright  low<250 onsets regular pitch  wobble dynamics attack crest  upHarm topNz  comod  extent motion bursts cohere
     static constexpr int kNumProtos = 8;
@@ -1169,8 +1195,8 @@ inline void Analyzer::classify (Report& r) const noexcept
         /* piano  */ { 0.08f, 0.15f, 0.18f, 0.15f, 0.25f, 0.12f, 0.10f, 0.30f, 0.15f, 0.18f,  0.10f, 0.08f, 0.20f, 0.20f, 0.30f, 0.10f, 0.20f },
         /* lead   */ { 0.08f, 0.15f, 0.08f, 0.18f, 0.25f, 0.06f, 0.30f, 0.50f, 0.15f, 0.30f,  0.05f, 0.08f, 0.30f, 0.15f, 0.50f, 0.10f, 0.12f },
     };
-    // which class each prototype speaks for: the percussive-keys prototype is keys; a monophonic lead line with an
-    // instant attack is a guitar or a synth (nothing above tells them apart reliably), so it speaks half for each
+    // which class each prototype speaks for: the percussive-keys prototype is keys (or guitar, see below); a monophonic
+    // lead line with an instant attack is a guitar or a synth (nothing above tells them apart reliably): half each
     static const float protoShare[kNumProtos][kNumClasses] = {
         { 1, 0, 0, 0, 0, 0 }, { 0, 1, 0, 0, 0, 0 }, { 0, 0, 1, 0, 0, 0 }, { 0, 0, 0, 1, 0, 0 },
         { 0, 0, 0, 0, 1, 0 }, { 0, 0, 0, 0, 0, 1 }, { 0, 0, 0, 1, 0, 0 }, { 0, 0, 0, 0.5f, 0.5f, 0 },
@@ -1179,7 +1205,9 @@ inline void Analyzer::classify (Report& r) const noexcept
     // features restate parts of the spectral ones), so T is wider than the original T = 2. With the round-2
     // rules, 3.2 is still the sharpest value with no unacceptable answer at or above kSureEnough on the held-out
     // test (T = 2.8 and 2.4 give one each); a larger T only adds unsure fallbacks on its 400-item --stress sweep
-    // (T = 3.6: 16, T = 4.0: 17, against 14 at 3.2). Clear cases still come out above 0.9.
+    // (T = 3.6: 16, T = 4.0: 17, against 14 at 3.2). Clear cases still come out above 0.9. Round 3 kept T: with
+    // its prototypes and rules the --stress sweep gives 19 unsure fallbacks and the scored held-out items no
+    // unacceptable answer at or above kSureEnough (its reliability bins stay above their own confidence).
     static constexpr float kTemperature = 3.2f, kCap = 9.0f;
 
     float v[kNumFeatures];
@@ -1197,28 +1225,26 @@ inline void Analyzer::classify (Report& r) const noexcept
         // defining properties of the two playing-style prototypes are not capped: a lead line is above the bass
         // register and starts its notes at once (pluck, pick or synth envelope), percussive keys start at once
         auto over = [] (float x, float lim, float tol) { return x > lim ? ((x - lim) / tol) * ((x - lim) / tol) : 0.0f; };
-        if (c == 7) s += over (v[2], 0.25f, 0.08f) + over (0.55f - v[8], 0.0f, 0.10f);
+        if (c == 7) s += over (v[2], 0.25f, 0.08f) + over (0.55f - v[8], 0.0f, 0.05f);
         if (c == 6) s += over (0.50f - v[8], 0.0f, 0.10f) + over (v[3], 0.375f, 0.10f);   // ... and play chords, not a busy line (> 3 onsets / s)
         d2[c] = s;
         best = std::min (best, s);
     }
-#ifdef CHARM_ANALYZER_DEBUG
-    std::printf ("      D2:");
-    for (int j = 0; j < kNumProtos; ++j) std::printf (" %.1f", d2[j]);
-    std::printf ("\n      Z:");
-    for (int j : { 2, 4, 6, 7 })
-    {
-        std::printf (" [%d]", j);
-        for (int f2 = 0; f2 < kNumFeatures; ++f2) { const float z = (v[f2] - mu[j][f2]) / sd[j][f2]; std::printf (" %.1f", std::min (z * z, kCap)); }
-    }
-    std::printf ("\n");
-#endif
+    // The percussive-keys prototype speaks for keys only when there is energy down in the bass register (a piano's
+    // or a Rhodes's left hand: 25 .. 35 % of the energy below 250 Hz or more); without it the same envelope and
+    // harmonicity are as much a clean picked or strummed guitar's, and a piano called "guitar" is the gentler error.
+    const float keysLow = clampf ((v[2] - 0.20f) / 0.15f, 0.0f, 1.0f);
+    float share[kNumProtos][kNumClasses];
+    for (int j = 0; j < kNumProtos; ++j)
+        for (int c = 0; c < kNumClasses; ++c) share[j][c] = protoShare[j][c];
+    share[6][kKeysPad] = keysLow; share[6][kGuitar] = 1.0f - keysLow;
     float p[kNumClasses] = {};
     for (int j = 0; j < kNumProtos; ++j)
     {
         const float lj = std::exp (-0.5f * (d2[j] - best) / kTemperature);
-        for (int c = 0; c < kNumClasses; ++c) p[c] = std::max (p[c], protoShare[j][c] * lj);
+        for (int c = 0; c < kNumClasses; ++c) p[c] = std::max (p[c], share[j][c] * lj);
     }
+    const float pianoLike = keysLow * std::exp (-0.5f * (d2[6] - best) / kTemperature);   // the percussive-keys share of p[kKeysPad]
     r.atypicality = best / (float) kNumFeatures;
 
     // An implicit "unlike any known source" outcome at a mean squared z-score of 2.6 keeps its share of the
@@ -1260,6 +1286,26 @@ inline void Analyzer::classify (Report& r) const noexcept
     //      bass           less than 25 .. 13 % of the energy below 250 Hz (a lead or a guitar, not a bass)
     //      vocal          a crest factor below 6.5 .. 4 dB (a voice is pulse-like and syllabic: >= 9 dB on all the
     //                     test material; a clipped guitar lead has ~3 dB, a saw lead ~5.5 dB)
+    //    Round 3 adds rules from the timing of onsets in different registers - what a loud bass cannot mask - and from
+    //    the attack:
+    //      bass, keys     percussion up top: presence-band bursts with no rise below 1.2 kHz (top-only transients
+    //                     >= 0.3 .. 0.8 /s: hats, shakers, cymbals - a bass's pick or slap or a piano's hammer always
+    //                     excites the fundamental region too), or a noise-like top (upper flatness 0.28 .. 0.40) that
+    //                     keeps bursting (presence transients >= 1 .. 2 /s, so not stationary hiss). Bass -> drums (noise-like
+    //                     top) or mix; keys -> mix. Solo basses and keys here: <= 0.25 top-only transients /s, kits with any
+    //                     bass 0.75 .. 4 /s except where every hat lands on a bass note. Not for guitars: saturation flattens
+    //                     a driven guitar's body, so its pick attacks are top-only bursts.
+    //      bass           notes that start above the bass register while nothing starts below 250 Hz (mid-only onsets
+    //                     >= 0.3 .. 0.9 /s: a piano's right hand, a guitar, a voice; solo basses <= 0.25, and the 3x-the-local-
+    //                     mean condition keeps a reese's beating saws or a slide out) -> mix;
+    //                     faint traces of a second source - a few top-only transients (0.15 .. 0.8 /s), a few mid-only
+    //                     onsets (0.15 .. 0.9 /s), a partly noisy top (0.12 .. 0.40) that bursts - only make the bass
+    //                     answer less certain (their share leaves the normalisation): weak evidence is doubt, not a new class
+    //      keys           strong sub-bass under a top that is not its harmonics moves only the pad-like share, and to
+    //                     mix (a pad over a sub-bass line); a piano's own left hand reaches 27 Hz and is exempt
+    //      vocal          an instant attack (attack steepness 0.55 .. 0.75; voices <= 0.45 on all the test material:
+    //                     the vocal folds take several periods to speak, consonants included; plucks, picks, hammers
+    //                     and synth envelopes 0.6 .. 0.9) rules the voice out - the driven blues lead of round 2
     //    a .. b denotes a linear ramp from no evidence at a to full evidence at b.
     const Features& f = r.features;
     auto ramp = [] (float x, float a, float b) { return clampf ((x - a) / (b - a), 0.0f, 1.0f); };
@@ -1287,21 +1333,30 @@ inline void Analyzer::classify (Report& r) const noexcept
     const float noiseTop = ramp (f.upperFlatness, 0.28f, 0.40f);
     const float kitTop = std::max (ramp (f.topOnlyTransientsPerSecond, 0.3f, 0.8f), noiseTop * ramp (f.presenceTransientsPerSecond, 1.0f, 2.0f));
     moveShare (kVocal, std::max (subBass, foreignLow), kFullMix, 1.0f, kFullMix);
-    moveShare (kGuitar, std::max (subBass, kitTop), kBass, oneSource * (1.0f - kitTop), kFullMix);
-    moveShare (kKeysPad, std::max (subBassStrong * (1.0f - oneSource), kitTop), kFullMix, 1.0f, kFullMix);
+    moveShare (kGuitar, subBass, kBass, oneSource, kFullMix);   // (not kitTop: a saturated guitar's pick attacks are top-only bursts)
+    {
+        // a pad over a separate sub-bass line is a mix; a piano's own left hand reaches 27 Hz, so the percussive-keys
+        // share is exempt from the sub-bass part of this rule
+        const float padPart = std::max (0.0f, p[kKeysPad] - pianoLike);
+        const float m = padPart * clampf (subBassStrong * (1.0f - oneSource), 0.0f, 1.0f);
+        p[kKeysPad] -= m; p[kFullMix] += m;
+        moveShare (kKeysPad, kitTop, kFullMix, 1.0f, kFullMix);
+    }
+    // for the bass, weak signs of a second source add up (a loud bass masks a quiet kit; several faint traces of it
+    // together are still evidence): a few top-only bursts, a few notes starting above the bass register, a top that
+    // is partly noise and keeps bursting
+    const float traces = 1.0f - (1.0f - ramp (f.topOnlyTransientsPerSecond, 0.15f, 0.8f)) * (1.0f - ramp (f.midOnlyOnsetsPerSecond, 0.15f, 0.9f))
+                              * (1.0f - ramp (f.upperFlatness, 0.12f, 0.40f) * ramp (f.presenceTransientsPerSecond, 1.0f, 2.5f));
     moveShare (kBass, std::max ({ independentTop, foreignTop, kitTop }), kDrums, std::max (noisyTop, noiseTop), kFullMix);
+    p[kBass] *= 1.0f - traces;   // faint traces only make the answer less certain: they are no evidence for another class
     // notes, chords or syllables that start above the bass register while nothing starts below 250 Hz: a piano's
     // right hand, a guitar, a voice over the bass - not a bass line, whose every note starts in its own register
     const float upperNotes = ramp (f.midOnlyOnsetsPerSecond, 0.3f, 0.9f);
     moveShare (kBass, upperNotes, kFullMix, 1.0f, kFullMix);
-    // a bass line plays one note at a time (pitch salience >= 0.75 for every bass here, distorted ones included);
-    // chords in the bass register are an organ (16' drawbar) or a low pad - or a bass under a pad: keys or mix
-    const float chords = ramp (0.78f - f.pitchSalience, 0.0f, 0.15f);
-    moveShare (kBass, chords, kKeysPad, 0.5f, kFullMix);
     p[kVocal] *= 1.0f - std::max ({ dense, ramp (6.5f - r.crestDb, 0.0f, 2.5f), ramp (f.attackSteepness, 0.55f, 0.75f) });
     p[kBass] *= 1.0f - std::max (dense, ramp (0.25f - f.lowRatio, 0.0f, 0.12f));
-    const float layered[kNumClasses] = { std::max (subBass, foreignLow), 0.0f, std::max ({ independentTop, foreignTop, kitTop, upperNotes, chords }), std::max (subBassStrong, kitTop),
-                                         std::max (subBass, kitTop), 0.0f };
+    const float layered[kNumClasses] = { std::max (subBass, foreignLow), 0.0f, std::max ({ independentTop, foreignTop, kitTop, traces, upperNotes }), std::max (subBassStrong, kitTop),
+                                         subBass, 0.0f };
 
     int bestC = kFullMix;
     for (int c = 0; c < kNumClasses; ++c)
@@ -1328,7 +1383,9 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
     //   full mix  Wide 0.20
     // Confidence decides how much of that to trust:
     //   unsure    (classConfidence < kSureEnough) a safe starting point: Wide 0.28, or Tape Echo 0.28 when the
-    //             best guess is a melodic source (vocal, guitar, keys) on a steady, confidently detected tempo
+    //             best guess is a melodic source (vocal, guitar, keys) on a steady, confidently detected tempo; the
+    //             reason says it is a safe start and names what it sounds most like (guitar / lead, keys / synth,
+    //             drums), never a bass or vocal guess (the risky ones on dense material)
     //   probable  (kSureEnough .. kFullySure) the class flavour, MAGIC blended from the safe 0.28 towards the class
     //             value as the confidence grows; evidence of other instruments under / over the source (layering)
     //             counts as half a step of doubt. Below the midpoint the reason starts with "Probably".
@@ -1353,17 +1410,25 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
     const float conf = clampf (r.classConfidence, 0.0f, 1.0f);
     if (! (conf >= kSureEnough))
     {
+        // The reason names what it sounds most like (so the user can judge the guess), never what it is. A bass or
+        // vocal guess gets the generic wording: those are the guesses the analyser is most often wrong about on
+        // dense material, and the suggestion does not depend on them.
         const int g = r.bestGuess;
         const bool melodic = g == kVocal || g == kGuitar || g == kKeysPad;
         if (melodic && steady && r.bpmConfidence >= 0.35f)
         {
             s.flavour = kTapeEcho;
-            s.reason = "It is hard to pin down a single source here, so this is a safe starting point: gentle Tape Echo repeats in time with the music. Turn MAGIC up to taste.";
+            s.reason = g == kGuitar  ? "It sounds most like a guitar or a lead line, but not clearly enough to be sure, so this is a safe starting point: gentle Tape Echo repeats in time with the music. Turn MAGIC up to taste."
+                     : g == kKeysPad ? "It sounds most like keys or a synth line, but not clearly enough to be sure, so this is a safe starting point: gentle Tape Echo repeats in time with the music. Turn MAGIC up to taste."
+                                     : "It is hard to pin down a single source here, so this is a safe starting point: gentle Tape Echo repeats in time with the music. Turn MAGIC up to taste.";
         }
         else
         {
             s.flavour = kWide;
-            s.reason = "It is hard to pin down a single source here, so this is a safe starting point: a gentle touch of Wide for space and polish. Turn MAGIC up to taste.";
+            s.reason = g == kGuitar  ? "It sounds most like a guitar or a lead line, but not clearly enough to be sure, so this is a safe starting point: a gentle touch of Wide for space and polish. Turn MAGIC up to taste."
+                     : g == kKeysPad ? "It sounds most like keys or a synth line, but not clearly enough to be sure, so this is a safe starting point: a gentle touch of Wide for space and polish. Turn MAGIC up to taste."
+                     : g == kDrums   ? "It sounds most like drums, but not clearly enough to be sure, so this is a safe starting point: a gentle touch of Wide for space and polish. Turn MAGIC up to taste."
+                                     : "It is hard to pin down a single source here, so this is a safe starting point: a gentle touch of Wide for space and polish. Turn MAGIC up to taste.";
         }
         s.magic = kSafeMagic;
         s.tone = clampf (-0.6f * std::log2 (std::max (r.brightness, 20.0f) / kTypical[kFullMix]), -0.7f, 0.7f);
