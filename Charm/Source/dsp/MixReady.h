@@ -123,6 +123,7 @@ public:
         duckDb = 0.0f;
         amountS = tgt.amount; envelopeS = tgt.envelope;
         counter = K;
+        snapNext = true;
     }
 
     /** Real-time safe setter; amount/envelope are smoothed, release acts on the followers directly. */
@@ -138,6 +139,12 @@ public:
     void process (float* wetL, float* wetR, const float* dryL, const float* dryR, int n) noexcept
     {
         if (! prepared || n <= 0) return;
+        if (snapNext)
+        {
+            // the first block after reset() starts from the current targets (never from an earlier session's)
+            amountS = tgt.amount; envelopeS = tgt.envelope;
+            snapNext = false;
+        }
         int i = 0;
         while (i < n)
         {
@@ -346,7 +353,7 @@ private:
     Params tgt;
     float sr = 48000.0f;
     int K = 32, counter = 32;
-    bool prepared = false;
+    bool prepared = false, snapNext = true;
 
     Split root, s400, s150, s2500, s6000;
     Ap apL2500, apL6000, apB2, apH150, apH400, apB3;

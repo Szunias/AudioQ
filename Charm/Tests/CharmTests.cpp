@@ -18,6 +18,7 @@
 #include "CharmSignals.h"
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <new>
 #include <typeinfo>
 
@@ -347,6 +348,17 @@ void p8Duck()
     report ("P8", "Mix-Ready pulls the wet down under the dry signal", red < -3.0, juce::String (red, 1) + " dB wet while the vocal sings");
 }
 
+/** CPU gates are specified for a quiet machine; shared CI runners set AUDIOQ_CPU_GATE_SCALE (1..4) for headroom. */
+double cpuGateScale()
+{
+    if (const char* e = std::getenv ("AUDIOQ_CPU_GATE_SCALE"))
+    {
+        const double v = std::atof (e);
+        if (v >= 1.0 && v <= 4.0) return v;
+    }
+    return 1.0;
+}
+
 void p9Cpu()
 {
     const double sr = 48000.0;
@@ -366,7 +378,8 @@ void p9Cpu()
         worst = std::max (worst, pct);
         detail << charm::flavourName (f) << " " << juce::String (pct, 2) << "%  ";
     }
-    report ("P9", "CPU < 5 % of one core at MAGIC 1 (every flavour)", worst < 5.0, detail);
+    if (cpuGateScale() > 1.0) detail << " (gate x" << juce::String (cpuGateScale(), 1) << " on a shared runner)";
+    report ("P9", "CPU < 5 % of one core at MAGIC 1 (every flavour)", worst < 5.0 * cpuGateScale(), detail);
 }
 
 void p10Alloc()
@@ -614,9 +627,429 @@ void p15Editor()
                     }
                     std::printf ("    paint %-16s %6.2f ms\n", typeid (*child).name(), (juce::Time::getMillisecondCounterHiRes() - c0) / 10.0);
                 }
-            report ("P15", "full editor repaint < 6 ms at 1x (software renderer)", avg < 6.0, juce::String (avg, 2) + " ms per frame");
+            report ("P15", "full editor repaint < 6 ms at 1x (software renderer)", avg < 6.0 * cpuGateScale(), juce::String (avg, 2) + " ms per frame");
         }
     }
+}
+
+//==============================================================================
+// P16: regressions for the confirmed findings of the adversarial review (one check per finding)
+Vec sine (double sr, double seconds, double hz, float amp)
+{
+    Vec v ((size_t) (sr * seconds));
+    for (size_t i = 0; i < v.size(); ++i) v[i] = amp * (float) std::sin (2.0 * juce::MathConstants<double>::pi * hz * (double) i / sr);
+    return v;
+}
+Vec slice (const Vec& v, size_t a, size_t b) { return Vec (v.begin() + (long) a, v.begin() + (long) std::min (b, v.size())); }
+
+/** Energy of the third difference (an HF / click detector) over [a, b). */
+double hfEnergyDb (const Vec& v, size_t a, size_t b)
+{
+    double e = 0;
+    for (size_t i = std::max<size_t> (a, 3); i < std::min (b, v.size()); ++i)
+    {
+        const double d = (double) v[i] - 3.0 * v[i - 1] + 3.0 * v[i - 2] - v[i - 3];
+        e += d * d;
+    }
+    return 10.0 * std::log10 (e + 1e-30);
+}
+
+void p16Review()
+{
+    const double sr = 48000.0;
+
+    // ---- NaN in a well-formed state / preset must never reach the DSP
+    {
+        Rig donor;
+        juce::MemoryBlock st;
+        donor.p->getStateInformation (st);
+        auto xml = juce::AudioProcessor::getXmlFromBinary (st.getData(), (int) st.getSize());
+        for (auto* e : xml->getChildWithTagNameIterator ("PARAM"))
+            if (e->getStringAttribute ("id") == "MAGIC" || e->getStringAttribute ("id") == "MIX" || e->getStringAttribute ("id") == "TONE")
+                e->setAttribute ("value", "nan");
+        xml->setAttribute ("uiScale", "nan");
+        juce::MemoryBlock bad;
+        juce::AudioProcessor::copyXmlToBinary (*xml, bad);
+        Rig rig (sr);
+        rig.p->setStateInformation (bad.getData(), (int) bad.getSize());
+        const float m = rig.p->getAPVTS().getRawParameterValue (ParamIDs::magic)->load();
+        const float x = rig.p->getAPVTS().getRawParameterValue (ParamIDs::mix)->load();
+        const auto in = sig::vocal (sr, 1.0, 3);
+        auto out = rig.run (in, in);
+        report ("P16", "NaN values in a session state are replaced (no crash, finite out)",
+                std::isfinite (m) && std::isfinite (x) && finite (out[0]) && finite (out[1]) && std::isfinite (rig.p->getUiScale()),
+                "MAGIC " + juce::String (m, 3) + ", MIX " + juce::String (x, 3));
+    }
+
+    // ---- MAGIC 0 is an identity at any level (the safety knee must not shape the dry signal)
+    {
+        double worst = -300;
+        for (float amp : { 1.0f, 1.41f })
+            for (int f = 0; f < charm::numFlavours; ++f)
+            {
+                Rig rig (sr);
+                rig.set (ParamIDs::flavour, (float) f);
+                rig.set (ParamIDs::magic, 0.0f);
+                const auto in = sine (sr, 1.0, 440.0, amp);
+                auto out = rig.run (in, in);
+                double err = 0;
+                for (size_t i = 0; i < in.size(); ++i) err = std::max (err, (double) std::abs (out[0][i] - in[i]));
+                worst = std::max (worst, dbOf (err));
+            }
+        report ("P16", "MAGIC 0 transparent for 0 dBFS and +3 dBFS sines", worst < -90.0, "max deviation " + juce::String (worst, 1) + " dBFS");
+    }
+
+    // ---- discrete changes are smoothed over a fixed time, not one host block
+    {
+        struct Case { const char* name; int flavour; float magic; const char* id; float from, to; };
+        const Case cases[] = {
+            { "OUTPUT 0 -> -24 dB", charm::dream, 0.5f, ParamIDs::output, 0.0f, -24.0f },
+            { "MIX 1 -> 0", charm::dream, 1.0f, ParamIDs::mix, 1.0f, 0.0f },
+            { "flavour Wide -> Dub", charm::wide, 1.0f, ParamIDs::flavour, (float) charm::wide, (float) charm::dub },
+        };
+        const size_t pre = 45 * 1024;
+        for (const auto& c : cases)
+        {
+            double burst[2] {};
+            int k = 0;
+            for (int block : { 32, 1024 })
+            {
+                Rig rig (sr, block);
+                rig.set (ParamIDs::flavour, (float) c.flavour);
+                rig.set (ParamIDs::magic, c.magic);
+                rig.set (ParamIDs::autoGain, 0.0f);
+                rig.set (c.id, c.from);
+                const auto l = sine (sr, 1.1, 110.0, 0.3f), r = sine (sr, 1.1, 165.0, 0.2f);
+                rig.run (slice (l, 0, pre), slice (r, 0, pre));
+                rig.set (c.id, c.to);
+                auto out = rig.run (slice (l, pre, pre + 4800), slice (r, pre, pre + 4800));
+                burst[k++] = hfEnergyDb (out[0], 0, 480);
+            }
+            report ("P16", juce::String ("click-free at 32-sample buffers: ") + c.name, burst[0] - burst[1] < 6.0,
+                    "HF burst " + juce::String (burst[0], 1) + " dB (32) vs " + juce::String (burst[1], 1) + " dB (1024)");
+        }
+    }
+
+    // ---- Tone glides (the wet tilt shelves do not jump)
+    {
+        const auto in = sine (sr, 3.0, 440.0, 0.3f);
+        const size_t pre = (size_t) (2.0 * sr) / 128 * 128;
+        double e[2] {};
+        for (int k = 0; k < 2; ++k)
+        {
+            Rig rig (sr, 128);
+            rig.set (ParamIDs::flavour, (float) charm::tapeEcho);
+            rig.set (ParamIDs::magic, 1.0f);
+            rig.set (ParamIDs::autoGain, 0.0f);
+            rig.set (ParamIDs::tone, k == 0 ? -1.0f : 1.0f);
+            rig.run (slice (in, 0, pre), slice (in, 0, pre));
+            rig.set (ParamIDs::tone, 1.0f);
+            auto out = rig.run (slice (in, pre, pre + 2400), slice (in, pre, pre + 2400));
+            e[k] = hfEnergyDb (out[0], 0, 240);
+        }
+        report ("P16", "Tone -1 -> +1 has no click (vs. steady at +1)", e[0] - e[1] < 6.0,
+                juce::String (e[0] - e[1], 1) + " dB HF in the 5 ms after the change");
+    }
+
+    // ---- THROW leaves a tail in every flavour, and does not echo the next phrase
+    {
+        const auto phrase = sig::vocal (sr, 1.0, 7);
+        Vec in (phrase); in.resize ((size_t) (sr * 4.0), 0.0f);
+        for (int f = 0; f < charm::numFlavours; ++f)
+        {
+            double tail[2] = {};
+            for (int k = 0; k < 2; ++k)
+            {
+                Rig rig (sr);
+                rig.set (ParamIDs::flavour, (float) f);
+                rig.set (ParamIDs::magic, 0.15f);
+                rig.set (ParamIDs::autoGain, 0.0f);
+                const size_t half = (size_t) (0.9 * sr);
+                if (k == 1) rig.set (ParamIDs::throwFx, 1.0f);
+                rig.run (slice (in, 0, half), slice (in, 0, half));
+                rig.set (ParamIDs::throwFx, 0.0f);
+                auto b = rig.run (slice (in, half, in.size()), slice (in, half, in.size()));
+                tail[k] = rms (b[0], (size_t) (0.4 * sr), (size_t) (2.5 * sr));
+            }
+            const double gainDb = dbOf (tail[1] / std::max (tail[0], 1e-12));
+            report ("P16", juce::String ("THROW rings out after release: ") + charm::flavourName (f), gainDb > 6.0,
+                    juce::String (gainDb, 1) + " dB more tail");
+        }
+
+        // phrase B starts 0.85 s after the release: at MAGIC 0 it must not be echoed. Measured after B has ended
+        // (and Mix-Ready, which legitimately ducks A's thrown tail under B, has released): what remains of
+        // (out with B) - (out without B) there is B's own echo.
+        const auto a = sig::vocal (sr, 1.0, 7), bPhrase = sig::vocal (sr, 0.3, 11);
+        const size_t bStart = (size_t) (1.6 * sr), total = (size_t) (3.6 * sr);
+        const size_t w0 = (size_t) (2.3 * sr), w1 = total;
+        for (int f : { (int) charm::tapeEcho, (int) charm::dub })
+        {
+            double leakDb[2] {};
+            for (int throwA = 0; throwA < 2; ++throwA)
+            {
+                std::vector<Vec> outs;
+                for (int withB = 0; withB < 2; ++withB)
+                {
+                    Vec x (total, 0.0f);
+                    std::copy (a.begin(), a.end(), x.begin());
+                    if (withB) for (size_t i = 0; i < bPhrase.size(); ++i) x[bStart + i] += bPhrase[i];
+                    Rig rig (sr);
+                    rig.set (ParamIDs::flavour, (float) f);
+                    rig.set (ParamIDs::magic, 0.0f);
+                    rig.set (ParamIDs::autoGain, 0.0f);
+                    rig.set (ParamIDs::duck, 0.0f);   // Mix-Ready off: isolates the send (ducking of A's tail is not a leak)
+                    if (throwA) rig.set (ParamIDs::throwFx, 1.0f);
+                    auto p1 = rig.run (slice (x, 0, (size_t) (0.75 * sr)), slice (x, 0, (size_t) (0.75 * sr)));
+                    rig.set (ParamIDs::throwFx, 0.0f);
+                    auto p2 = rig.run (slice (x, (size_t) (0.75 * sr), total), slice (x, (size_t) (0.75 * sr), total));
+                    Vec all (p1[0]); all.insert (all.end(), p2[0].begin(), p2[0].end());
+                    outs.push_back (all);
+                }
+                Vec diff (total, 0.0f);
+                for (size_t i = 0; i < total; ++i) diff[i] = outs[1][i] - outs[0][i];
+                leakDb[throwA] = dbOf (rms (diff, w0, w1) / std::max (rms (bPhrase), 1e-12));
+            }
+            report ("P16", juce::String ("after a THROW the next phrase is not thrown too: ") + charm::flavourName (f), leakDb[1] < -40.0,
+                    "echo of the next phrase " + juce::String (leakDb[1], 1) + " dB re the phrase (no throw: " + juce::String (leakDb[0], 1) + " dB)");
+        }
+    }
+
+    // ---- undo records the user's edits only
+    {
+        Rig rig (sr);
+        auto& um = rig.p->getUndoManager();
+        um.clearUndoHistory();
+        const float v0 = rig.p->getAPVTS().getRawParameterValue (ParamIDs::variation)->load();
+        rig.p->surprise (false);
+        um.undo();
+        auto* throwP = rig.p->getAPVTS().getParameter (ParamIDs::throwFx);
+        throwP->beginChangeGesture(); throwP->setValueNotifyingHost (1.0f); throwP->endChangeGesture();
+        throwP->beginChangeGesture(); throwP->setValueNotifyingHost (0.0f); throwP->endChangeGesture();
+        rig.set (ParamIDs::output, -6.0f);   // host automation: no gesture
+        const auto in = sig::vocal (sr, 0.3, 3);
+        rig.run (in, in);
+        report ("P16", "THROW and host automation do not wipe Redo", um.canRedo() && um.getRedoDescription() == "Surprise",
+                "redo '" + um.getRedoDescription() + "'");
+        um.clearUndoHistory();
+        rig.p->surprise (false);
+        rig.set (ParamIDs::output, -3.0f);
+        rig.p->surprise (false);
+        rig.set (ParamIDs::output, -9.0f);
+        um.undo(); um.undo();
+        const float v1 = rig.p->getAPVTS().getRawParameterValue (ParamIDs::variation)->load();
+        report ("P16", "two Surprises under automation undo in two steps", std::abs (v1 - v0) < 1e-6f,
+                "variation " + juce::String (v1, 4) + " vs " + juce::String (v0, 4));
+        auto* magicP = rig.p->getAPVTS().getParameter (ParamIDs::magic);
+        um.clearUndoHistory();
+        magicP->beginChangeGesture();
+        magicP->setValueNotifyingHost (0.2f); magicP->setValueNotifyingHost (0.6f);
+        magicP->endChangeGesture();
+        um.undo();
+        report ("P16", "a knob drag is one undo step", um.canRedo() && std::abs (magicP->getValue() - magicP->convertTo0to1 (0.4f)) < 1e-6f,
+                "'" + um.getRedoDescription() + "'");
+    }
+
+    // ---- typed values parse back (hosts call getValueForText)
+    {
+        Rig rig;
+        auto& ap = rig.p->getAPVTS();
+        auto val = [&] (const char* id, const char* text) { auto* prm = ap.getParameter (id); return prm->convertFrom0to1 (prm->getValueForText (text)); };
+        const bool ok = std::abs (val (ParamIDs::mix, "50") - 0.5f) < 1e-4f
+                     && std::abs (val (ParamIDs::magic, "25 %") - 0.25f) < 1e-4f
+                     && std::abs (val (ParamIDs::tone, "Dark 40") + 0.4f) < 1e-4f
+                     && std::abs (val (ParamIDs::tone, "Bright 70") - 0.7f) < 1e-4f
+                     && std::abs (val (ParamIDs::variation, "#500") - 500.0f / 999.0f) < 1e-4f
+                     && std::abs (val (ParamIDs::variation, "Original")) < 1e-9f;
+        bool roundTrip = true;
+        for (auto* prm : rig.p->getParameters())
+            for (float v : { 0.0f, 0.13f, 0.5f, 0.77f, 1.0f })
+            {
+                const auto text = prm->getText (v, 64);
+                const float back = prm->getValueForText (text);
+                roundTrip = roundTrip && (std::abs (back - v) < 0.01f || prm->getText (back, 64) == text);
+            }
+        report ("P16", "typed values parse (Mix 50, Tone Dark 40, Variation #500)", ok);
+        report ("P16", "every parameter's text round-trips", roundTrip);
+    }
+
+    // ---- the preset is restored by identity, and an index from another machine is clamped
+    {
+        Rig a;
+        auto& pm = a.p->getPresets();
+        int dubIndex = -1;
+        for (int i = 0; i < pm.getNumFactoryPresets(); ++i) if (pm.getPreset (i).name == "Dub Throws") dubIndex = i;
+        pm.load (dubIndex);
+        juce::MemoryBlock st;
+        a.p->getStateInformation (st);
+        auto xml = juce::AudioProcessor::getXmlFromBinary (st.getData(), (int) st.getSize());
+        xml->setAttribute ("preset", 0);   // the list order changed since the session was saved
+        juce::MemoryBlock st2;
+        juce::AudioProcessor::copyXmlToBinary (*xml, st2);
+        Rig b;
+        b.p->setStateInformation (st2.getData(), (int) st2.getSize());
+        const bool byName = b.p->getPresets().getCurrentName() == "Dub Throws";
+        xml->removeAttribute ("presetName");
+        xml->setAttribute ("preset", 999);
+        juce::AudioProcessor::copyXmlToBinary (*xml, st2);
+        Rig c;
+        c.p->setStateInformation (st2.getData(), (int) st2.getSize());
+        const bool clamped = c.p->getPresets().getCurrentIndex() < c.p->getPresets().getNumPresets();
+        report ("P16", "preset restored by name; stale index clamped", dubIndex >= 0 && byName && clamped,
+                b.p->getPresets().getCurrentName() + ", index " + juce::String (c.p->getPresets().getCurrentIndex()));
+    }
+
+    // ---- host reset() stops the tails
+    {
+        Rig rig (sr);
+        rig.set (ParamIDs::flavour, (float) charm::dub);
+        rig.set (ParamIDs::magic, 0.9f);
+        const auto burst = sig::drums (sr, 0.5, 120.0, 3);
+        rig.run (burst, burst);
+        rig.p->reset();
+        const Vec silence ((size_t) (0.5 * sr), 0.0f);
+        auto out = rig.run (silence, silence);
+        report ("P16", "reset() clears the echo and reverb tails", dbOf (peak (out[0])) < -120.0, juce::String (dbOf (peak (out[0])), 1) + " dBFS");
+    }
+
+    // ---- bypass engages without a large clear in one callback, and never brings back a stale tail
+    {
+        for (int blocksBypassed : { 3, 400 })
+        {
+            Rig rig (sr);
+            rig.set (ParamIDs::flavour, (float) charm::dub);
+            rig.set (ParamIDs::magic, 1.0f);
+            const auto in = sig::pad (sr, 1.0);
+            rig.run (in, in);
+            rig.set (ParamIDs::bypass, 1.0f);
+            const Vec silence ((size_t) (512 * blocksBypassed), 0.0f);
+            rig.run (silence, silence);
+            rig.set (ParamIDs::bypass, 0.0f);
+            const Vec after ((size_t) sr, 0.0f);
+            auto out = rig.run (after, after);
+            report ("P16", "un-bypass after " + juce::String (blocksBypassed) + " blocks plays no stale tail",
+                    dbOf (peak (out[0])) < -120.0, juce::String (dbOf (peak (out[0])), 1) + " dBFS");
+        }
+        charm::CharmEngine e;
+        e.prepare (192000.0, 64);
+        const size_t total = e.delayMemorySize();
+        e.resetDeferred();
+        int blocks = 0;
+        while (e.clearPending() && blocks < 100000) { e.clearSome (32768 + 64 * 64); ++blocks; }
+        report ("P16", "192 kHz delay memory is cleared in bounded slices", ! e.clearPending() && blocks > 1,
+                juce::String ((double) total * 4.0 / 1.0e6, 2) + " MB in " + juce::String (blocks) + " blocks of <= 144 KB");
+    }
+
+    // ---- mono hosts measure BS.1770 single-channel loudness
+    {
+        Rig rig (sr, 512, 1, 1);
+        rig.set (ParamIDs::magic, 0.0f);
+        const auto in = sine (sr, 2.0, 1000.0, 0.1f);   // -20 dBFS
+        rig.run (in, in);
+        charm::CharmTelemetry t;
+        rig.p->pullTelemetry (t);
+        report ("P16", "mono: a -20 dBFS 1 kHz sine reads -23 LUFS in and out",
+                std::abs (t.inLufs + 23.0f) < 0.5f && std::abs (t.outLufs + 23.0f) < 0.5f,
+                juce::String (t.inLufs, 2) + " / " + juce::String (t.outLufs, 2) + " LUFS");
+    }
+
+    // ---- long echoes fold together (the L/R rhythm survives a tempo crossing)
+    {
+        float ratio[2] {};
+        int k = 0;
+        for (double bpm : { 60.0, 59.9 })
+        {
+            Rig rig (sr);
+            rig.head.bpm = bpm;
+            rig.set (ParamIDs::flavour, (float) charm::dream);
+            rig.set (ParamIDs::magic, 0.7f);
+            const auto in = sig::vocal (sr, 0.2, 3);
+            rig.run (in, in);
+            charm::CharmTelemetry t;
+            rig.p->pullTelemetry (t);
+            ratio[k++] = t.echoMsR / std::max (t.echoMsL, 1.0f);
+        }
+        report ("P16", "Dream keeps its 1:2 echo rhythm across 60 BPM", std::abs (ratio[0] - ratio[1]) < 0.01f,
+                juce::String (ratio[0], 3) + " vs " + juce::String (ratio[1], 3));
+    }
+
+    // ---- oversized host blocks keep the transport phase (each chunk gets its own song position)
+    {
+        std::vector<Vec> outs;
+        for (int block : { 512, 2048 })
+        {
+            Rig rig (sr, 512);
+            rig.set (ParamIDs::flavour, (float) charm::grit);
+            rig.set (ParamIDs::magic, 1.0f);
+            const auto in = sig::fullMix (sr, 2.0);
+            outs.push_back (rig.run (in, in, block)[0]);
+        }
+        double err = 0;
+        for (size_t i = 0; i < outs[0].size(); ++i) err = std::max (err, (double) std::abs (outs[0][i] - outs[1][i]));
+        report ("P16", "2048-sample host blocks == 4 x 512 (prepared for 512)", dbOf (err) < -100.0, juce::String (dbOf (err), 1) + " dB");
+    }
+
+    // ---- one displayed variation number is one sound
+    {
+        const auto a = charm::resolve (charm::dream, 0.7f, 0.0f, 0.5f, 0.2002f);
+        const auto b = charm::resolve (charm::dream, 0.7f, 0.0f, 0.5f, 0.2005f);
+        const bool same = charm::exactlyEqual (a.echoBeatsL, b.echoBeatsL) && charm::exactlyEqual (a.echoBeatsR, b.echoBeatsR)
+                       && charm::exactlyEqual (a.feedback, b.feedback) && charm::exactlyEqual (a.motionRateBeats, b.motionRateBeats);
+        report ("P16", "variation #200 is one sound (0.2002 == 0.2005)", same);
+    }
+
+    // ---- a restored instance renders exactly like the original (no hidden state outside the parameters)
+    {
+        auto render = [&] (CharmAudioProcessor& p)
+        {
+            p.setRateAndBufferSizeDetails (48000.0, 512);
+            p.prepareToPlay (48000.0, 512);
+            juce::AudioBuffer<float> io (2, 512);
+            juce::MidiBuffer midi;
+            juce::Random r (11);
+            Vec out;
+            for (int b = 0; b < 94; ++b)
+            {
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int i = 0; i < 512; ++i)
+                        io.setSample (ch, i, 0.3f * (r.nextFloat() * 2.0f - 1.0f)
+                                             + 0.2f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 220.0 * (ch + 1) * (b * 512 + i) / 48000.0));
+                p.processBlock (io, midi);
+                out.insert (out.end(), io.getReadPointer (0), io.getReadPointer (0) + 512);
+            }
+            p.releaseResources();
+            return out;
+        };
+        CharmAudioProcessor a;
+        {
+            juce::Random r (5);
+            a.setRateAndBufferSizeDetails (48000.0, 512);
+            a.prepareToPlay (48000.0, 512);
+            for (auto* prm : a.getParameters())
+                if (prm != a.getBypassParameter()) prm->setValueNotifyingHost (r.nextFloat());
+            juce::AudioBuffer<float> io (2, 512);
+            juce::MidiBuffer midi;
+            for (int b = 0; b < 8; ++b) { io.clear(); a.processBlock (io, midi); }
+            a.releaseResources();
+            a.reset();
+        }
+        juce::MemoryBlock st;
+        a.getStateInformation (st);
+        CharmAudioProcessor b;
+        b.setStateInformation (st.getData(), (int) st.getSize());
+        const auto ra = render (a), rb = render (b);
+        double err = 0;
+        int first = -1;
+        for (size_t i = 0; i < ra.size(); ++i)
+        {
+            const double d = std::abs (ra[i] - rb[i]);
+            if (d > 1e-7 && first < 0) first = (int) i;
+            err = std::max (err, d);
+        }
+        report ("P16", "a restored instance renders identically to the original", err < 1e-6,
+                "max difference " + juce::String (err, 7) + (first >= 0 ? ", first at sample " + juce::String (first) : juce::String()));
+    }
+
+    report ("P16", "reported tail covers the worst case (>= 60 s)", Rig().p->getTailLengthSeconds() >= 60.0);
 }
 } // namespace
 
@@ -635,6 +1068,7 @@ int main (int argc, char** argv)
         { "P1", p1Transparency }, { "P2", p2Grid }, { "P3", p3Loudness }, { "P4", p4Tempo }, { "P5", p5Throw },
         { "P6", p6Bypass }, { "P7", p7Layouts }, { "P8", p8Duck }, { "P9", p9Cpu }, { "P10", p10Alloc },
         { "P11", p11State }, { "P12", p12Listen }, { "P13", p13Rates }, { "P14", p14Torture }, { "P15", p15Editor },
+        { "P16", p16Review },
     };
     for (const auto& t : tests)
     {

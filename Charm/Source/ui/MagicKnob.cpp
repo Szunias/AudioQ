@@ -175,7 +175,8 @@ namespace
         constexpr int n = (int) N;
         for (int k = 0; k < n; ++k)
         {
-            const auto at = [&x] (int i) { return x[(size_t) ((i + n) % n)]; };
+            // N (not the local n) inside the lambda: MSVC does not treat a constexpr local as capture-free here
+            const auto at = [&x] (int i) { return x[(size_t) ((i + (int) N) % (int) N)]; };
             tmp[(size_t) k] = (at (k - 2) + 4.0f * at (k - 1) + 6.0f * at (k) + 4.0f * at (k + 1) + at (k + 2)) * (1.0f / 16.0f);
         }
         x = tmp;

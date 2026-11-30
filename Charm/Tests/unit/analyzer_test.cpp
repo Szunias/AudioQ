@@ -1,9 +1,11 @@
 // CHARM - Analyzer ("Listen" assistant) unit tests with deterministic synthetic material (pure C++17).
-//   g++ -std=c++17 -O2 -Wall -Wextra -Wshadow -pthread -I Source/dsp -I Tests/unit Tests/unit/analyzer_test.cpp
-//   run with --dump to print every feature of every item.
+//   g++ -std=c++17 -O2 -Wall -Wextra -Wshadow -pthread -I Source/dsp -I Tests/unit -I Tests Tests/unit/analyzer_test.cpp
+//   run with --dump to print every feature of every item. Material the classifier was not designed around
+//   is checked separately (and much more widely) in analyzer_heldout_test.cpp.
 
 #include "Analyzer.h"
 #include "TestKit.h"
+#include "../CharmSignals.h"   // relative: the CMake unit targets only add Source/dsp and Tests/unit
 
 #include <atomic>
 #include <cstdio>
@@ -503,6 +505,25 @@ inline void addNoise (Vec& v, float relDb, unsigned seed)
 
 inline void scale (Vec& v, float g) { for (auto& s : v) s *= g; }
 
+/** a + b with b at relDb re the RMS of a (a "stem-forward" layer: a dominates). */
+inline Vec layer (const Vec& a, const Vec& b, float relDb)
+{
+    const double g = testkit::rms (a) / std::max (1e-12, testkit::rms (b)) * std::pow (10.0, relDb / 20.0);
+    Vec out (std::max (a.size(), b.size()), 0.0f);
+    for (size_t i = 0; i < a.size(); ++i) out[i] += a[i];
+    for (size_t i = 0; i < b.size(); ++i) out[i] += (float) g * b[i];
+    return out;
+}
+
+/** Plosive pops on a close mic: 32 Hz one-and-a-half-cycle bumps, 60 % of the peak, every 0.9 s. */
+inline void addPlosives (Vec& v, double sr)
+{
+    const double pk = testkit::peak (v);
+    for (double t = 0.4; t + 0.1 < (double) v.size() / sr; t += 0.9)
+        for (int i = 0; i < (int) (0.05 * sr); ++i)
+            v[(size_t) (t * sr) + (size_t) i] += (float) (0.6 * pk * std::sin (2.0 * testkit::kPi * 32.0 * i / sr) * std::exp (-i / (0.015 * sr)));
+}
+
 /** Small room (Schroeder: 4 damped combs + 2 allpasses), mixed in at wetDb re the dry RMS. */
 inline void addRoom (Vec& v, double sr, float rt60, float wetDb)
 {
@@ -567,9 +588,13 @@ void dumpRow (const char* name, const Analyzer::Report& r)
                  Analyzer::className (r.sourceClass), r.classConfidence, r.bpm, r.bpmConfidence, r.brightness, f.flatness,
                  f.lowRatio, r.onsetsPerSecond, f.regularity, f.pitchSalience, f.pitchWobble, f.dynamicRangeDb, f.attackSteepness,
                  r.crestDb, r.levelDb, f.onsetStrength);
+    std::printf ("      shape: upHarm %.2f upFlat %.2f bursts %.1f/s comod %+.2f extent %.2f oct swing %.1f dB\n", f.upperHarmonicity,
+                 f.upperFlatness, f.noiseBurstsPerSecond, f.bandComodulation, f.spectralExtent, f.balanceSwingDb);
+    std::printf ("      layering: coherence %.2f (%.0f %% of frames) sub-bass %.1f dB top %.1f dB -> %.2f\n", f.upperCoherence,
+                 100.0 * f.coherenceFrames, f.subBassDb, f.upperShareDb, r.layering);
     std::printf ("      p:");
     for (int c = 0; c < Analyzer::kNumClasses; ++c) std::printf (" %s %.2f", Analyzer::className (c), r.classScores[c]);
-    std::printf ("\n");
+    std::printf ("  atypicality %.2f\n", r.atypicality);
 }
 } // namespace
 
@@ -819,6 +844,74 @@ int main (int argc, char** argv)
         testkit::check (correct >= total - 1, "held-out accuracy (at most one miss)", "%d / %d (%.1f %%)", correct, total, 100.0 * correct / total);
     }
 
+    // -------------------------------------------------------------- processor-test material (Tests/CharmSignals.h)
+    // Regression for the processor suite: the old classifier called this kick-heavy drum loop and these
+    // bass-heavy full mixes "bass" (-> Grit at low MAGIC). Dense broadband material must never be bass / vocal.
+    std::printf ("  processor-test material (CharmSignals.h):\n");
+    {
+        const double sr = 48000.0;
+        const auto rd = analyseSignal (sig::drums (sr, 9.0, 120.0, 4), sr);
+        if (gDump) dumpRow ("sig drums 120 seed 4", rd);
+        testkit::check (rd.sourceClass == Analyzer::kDrums, "sig::drums (120 BPM, seed 4) -> drums", "%s %.2f", Analyzer::className (rd.sourceClass),
+                        rd.classConfidence);
+        int mixOk = 0;
+        float lo = 1.0f, hi = 0.0f;
+        for (double secs : { 4.0, 5.0, 6.0, 7.0, 8.0 })
+        {
+            const auto rm = analyseSignal (sig::fullMix (sr, secs), sr);
+            if (gDump) { char nm[32]; std::snprintf (nm, sizeof (nm), "sig fullMix %.0f s", secs); dumpRow (nm, rm); }
+            mixOk += rm.sourceClass == Analyzer::kFullMix;
+            lo = std::min (lo, rm.classConfidence); hi = std::max (hi, rm.classConfidence);
+        }
+        testkit::check (mixOk == 5, "sig::fullMix (4..8 s) -> full mix", "%d / 5, confidence %.2f .. %.2f", mixOk, lo, hi);
+        const auto rv = analyseSignal (sig::vocal (sr, 9.0, 11), sr), rp = analyseSignal (sig::pad (sr, 9.0), sr);
+        testkit::check (rv.sourceClass == Analyzer::kVocal && rp.sourceClass == Analyzer::kKeysPad, "sig::vocal -> vocal, sig::pad -> keys / pad", "%s %.2f, %s %.2f",
+                        Analyzer::className (rv.sourceClass), rv.classConfidence, Analyzer::className (rp.sourceClass), rp.classConfidence);
+        const auto rdb = analyseSignal (sig::add (sig::drums (sr, 9.0, 120.0, 2), sig::bass (sr, 9.0, 120.0)), sr);
+        testkit::check (rdb.sourceClass == Analyzer::kDrums || rdb.sourceClass == Analyzer::kFullMix, "drums + bass loop -> drums or full mix, never bass",
+                        "%s %.2f", Analyzer::className (rdb.sourceClass), rdb.classConfidence);
+    }
+
+    // -------------------------------------------------------------- layering: a dominant source over (or under) a second one
+    // A voice 6..12 dB above a bass line or a drum loop is a mix, not a vocal; a bass 6..12 dB above a drum loop is
+    // not a bass; a voice with plosive pops (transient sub-bass) is still a voice. The bass lines differ on purpose:
+    // sig::bass reaches 30..60 Hz (sub-bass evidence), synth::bass plays in the voice's own register (only the
+    // low band's own pitch gives it away).
+    std::printf ("  layering (stem-forward material):\n");
+    {
+        const double sr = 48000.0;
+        int notVocal = 0, nV = 0, notBass = 0, nB = 0;
+        float maxVocalScore = 0, maxBassScore = 0;
+        for (float rel : { -12.0f, -6.0f })
+        {
+            const Analyzer::Report rs[3] = { analyseSignal (synth::layer (sig::vocal (sr, 9.0, 11), sig::bass (sr, 9.0, 100.0), rel), sr),
+                                             analyseSignal (synth::layer (synth::vocal (sr, 9.0, 21u, 180.0), synth::bass (sr, 9.0, 22u, 100.0), rel), sr),
+                                             analyseSignal (synth::layer (synth::vocal (sr, 9.0, 29u, 150.0), synth::drums (sr, 100.0, 9.0, 30u, 1), rel), sr) };
+            for (const auto& r : rs)
+            {
+                notVocal += r.sourceClass != Analyzer::kVocal; ++nV;
+                maxVocalScore = std::max (maxVocalScore, r.classScores[Analyzer::kVocal]);
+                if (gDump) dumpRow ("voice over bass / drums", r);
+            }
+            const auto rb = analyseSignal (synth::layer (synth::bass (sr, 9.0, 27u, 100.0), synth::drums (sr, 100.0, 9.0, 28u, 0), rel), sr);
+            if (gDump) dumpRow ("bass over drums", rb);
+            notBass += rb.sourceClass != Analyzer::kBass; ++nB;
+            maxBassScore = std::max (maxBassScore, rb.classScores[Analyzer::kBass]);
+        }
+        testkit::check (notVocal == nV, "voice 6..12 dB over a bass line or drums -> not vocal", "%d / %d, max p(vocal) %.2f", notVocal, nV, maxVocalScore);
+        testkit::check (notBass == nB, "bass 6..12 dB over drums -> not bass", "%d / %d, max p(bass) %.2f", notBass, nB, maxBassScore);
+        Vec pops = synth::vocal (sr, 9.0, 31u, 140.0);
+        synth::addPlosives (pops, sr);
+        const auto rp = analyseSignal (pops, sr);
+        if (gDump) dumpRow ("voice + plosive pops", rp);
+        testkit::check (rp.sourceClass == Analyzer::kVocal && rp.layering < 0.25f, "voice with plosive pops is still a voice (pops are not a bass line)",
+                        "%s %.2f, layering %.2f, sub-bass %.1f dB", Analyzer::className (rp.sourceClass), rp.classConfidence, rp.layering, rp.features.subBassDb);
+        // the report stays a probability: moved shares are conserved, ruled-out shares removed
+        float sum = 0;
+        for (float p : rp.classScores) sum += p;
+        testkit::check (sum <= 1.0001f && rp.layering >= 0.0f && rp.layering <= 1.0f, "class scores sum to <= 1, layering in 0..1", "sum %.3f", sum);
+    }
+
     // -------------------------------------------------------------- tempo beyond the four reference loops (informational + octave rule)
     std::printf ("  tempo, other material:\n");
     {
@@ -892,6 +985,50 @@ int main (int argc, char** argv)
         Analyzer::Report silentRep;
         const auto ss = charm::suggest (silentRep);
         testkit::check (ss.magic == 0.0f, "silence -> no effect suggested", "\"%s\"", ss.reason);
+
+        // unsure (classConfidence < kSureEnough): a gentle, safe starting point that says so
+        Analyzer::Report unsure = rep[A::kDrums];
+        unsure.sourceClass = A::kFullMix; unsure.bestGuess = A::kDrums; unsure.classConfidence = 0.4f;
+        const auto su = charm::suggest (unsure);
+        Analyzer::Report unsureMel = rep[A::kGuitar];
+        unsureMel.sourceClass = A::kFullMix; unsureMel.bestGuess = A::kGuitar; unsureMel.classConfidence = 0.45f;
+        unsureMel.bpm = 100.0f; unsureMel.bpmConfidence = 0.6f; unsureMel.features.regularity = 0.6f;
+        const auto sm = charm::suggest (unsureMel);
+        const bool safe = su.flavour == A::kWide && su.magic >= 0.25f && su.magic <= 0.3f && std::strstr (su.reason, "safe starting point") != nullptr;
+        const bool safeMel = sm.flavour == A::kTapeEcho && sm.magic >= 0.25f && sm.magic <= 0.3f && std::strstr (sm.reason, "safe starting point") != nullptr;
+        testkit::check (safe && safeMel, "unsure -> safe start (Wide, or Tape Echo for a melodic guess on a beat)", "%s %.2f, %s %.2f",
+                        A::flavourName (su.flavour), su.magic, A::flavourName (sm.flavour), sm.magic);
+        Analyzer::Report sure = rep[A::kDrums];
+        sure.classConfidence = A::kSureEnough;
+        testkit::check (charm::suggest (sure).flavour == sug[A::kDrums].flavour, "at kSureEnough the class suggestion applies", "%s",
+                        A::flavourName (charm::suggest (sure).flavour));
+
+        // probable (kSureEnough .. 0.85): the class flavour, MAGIC between the safe 0.28 and the class value, and
+        // the reason says so; evidence of other instruments under the source (layering) makes it gentler still
+        Analyzer::Report probable = rep[A::kVocal];
+        probable.classConfidence = 0.6f; probable.layering = 0.0f;
+        const auto sp = charm::suggest (probable);
+        Analyzer::Report layered = probable;
+        layered.layering = 1.0f;
+        const auto sl = charm::suggest (layered);
+        Analyzer::Report certain = probable;
+        certain.classConfidence = 0.95f;
+        const auto sc = charm::suggest (certain);
+        testkit::check (sp.flavour == sc.flavour && sp.magic > 0.27f && sp.magic < sc.magic && sl.magic <= sp.magic && std::strstr (sp.reason, "Probably") != nullptr
+                            && std::strstr (sc.reason, "Probably") == nullptr,
+                        "probable answers start gentler and say so", "%s %.2f (layered %.2f) -> %.2f at 0.95: \"%s\"", A::flavourName (sp.flavour), sp.magic,
+                        sl.magic, sc.magic, sp.reason);
+        bool monotone = true;
+        float prev = 0.0f;
+        for (float cf = A::kSureEnough; cf <= 1.0f; cf += 0.05f)
+        {
+            Analyzer::Report q = rep[A::kGuitar];
+            q.classConfidence = cf;
+            const float m = charm::suggest (q).magic;
+            monotone = monotone && m >= prev - 1e-6f;
+            prev = m;
+        }
+        testkit::check (monotone, "MAGIC never decreases as the confidence grows", "guitar up to %.2f", prev);
     }
 
     // -------------------------------------------------------------- real-time safety and cost

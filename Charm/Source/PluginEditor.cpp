@@ -124,8 +124,29 @@ void CharmAudioProcessorEditor::paint (juce::Graphics& g)
 
 void CharmAudioProcessorEditor::refreshFromProcessor()
 {
-    proc.pullTelemetry (telemetry);
-    proc.getVisTap().read (visDry.data(), visWet.data(), (int) visWet.size());
+    // While bypassed, or when the host stops calling process, no frames arrive: hand the views an idle
+    // frame instead of the last one, so meters, the duck meter and the aura fall away instead of freezing.
+    // (300 ms: frames only come once per host callback, and 8192-sample buffers are ~190 ms apart.)
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    if (proc.pullTelemetry (telemetry)) lastFrameMs = now;
+    const bool bypassOn = proc.getAPVTS().getRawParameterValue (ParamIDs::bypass)->load() > 0.5f;
+    const bool stale = bypassOn || now - lastFrameMs > 300.0;
+    if (stale)
+    {
+        std::fill (visDry.begin(), visDry.end(), 0.0f);
+        std::fill (visWet.begin(), visWet.end(), 0.0f);
+    }
+    else
+        proc.getVisTap().read (visDry.data(), visWet.data(), (int) visWet.size());
+
+    charm::CharmTelemetry shown = telemetry;
+    if (stale)
+    {
+        shown.inDb = shown.outDb = shown.wetDb = -100.0f;
+        shown.inLufs = shown.outLufs = -70.0f;
+        shown.autoGainDb = shown.duckDb = 0.0f;
+        shown.drive = shown.echo = shown.space = shown.motion = shown.width = shown.throwAmount = 0.0f;
+    }
 
     // flavour accent cross-fade (~150 ms); follows the parameter so it also works with audio stopped
     const float target = (float) juce::jlimit (0, 5, (int) std::lround (proc.getAPVTS().getRawParameterValue (ParamIDs::flavour)->load()));
@@ -141,9 +162,9 @@ void CharmAudioProcessorEditor::refreshFromProcessor()
     listen.setAccent (a);
     bottom.setAccent (a);
 
-    magic.setVisuals (telemetry, visWet.data(), visDry.data(), (int) visWet.size());
-    controls.setTelemetry (telemetry);
-    bottom.setTelemetry (telemetry);
+    magic.setVisuals (shown, visWet.data(), visDry.data(), (int) visWet.size());
+    controls.setTelemetry (shown);
+    bottom.setTelemetry (shown);
     listen.refresh();
     header.refresh();
 

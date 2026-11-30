@@ -73,3 +73,6 @@ $RECYCLE.BIN/
 
 # CMake
 build/
+
+# local extra build trees
+build-*/

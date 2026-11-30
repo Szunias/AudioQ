@@ -11,6 +11,9 @@ jobs:
   build:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    env:
+      # shared CI runners are slower and noisier than a quiet machine: CPU gates get 1.6x headroom there
+      AUDIOQ_CPU_GATE_SCALE: "1.6"
     strategy:
       fail-fast: false
       matrix:

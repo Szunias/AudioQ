@@ -201,7 +201,8 @@ inline ResolvedParams resolve (int flavour, float magic, float tone, float duck,
 {
     using namespace detail;
     const auto& t = table (flavour);
-    const float m = clampf (magic, 0.0f, 1.0f);
+    const float m = clampf (magic, 0.0f, 1.0f);   // clampf maps NaN to the lower bound
+    tone = std::isfinite (tone) ? clampf (tone, -1.0f, 1.0f) : 0.0f;
     ResolvedParams p;
 
     p.drive = monotone (t.drive, m);           p.character = monotone (t.character, m);
@@ -234,10 +235,14 @@ inline ResolvedParams resolve (int flavour, float magic, float tone, float duck,
     p.duckRelease = t.duckRelease;
     p.wetTilt = 6.0f * clampf (tone, -1.0f, 1.0f);
 
-    // Variation: musically equivalent alternatives, chosen reproducibly from the value
-    if (variation > 0.001f)
+    // Variation: musically equivalent alternatives, chosen reproducibly from the value. The value is
+    // quantised to the displayed index (#1..#999) first, so one number is always one sound and a
+    // value moving within one step never re-rolls the choices.
+    const int varIndex = (int) std::lround (clampf (variation, 0.0f, 1.0f) * 999.0f);
+    if (varIndex > 0)
     {
-        Rng rng ((uint32_t) (variation * 1000003.0f) ^ ((uint32_t) flavour * 2654435761u));
+        variation = (float) varIndex / 999.0f;
+        Rng rng (((uint32_t) varIndex * 2246822519u) ^ ((uint32_t) flavour * 2654435761u));
         static const float divisions[] = { 0.5f, 0.6667f, 0.75f, 1.0f, 1.3333f, 1.5f };   // 8th, quarter-triplet, dotted 8th, ...
         if (p.echoBeatsL > 0.0f && rng.next01() < variation)
         {

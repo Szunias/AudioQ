@@ -105,7 +105,7 @@ int main (int argc, char** argv)
         const auto in = material (pr.category);
         auto out = render (in, sr, [&] (CharmAudioProcessor& p, double t)
         {
-            if (t == 0.0) p.getPresets().load (i);
+            if (t <= 0.0) p.getPresets().load (i);
         });
         const auto stem = juce::String (i + 1).paddedLeft ('0', 2) + "_" + pr.name.removeCharacters (" -'").toLowerCase();
         writeWav (outDir.getChildFile (stem + "_dry.wav"), { in, in }, sr);
@@ -121,7 +121,7 @@ int main (int argc, char** argv)
         {
             auto out = render (in, sr, [&] (CharmAudioProcessor& p, double t)
             {
-                if (t == 0.0) setPlain (p, ParamIDs::flavour, (float) f);
+                if (t <= 0.0) setPlain (p, ParamIDs::flavour, (float) f);
                 setPlain (p, ParamIDs::magic, (float) std::min (1.0, t / 11.0));
             });
             writeWav (outDir.getChildFile ("sweep_" + juce::String (charm::flavourName (f)).removeCharacters (" ").toLowerCase() + ".wav"), out, sr);

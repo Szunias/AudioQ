@@ -8,11 +8,23 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <vector>
 
 namespace testkit
 {
+/** CPU gates are specified for a quiet machine; shared CI runners set AUDIOQ_CPU_GATE_SCALE (1..4) for headroom. */
+inline double cpuGateScale()
+{
+    if (const char* e = std::getenv ("AUDIOQ_CPU_GATE_SCALE"))
+    {
+        const double v = std::atof (e);
+        if (v >= 1.0 && v <= 4.0) return v;
+    }
+    return 1.0;
+}
+
 inline int& failures() { static int f = 0; return f; }
 inline int& passes()   { static int p = 0; return p; }
 

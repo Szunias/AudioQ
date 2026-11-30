@@ -99,16 +99,28 @@ public:
         reset();
     }
 
-    void reset()
+    /** Registers the delay memory for an incremental clear (see ClearSpans). Call after prepare(). */
+    void collectAudioBuffers (ClearSpans& c)
+    {
+        for (auto& k : ch)
+        {
+            c.add (k.line.buf);
+            for (auto& a : k.ap) c.add (a.d.buf);
+        }
+    }
+
+    /** clearAudio = false resets every state but leaves the delay memory to be zeroed by the caller
+        (ClearSpans); the module must not be processed until that has finished. */
+    void reset (bool clearAudio = true)
     {
         if (! prepared) return;
         for (int c = 0; c < 2; ++c)
         {
             Channel& k = ch[c];
-            k.line.reset();
+            if (clearAudio) k.line.reset(); else k.line.write = 0;
             for (int a = 0; a < kNumAp; ++a)
             {
-                k.ap[a].d.reset();
+                if (clearAudio) k.ap[a].d.reset(); else k.ap[a].d.write = 0;
                 k.ap[a].delay = (float) k.apBase[a];
                 k.apPhase[a] = 0.17f * (float) (a + 3 * c);
             }

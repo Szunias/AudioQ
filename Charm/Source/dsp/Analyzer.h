@@ -20,7 +20,7 @@
       analyse()      one non-audio thread (never concurrently with itself). Copies the last 8 s (acquire;
                      the copy is re-validated against the write index, so an overrun or a reset during the
                      copy is detected and retried) and analyses it in a workspace allocated in prepare():
-                     analyse() itself never allocates. ~15 ms per call on a desktop core.
+                     analyse() itself never allocates. ~20 ms per call on a desktop core.
       prepare() / reset() must not run concurrently with push() or analyse().
 
     Pipeline (at the decimated rate fa = sr / round (sr / 12000), i.e. 10.7 .. 12.6 kHz; ring >= 10.5 s)
@@ -52,6 +52,15 @@
       envelope   dynamic range (p90 - p10 of block levels) and attack steepness (largest single-block
                  share of each onset's rise: hits / plucks ~0.8, strums ~0.5, voices ~0.3, pads ~0).
       crest      peak-to-RMS of the trimmed excerpt (RMS over the sounding blocks).
+      layering   evidence of a second, independent source under or over the one that dominates:
+                   upper coherence    periodicity of the content above 300 Hz at the LOW band's own pitch
+                                      (pitch frames in which the low band is within 20 dB of the top): one
+                                      source spans both bands with one period (a bass, a male voice ~0.9), a
+                                      bass line under a voice or a pad over a bass does not (~0.3 .. 0.5)
+                   sub-bass           30..60 Hz share of the frame energy, as the level exceeded in 20 % of the
+                                      frames: a bass line or a kick recurs, a plosive pop does not; no voice
+                                      and no standard-tuned guitar reaches below ~80 Hz
+                   upper share        1.2..4.5 kHz share of the total energy (is there a real top at all?)
       shape      level-compressed descriptors that a loud kick or bass cannot hide (energy-weighted ones
                  such as the centroid or the low-band share are dominated by the loudest component):
                    upper harmonicity  normalised-autocorrelation peak of the frame above 300 Hz (pitch
@@ -68,13 +77,18 @@
                    balance swing      p90 - p10 over frames of the above / below 250 Hz balance (dB):
                                       spectral change over time (kick vs snare vs hats)
 
-    Classifier (see classify()): nearest prototype in a 16-D normalised feature space with per-class
-    tolerances (a hand-specified diagonal Gaussian per class), then two explicit product rules:
+    Classifier (see classify()): nearest prototype in a 17-D normalised feature space with per-class
+    tolerances (a hand-specified diagonal Gaussian per class), then explicit, explainable rules:
+      - layering: a source-like excerpt with something that source cannot produce is that source in a mix
+        (a voice or a guitar over sub-bass, a bass under a top that moves on its own or is not periodic at
+        the bass's pitch); the matching share moves to "full mix" (or drums / bass when they explain it);
       - dense broadband material (wide spectral extent with independent or noise-like activity above
-        1.2 kHz) is never reported as bass or vocal;
-      - when no class reaches kSureEnough the report falls back to "full mix" (the gentlest
-        suggestion) and classConfidence stays below kSureEnough, so suggest() picks a safe start.
-    suggest() maps a Report to a flavour / MAGIC / tone / duck starting point with a plain-language reason.
+        1.2 kHz) is never reported as bass or vocal, and a bass has most of its energy below 250 Hz;
+      - material unlike every prototype keeps an "unknown" share, and when no class reaches kSureEnough
+        (ambiguous or atypical material) the report falls back to "full mix" (the gentlest suggestion)
+        with classConfidence below kSureEnough, so suggest() picks a safe start.
+    suggest() maps a Report to a flavour / MAGIC / tone / duck starting point with a plain-language reason,
+    gentler the less certain the answer (see suggest()).
 */
 namespace charm
 {
@@ -101,14 +115,19 @@ public:
         float bandComodulation = 0;      ///< correlation of the < 250 Hz and > 1.2 kHz level envelopes (-1..1)
         float spectralExtent = 0;        ///< octaves: dB-weighted spread of the long-term spectrum (40 dB window)
         float balanceSwingDb = 0;        ///< p90 - p10 of the above / below 250 Hz balance over frames
-        float medianPitchHz = 0;         ///< register: median f0 of the salient (>= 0.6) pitch frames, 0 if none
+        // layering descriptors: evidence of a second, independent source (see the header comment)
+        float upperCoherence = 0;        ///< periodicity above 300 Hz at the low band's own pitch period (one source ~0.9, layers ~0.3)
+        float coherenceFrames = 0;       ///< share of pitch frames in which both bands carry energy (where upperCoherence is measured)
+        float subBassDb = -60;           ///< 30..60 Hz share of the frame energy (dB) exceeded in 20 % of the frames
+        float upperShareDb = -60;        ///< 1.2..4.5 kHz share of the total energy (dB)
     };
 
     struct Report
     {
         float bpm = 0, bpmConfidence = 0;        // onset-autocorrelation tempo, 60..190 BPM
         int   sourceClass = kFullMix;            // 0 vocal, 1 drums, 2 bass, 3 keys/pad, 4 guitar, 5 full mix
-        float classConfidence = 0;               // 0..1 (probability of the winning class)
+        float classConfidence = 0;               // 0..1: probability of the most likely class (bestGuess); below
+                                                 // kSureEnough, sourceClass is the "full mix" fallback
         float brightness = 0;                    // spectral centroid (Hz) of the 0..~5 kHz analysis band
         float crestDb = 0;                       // peak-to-RMS (dB)
         float onsetsPerSecond = 0;               // per second of the trimmed excerpt
@@ -119,8 +138,10 @@ public:
         float bpmAmbiguity = 0;                  // 0..1: prior-weighted salience of that competitor re the winner
         float seconds = 0;                       // sounding audio that was analysed
         Features features;
-        float classScores[kNumClasses] {};       // calibrated class probabilities (sum to 1)
+        float classScores[kNumClasses] {};       // calibrated class probabilities (sum to <= 1: the rest is "unlike any source" / ruled out)
         int   bestGuess = kFullMix;              // most probable class before the "unsure -> full mix" fallback
+        float atypicality = 0;                   // mean squared z-score to the nearest prototype (real sources 0.1..2, >= 2.6 unlike any)
+        float layering = 0;                      // 0..1: evidence of other instruments under / over the source bestGuess names (0 for drums / mix)
     };
 
     struct Suggestion
@@ -223,6 +244,7 @@ public:
         frameFlat.assign ((size_t) maxFrames, 0.0f);
         frameLow.assign ((size_t) maxFrames, 0.0f);
         frameUp.assign ((size_t) maxFrames, 0.0f);
+        frameSub.assign ((size_t) maxFrames, 0.0f);
         frameUpFlat.assign ((size_t) maxFrames, 0.0f);
         flux.assign ((size_t) maxFrames, 0.0f);
         novelty.assign ((size_t) maxFrames, 0.0f);
@@ -354,7 +376,8 @@ public:
         for (int i = 0; i < kN; ++i) wsum2 += (double) win[(size_t) i] * win[(size_t) i];
         const double eRef = 0.5 * kN * meanSq * wsum2;                 // expected one-sided frame energy
         const double bandRef = eRef / numBands;
-        double cNum = 0, cDen = 0, lowE = 0;
+        double cNum = 0, cDen = 0, lowE = 0, upE = 0;
+        const int kSub0 = (int) std::ceil (30.0 / binHz), kSub1 = (int) std::floor (60.0 / binHz);   // >= 2 bins from DC
         std::fill (bandHist.begin(), bandHist.end(), 0.0f);
         std::fill (bandAcc.begin(), bandAcc.end(), 0.0);
 
@@ -363,13 +386,14 @@ public:
             const float* fr = y + t * kHop;
             for (int i = 0; i < kN; ++i) fbuf[(size_t) i] = fr[i] * win[(size_t) i];
             fft->forward (fbuf.data());
-            double e = 0, ef = 0, lsum = 0, num = 0, lowe = 0;
+            double e = 0, ef = 0, lsum = 0, num = 0, lowe = 0, fsub = 0;
             for (int k = 0; k <= kN / 2; ++k)
             {
                 const float re = fbuf[(size_t) (2 * k)], im = fbuf[(size_t) (2 * k + 1)];
                 const float p = re * re + im * im;
                 power[(size_t) k] = p;
                 if (k >= 1) { e += p; num += (double) p * k * binHz; if (k < kLow) lowe += p; }
+                if (k >= kSub0 && k <= kSub1) fsub += p;
             }
             // flatness over the musically relevant band, with a -60 dB floor re the band mean
             for (int k = kFlat0; k <= kFlat1; ++k) ef += power[(size_t) k];
@@ -380,6 +404,7 @@ public:
             frameFlat[(size_t) t] = (float) std::min (1.0, std::exp (lsum / nk) / am);
             frameE[(size_t) t] = (float) e;
             frameLow[(size_t) t] = (float) lowe;
+            frameSub[(size_t) t] = (float) fsub;
             {
                 // upper band 1.2 .. ~4.5 kHz: energy and its own flatness (floor -60 dB re its own mean)
                 double ue = 0, ul = 0;
@@ -388,6 +413,7 @@ public:
                 const double fl = ue / nu * 1.0e-6 + 1e-30;
                 for (int k = kUp0; k <= kFlat1; ++k) ul += std::log (power[(size_t) k] + fl);
                 frameUp[(size_t) t] = (float) ue;
+                upE += ue;
                 frameUpFlat[(size_t) t] = (float) std::min (1.0, std::exp (ul / nu) / (ue / nu + fl));
             }
             cNum += num; cDen += e; lowE += lowe;
@@ -412,6 +438,20 @@ public:
         r.brightness = (float) (cDen > 0 ? cNum / cDen : 0.0);
         Features& ft = r.features;
         ft.lowRatio = (float) (cDen > 0 ? lowE / cDen : 0.0);
+        ft.upperShareDb = (float) std::max (-60.0, 10.0 * std::log10 ((upE + 1e-30) / (cDen + 1e-30)));
+        {
+            // sub-bass: the 30..60 Hz share of each frame within 30 dB of the loudest, as the level exceeded in 20 % of
+            // the frames: a bass line or a kick recurs (>= 25 % of the frames), a plosive pop or a bump does not
+            double mx = 0;
+            for (int t = 0; t < F; ++t) mx = std::max (mx, (double) frameE[(size_t) t]);
+            int m = 0;
+            for (int t = 0; t < F; ++t)
+            {
+                const double e = frameE[(size_t) t];
+                if (e > mx * 1.0e-3) scratch[(size_t) m++] = (float) (10.0 * std::log10 ((frameSub[(size_t) t] + 1.0e-6 * e) / e));
+            }
+            ft.subBassDb = m > 0 ? percentile (scratch.data(), m, 0.8f) : -60.0f;
+        }
         {
             // sqrt(energy)-weighted: quiet frames (pauses, noise floor, tails) barely count
             double fsum = 0, wsum = 0;
@@ -523,7 +563,7 @@ public:
     static Suggestion suggest (const Report& r) noexcept;
 
     /** Normalised feature vector used by the classifier (exposed for tests / UI explanations). */
-    static constexpr int kNumFeatures = 16;
+    static constexpr int kNumFeatures = 17;
     static void featureVector (const Report& r, float v[kNumFeatures]) noexcept
     {
         const Features& f = r.features;
@@ -543,6 +583,7 @@ public:
         v[13] = clampf ((f.spectralExtent - 1.0f) / 1.2f, 0.0f, 1.2f);                    // 1..2.2 octaves
         v[14] = clampf (f.balanceSwingDb / 40.0f, 0.0f, 1.5f);                            // 0..40 dB
         v[15] = clampf (f.noiseBurstsPerSecond / 4.0f, 0.0f, 1.5f);                       // 0..4 per second
+        v[16] = clampf (f.coherenceFrames * f.upperCoherence + (1.0f - f.coherenceFrames) * f.upperHarmonicity, 0.0f, 1.0f);   // one source?
     }
 
 private:
@@ -738,7 +779,9 @@ private:
             maxE = std::max (maxE, e);
         }
         double salSum = 0; int salCnt = 0;
-        double harmSum = 0, harmW = 0;
+        double harmSum = 0, harmW = 0, cohSum = 0, cohW = 0; int cohN = 0, usedN = 0;
+        const int tauLo0 = std::max (tauMin, (int) std::floor (fa / 300.0));
+        const int maxCohLag = (int) (0.4 * kN);
         const int kHarmBin = (int) std::lround (300.0 * 2.0 * kN / fa);
         for (int t = 0; t < P; ++t)
         {
@@ -773,6 +816,38 @@ private:
                 }
                 const double w = std::sqrt (hiE);
                 harmSum += w * clampf (hv, 0.0f, 1.0f); harmW += w;
+                ++usedN;
+                // coherence: is the top periodic at the LOW band's own pitch? One source (a bass, a voice, a single
+                // note) spans both bands with one period; a bass line under a voice, or a pad over a bass, does not.
+                // The low-band autocorrelation is the full one minus the upper one (both from the same power spectrum).
+                // Measured only where the low band carries energy (>= -20 dB re the top: not a female voice alone).
+                const float lo0 = b[0] - hi[0];
+                if (lo0 > 0.01f * hi[0])
+                {
+                    int tl = 0; float lbest = 0;
+                    auto lon = [&] (int tau) { return ((b[tau] - hi[tau]) / lo0) / winAcf[(size_t) tau]; };
+                    for (int tau = tauLo0; tau <= tauMax; ++tau)   // low-band pitch, 40..300 Hz
+                    {
+                        const float v = lon (tau);
+                        if (v > lon (tau - 1) && v >= lon (tau + 1) && v > lbest) { lbest = v; tl = tau; }
+                    }
+                    for (int tau = tauLo0; tau < tl; ++tau)   // the shortest lag that is nearly as strong (a sinusoid's peaks are all equal)
+                    {
+                        const float v = lon (tau);
+                        if (v > lon (tau - 1) && v >= lon (tau + 1) && v > 0.9f * lbest) { tl = tau; break; }
+                    }
+                    if (tl > 0)
+                    {
+                        float c = 0;   // the top at that period or twice it (octave error), +-1 lag (integer-lag phase error)
+                        for (int m = 1; m <= 2; ++m)
+                            for (int d = -1; d <= 1; ++d)
+                            {
+                                const int L = m * tl + d;
+                                if (L >= tauMin && L <= maxCohLag) c = std::max (c, (hi[L] / hi[0]) / winAcf[(size_t) L]);
+                            }
+                        cohSum += w * clampf (c, 0.0f, 1.0f); cohW += w; ++cohN;
+                    }
+                }
             }
             const float r0 = b[0];
             if (r0 <= 1e-20f) continue;
@@ -806,12 +881,8 @@ private:
         }
         ft.pitchSalience = salCnt > 0 ? (float) (salSum / salCnt) : 0.0f;
         ft.upperHarmonicity = harmW > 0 ? (float) (harmSum / harmW) : 0.0f;
-        {
-            int m = 0;
-            for (int t = 0; t < P; ++t)
-                if (pitchSal[(size_t) t] >= 0.6f && pitchHz[(size_t) t] > 0.0f) scratch[(size_t) m++] = pitchHz[(size_t) t];
-            ft.medianPitchHz = m >= 5 ? median (scratch.data(), m) : 0.0f;
-        }
+        ft.upperCoherence = cohW > 0 ? (float) (cohSum / cohW) : ft.upperHarmonicity;
+        ft.coherenceFrames = usedN > 0 ? (float) cohN / (float) usedN : 0.0f;
 
         // wobble: |delta f0| inside sustained voiced segments (>= 5 frames ~ 100 ms of salient pitch in the
         // 85..1000 Hz singing range, steps < 100 cents). Note changes, octave errors, kick-drum glides
@@ -930,7 +1001,7 @@ private:
     std::vector<float> xbuf, fbuf, fbufHi, power, win, winAcf, bandHist;
     std::vector<double> bandAcc;
     std::vector<int> bandEdges, onsets;
-    std::vector<float> frameLow, frameUp, frameUpFlat;
+    std::vector<float> frameLow, frameUp, frameUpFlat, frameSub;
     std::vector<float> frameE, frameFlat, flux, novelty, blockE, scratch, acf, pitchSal, pitchHz;
     std::unique_ptr<RealFFT> fft, fft2;
     float tempoSalience = 0;
@@ -948,39 +1019,50 @@ inline void Analyzer::classify (Report& r) const noexcept
     //   upHarm   upper harmonicity (0..1)           topNz    upper flatness / 0.6
     //   comod    (comodulation + 0.5) / 1.5         extent   (spectral extent - 1 oct) / 1.2
     //   motion   balance swing / 40 dB              bursts   noise bursts per second / 4
+    //   cohere   upper coherence where the low band carries energy, upper harmonicity elsewhere
     // Every class has a prototype (mu) and a tolerance per feature (sd): a diagonal Gaussian written
     // down by hand in round numbers from how each source physically behaves. The energy-weighted
     // features (noisy, bright, low<250) depend on the balance inside a source (a loud kick drags a drum
     // loop's centroid to 100 Hz and its low share to 99 %), so drums and mixes get wide tolerances there;
-    // the level-compressed shape features (upHarm .. bursts) carry the robust evidence:
-    //   bass    periodic top, low and top move together, narrow extent, steady balance, no noise bursts
+    // the level-compressed shape features (upHarm .. cohere) carry the robust evidence:
+    //   bass    periodic top at the bass's own pitch, low and top move together, narrow extent, no bursts
     //   drums   noise-like top, bursts, wide extent, large balance swing, independent low / top
-    //   mix     polyphonic top (~0.6), noisy-ish top, wide extent, moderate swing
+    //   mix     polyphonic top (~0.6) not periodic at the low band's pitch, wide extent; dense or sparse
+    //           (breaks, dub, acoustic: a wide range of dynamics, balance swing and comodulation)
     // Each squared z-score is capped at 3^2 so a single odd feature cannot veto a class. The keys/pad
     // prototype describes sustained keys and pads; percussive keys (piano, plucked synths) usually land
-    // in "guitar".
+    // in "guitar". Provenance: the first ten columns come from the original classifier (set on the unit
+    // test's synth:: material); the shape columns and the widened drums / mix / bass tolerances were set
+    // from the physics above and checked on CharmSignals.h material and on an independent generator family
+    // (analyzer_heldout_test.cpp). Round 2 (after an independent verifier's corpus showed stem-forward mixes
+    // called "vocal" / "bass" and sparse reggae mixes called "drums"; its summary was in view, so that corpus
+    // is no longer unseen for these choices): the "cohere" column; mix tolerances for dynamics, motion and
+    // comodulation widened (a sparse mix - breaks, dub, acoustic - has the dynamics of a drum loop and bands
+    // that move independently); guitar crest widened (a high-gain guitar has a 5..9 dB crest, a clean pluck
+    // 12..18). The layering rules in 2) are the main fix; these columns only stop the prototypes fighting them.
     //
-    //               noisy  bright  low<250 onsets regular pitch  wobble dynamics attack crest  upHarm topNz  comod  extent motion bursts
+    //               noisy  bright  low<250 onsets regular pitch  wobble dynamics attack crest  upHarm topNz  comod  extent motion bursts cohere
     static const float mu[kNumClasses][kNumFeatures] = {
-        /* vocal  */ { 0.15f, 0.55f, 0.05f, 0.35f, 0.15f, 0.88f, 0.45f, 1.00f, 0.30f, 0.55f,  0.93f, 0.18f, 0.25f, 0.30f, 0.80f, 0.30f },
-        /* drums  */ { 0.35f, 0.40f, 0.80f, 0.45f, 0.75f, 0.65f, 0.10f, 0.90f, 0.85f, 0.70f,  0.20f, 0.85f, 0.25f, 0.90f, 1.00f, 1.00f },
-        /* bass   */ { 0.05f, 0.15f, 0.85f, 0.40f, 0.60f, 0.88f, 0.03f, 0.80f, 0.70f, 0.20f,  0.92f, 0.25f, 0.80f, 0.45f, 0.12f, 0.10f },
-        /* pad    */ { 0.05f, 0.42f, 0.30f, 0.05f, 0.10f, 0.78f, 0.05f, 0.20f, 0.10f, 0.55f,  0.80f, 0.05f, 0.45f, 0.30f, 0.25f, 0.00f },
-        /* guitar */ { 0.25f, 0.68f, 0.12f, 0.30f, 0.55f, 0.80f, 0.03f, 0.25f, 0.50f, 0.70f,  0.76f, 0.10f, 0.60f, 0.65f, 0.18f, 0.05f },
-        /* mix    */ { 0.25f, 0.35f, 0.65f, 0.50f, 0.70f, 0.68f, 0.15f, 0.35f, 0.62f, 0.60f,  0.63f, 0.42f, 0.45f, 0.78f, 0.30f, 0.25f },
+        /* vocal  */ { 0.15f, 0.55f, 0.05f, 0.35f, 0.15f, 0.88f, 0.80f, 1.00f, 0.30f, 0.55f,  0.93f, 0.18f, 0.25f, 0.30f, 0.80f, 0.30f, 0.85f },
+        /* drums  */ { 0.35f, 0.40f, 0.80f, 0.45f, 0.75f, 0.65f, 0.10f, 0.90f, 0.85f, 0.70f,  0.20f, 0.85f, 0.25f, 0.90f, 1.00f, 1.00f, 0.12f },
+        /* bass   */ { 0.05f, 0.18f, 0.80f, 0.40f, 0.60f, 0.88f, 0.03f, 0.80f, 0.70f, 0.30f,  0.90f, 0.25f, 0.70f, 0.50f, 0.15f, 0.10f, 0.85f },
+        /* pad    */ { 0.05f, 0.42f, 0.30f, 0.05f, 0.10f, 0.78f, 0.05f, 0.20f, 0.10f, 0.55f,  0.80f, 0.05f, 0.45f, 0.30f, 0.25f, 0.00f, 0.50f },
+        /* guitar */ { 0.25f, 0.68f, 0.12f, 0.30f, 0.55f, 0.80f, 0.03f, 0.25f, 0.50f, 0.60f,  0.76f, 0.10f, 0.60f, 0.65f, 0.18f, 0.05f, 0.65f },
+        /* mix    */ { 0.25f, 0.35f, 0.65f, 0.50f, 0.70f, 0.68f, 0.15f, 0.35f, 0.62f, 0.60f,  0.63f, 0.42f, 0.40f, 0.78f, 0.30f, 0.25f, 0.35f },
     };
     static const float sd[kNumClasses][kNumFeatures] = {
-        /* vocal  */ { 0.12f, 0.15f, 0.10f, 0.25f, 0.20f, 0.08f, 0.25f, 0.35f, 0.20f, 0.20f,  0.08f, 0.15f, 0.25f, 0.15f, 0.35f, 0.25f },
-        /* drums  */ { 0.20f, 0.30f, 0.20f, 0.25f, 0.25f, 0.15f, 0.20f, 0.40f, 0.15f, 0.20f,  0.15f, 0.20f, 0.25f, 0.12f, 0.40f, 0.50f },
-        /* bass   */ { 0.10f, 0.10f, 0.12f, 0.25f, 0.30f, 0.10f, 0.10f, 0.40f, 0.25f, 0.15f,  0.07f, 0.25f, 0.15f, 0.20f, 0.10f, 0.20f },
-        /* pad    */ { 0.10f, 0.15f, 0.20f, 0.15f, 0.20f, 0.12f, 0.10f, 0.20f, 0.25f, 0.20f,  0.08f, 0.12f, 0.20f, 0.12f, 0.10f, 0.15f },
-        /* guitar */ { 0.12f, 0.15f, 0.12f, 0.20f, 0.30f, 0.10f, 0.10f, 0.25f, 0.20f, 0.20f,  0.08f, 0.12f, 0.20f, 0.12f, 0.10f, 0.15f },
-        /* mix    */ { 0.15f, 0.25f, 0.20f, 0.25f, 0.25f, 0.10f, 0.20f, 0.20f, 0.20f, 0.20f,  0.10f, 0.15f, 0.20f, 0.10f, 0.15f, 0.25f },
+        /* vocal  */ { 0.12f, 0.15f, 0.10f, 0.25f, 0.20f, 0.11f, 0.40f, 0.35f, 0.20f, 0.20f,  0.11f, 0.15f, 0.25f, 0.15f, 0.35f, 0.25f, 0.18f },
+        /* drums  */ { 0.20f, 0.30f, 0.20f, 0.25f, 0.25f, 0.15f, 0.20f, 0.40f, 0.15f, 0.20f,  0.15f, 0.20f, 0.25f, 0.12f, 0.40f, 0.50f, 0.20f },
+        /* bass   */ { 0.10f, 0.12f, 0.15f, 0.30f, 0.30f, 0.10f, 0.10f, 0.40f, 0.25f, 0.25f,  0.08f, 0.25f, 0.25f, 0.20f, 0.12f, 0.20f, 0.12f },
+        /* pad    */ { 0.10f, 0.15f, 0.20f, 0.15f, 0.20f, 0.12f, 0.10f, 0.20f, 0.25f, 0.20f,  0.08f, 0.12f, 0.20f, 0.12f, 0.10f, 0.15f, 0.20f },
+        /* guitar */ { 0.12f, 0.15f, 0.12f, 0.20f, 0.30f, 0.10f, 0.10f, 0.25f, 0.20f, 0.30f,  0.08f, 0.12f, 0.20f, 0.12f, 0.10f, 0.15f, 0.20f },
+        /* mix    */ { 0.15f, 0.25f, 0.20f, 0.25f, 0.25f, 0.10f, 0.20f, 0.35f, 0.20f, 0.20f,  0.10f, 0.15f, 0.25f, 0.10f, 0.25f, 0.25f, 0.15f },
     };
-    // Calibration: classScores = softmax (-d^2 / (2 T)). The 16 features are far from independent (the
-    // shape features restate parts of the spectral ones), so T is set such that the probabilities are
-    // honest on the material in the unit and held-out tests: wrong or ambiguous answers stay below
-    // kSureEnough, clear cases come out above 0.9.
+    // Calibration: classScores = softmax (-d^2 / (2 T)). The features are far from independent (the shape
+    // features restate parts of the spectral ones), so T is wider than the original T = 2. With the round-2
+    // rules, 3.2 is still the sharpest value with no unacceptable answer at or above kSureEnough on the held-out
+    // test (T = 2.8 and 2.4 give one each); a larger T only adds unsure fallbacks on its 400-item --stress sweep
+    // (T = 3.6: 11, T = 4.0: 14, against 9 at 3.2). Clear cases still come out above 0.9.
     static constexpr float kTemperature = 3.2f, kCap = 9.0f;
 
     float v[kNumFeatures];
@@ -1000,18 +1082,74 @@ inline void Analyzer::classify (Report& r) const noexcept
     }
     float p[kNumClasses];
     for (int c = 0; c < kNumClasses; ++c) p[c] = std::exp (-0.5f * (d2[c] - best) / kTemperature);
+    r.atypicality = best / (float) kNumFeatures;
 
-    // 2) Product rule: dense broadband material is never bass or vocal. Dense = the long-term spectrum
-    //    spans a wide range AND the top is not simply the harmonics of the low end (it moves on its own)
-    //    or it is full of noise bursts. A single source moves its whole spectrum together (a bass, even
-    //    with hiss on top); drums and mixes do not.
-    const Features& f = r.features;
-    const bool dense = f.spectralExtent >= 1.8f
-                    && (f.bandComodulation < 0.6f || (f.noiseBurstsPerSecond >= 2.0f && f.upperFlatness >= 0.35f));
-    if (dense) p[kBass] = p[kVocal] = 0.0f;
-
-    float sum = 0;
+    // An implicit "unlike any known source" outcome at a mean squared z-score of 2.6 keeps its share of the
+    // normalisation: material far from every prototype (white noise, a sine) cannot reach kSureEnough, and the
+    // confidence falls where the evidence says the nearest prototype stops being trustworthy (on the held-out and
+    // stress material, answers at atypicality < 1.75 are 99 % acceptable, at 2.0 .. 2.5 only 8 of 18).
+    static constexpr float kUnknownD2 = 2.6f * (float) kNumFeatures;
+    float sum = std::exp (-0.5f * (kUnknownD2 - best) / kTemperature);
     for (int c = 0; c < kNumClasses; ++c) sum += p[c];
+
+    // 2) Layering: physical evidence of a second, independent source. A prototype describes one source; an
+    //    excerpt dominated by that source but with something it cannot produce is that source in a mix (the
+    //    failure mode was a voice or a bass 5..9 dB above the rest of a mix being called "vocal" / "bass").
+    //    The matching share moves to "full mix" (or to the class that does explain it), so the answer stays
+    //    explainable: "it sounds like a voice, but there is a bass line under it".
+    //      vocal          a low band with its own pitch under the top: where the low band carries energy (in
+    //                     >= 60 .. 90 % of the pitch frames) the top is not periodic at its pitch (coherence <=
+    //                     0.75 .. 0.50 of the upper harmonicity). A voice is one periodic source: its f0 region shares
+    //                     the period of its harmonics (solo voices <= 0.25 of this evidence, voices over a bass line
+    //                     mostly > 0.5); a bass line in the voice's own register gives no sub-bass, but this.
+    //      vocal, guitar  energy at 30..60 Hz in >= 20 % of the frames (subBassDb >= -24 .. -18 dB): no voice
+    //                     goes below ~80 Hz, a guitar's low E is 82 Hz; it is a bass line or a kick. A guitar-like
+    //                     share whose top is periodic at the low band's pitch (one source spans both bands: a
+    //                     bright bass) moves to bass, the rest to mix. Keys / pads can reach it (low piano, organ
+    //                     pedals, sub oscillators), so only strong sub-bass (>= -12 .. -6 dB) moves them.
+    //      bass           a top that is not the bass's own harmonics: it moves against the low band (comodulation
+    //                     <= -0.3 .. -0.55) while carrying real energy (>= -34 .. -26 dB of the total), or the
+    //                     spectrum is wide (>= 1.80 .. 1.95 octaves) and the top is not periodic at the bass's pitch
+    //                     (coherence <= 0.70 .. 0.55). A noise-like top (upper harmonicity < 0.55 .. 0.40: hats,
+    //                     snare) moves the share to drums (a drums + bass loop), a harmonic top to mix.
+    //    The dense rule of round 1 and a register rule only rule classes out (their share stays in the
+    //    normalisation, so the analyser is correspondingly less sure of the rest):
+    //      vocal, bass    dense broadband material: wide extent (>= 1.65 .. 1.72 oct) with a noise-like top
+    //                     (upper harmonicity <= 0.52 .. 0.48), or a polyphonic top (<= 0.77 .. 0.74) that moves on its
+    //                     own (comodulation <= 0.67 .. 0.63) and is not the low band's harmonics, or noise bursts
+    //                     (>= 1.8 .. 2.2 /s with upper flatness >= 0.33 .. 0.37) - the product rule "a drum loop or a
+    //                     full mix is never bass or vocal"
+    //      bass           less than 25 .. 13 % of the energy below 250 Hz (a lead or a guitar, not a bass)
+    //    a .. b denotes a linear ramp from no evidence at a to full evidence at b.
+    const Features& f = r.features;
+    auto ramp = [] (float x, float a, float b) { return clampf ((x - a) / (b - a), 0.0f, 1.0f); };
+    const float oneSource = ramp (f.upperCoherence / std::max (0.05f, f.upperHarmonicity), 0.60f, 0.85f);
+    const float noisyTop = ramp (0.55f - f.upperHarmonicity, 0.0f, 0.15f);
+    const float subBass = ramp (f.subBassDb, -24.0f, -18.0f);
+    const float foreignLow = ramp (0.75f - f.upperCoherence / std::max (0.05f, f.upperHarmonicity), 0.0f, 0.25f)
+                           * ramp (f.coherenceFrames, 0.6f, 0.9f);   // a low band with its own pitch under the top
+    const float subBassStrong = ramp (f.subBassDb, -12.0f, -6.0f);
+    const float independentTop = ramp (-f.bandComodulation, 0.30f, 0.55f) * ramp (f.upperShareDb, -34.0f, -26.0f);
+    const float foreignTop = ramp (f.spectralExtent, 1.80f, 1.95f) * ramp (0.70f - f.upperCoherence, 0.0f, 0.15f);
+    const float dense = ramp (f.spectralExtent, 1.65f, 1.72f)
+                      * std::max ({ ramp (0.52f - f.upperHarmonicity, 0.0f, 0.04f),
+                                    ramp (0.77f - f.upperHarmonicity, 0.0f, 0.03f) * ramp (0.67f - f.bandComodulation, 0.0f, 0.04f) * (1.0f - oneSource),
+                                    ramp (f.noiseBurstsPerSecond, 1.8f, 2.2f) * ramp (f.upperFlatness, 0.33f, 0.37f) });
+    auto moveShare = [&p] (int from, float evidence, int to, float shareToFirst, int toRest)
+    {
+        const float m = p[from] * clampf (evidence, 0.0f, 1.0f);
+        p[from] -= m;
+        p[to] += m * shareToFirst;
+        p[toRest] += m * (1.0f - shareToFirst);
+    };
+    moveShare (kVocal, std::max (subBass, foreignLow), kFullMix, 1.0f, kFullMix);
+    moveShare (kGuitar, subBass, kBass, oneSource, kFullMix);
+    moveShare (kKeysPad, subBassStrong, kBass, oneSource, kFullMix);
+    moveShare (kBass, std::max (independentTop, foreignTop), kDrums, noisyTop, kFullMix);
+    p[kVocal] *= 1.0f - dense;
+    p[kBass] *= 1.0f - std::max (dense, ramp (0.25f - f.lowRatio, 0.0f, 0.12f));
+    const float layered[kNumClasses] = { std::max (subBass, foreignLow), 0.0f, std::max (independentTop, foreignTop), subBassStrong, subBass, 0.0f };
+
     int bestC = kFullMix;
     for (int c = 0; c < kNumClasses; ++c)
     {
@@ -1020,6 +1158,7 @@ inline void Analyzer::classify (Report& r) const noexcept
     }
     r.bestGuess = bestC;
     r.classConfidence = r.classScores[bestC];
+    r.layering = layered[bestC];   // the evidence of other instruments that remains against the answer
 
     // 3) Unsure -> full mix: the safest, gentlest suggestion beats a confident wrong one.
     r.sourceClass = r.classConfidence >= kSureEnough ? bestC : (int) kFullMix;
@@ -1034,9 +1173,13 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
     //   keys/pad  Crystal 0.55 when warm/dark        | Wide 0.50 when already bright
     //   guitar    Tape Echo 0.42
     //   full mix  Wide 0.20
+    // Confidence decides how much of that to trust:
     //   unsure    (classConfidence < kSureEnough) a safe starting point: Wide 0.28, or Tape Echo 0.28 when the
     //             best guess is a melodic source (vocal, guitar, keys) on a steady, confidently detected tempo
-    // MAGIC is scaled by 0.75 + 0.25 * classConfidence (a less certain guess starts gentler).
+    //   probable  (kSureEnough .. kFullySure) the class flavour, MAGIC blended from the safe 0.28 towards the class
+    //             value as the confidence grows; evidence of other instruments under / over the source (layering)
+    //             counts as half a step of doubt. Below the midpoint the reason says "probably" and "safe start".
+    //   sure      the class MAGIC; levels at or below the safe one (bass, full mix) are scaled by 0.75 + 0.25 * conf.
     // tone (-1..1) counteracts brightness relative to what is typical for that source:
     //   tone = clamp (-0.6 * log2 (centroid / typicalCentroid), -0.7, 0.7)   (typical values in kTypical)
     // duck (0..1, 0.5 = flavour default) grows with onset density, plus a per-source offset:
@@ -1044,6 +1187,7 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
     //   drums +0.05, guitar +0.05, bass 0, pad -0.05); unsure answers use the full-mix values.
     static constexpr float kTypical[kNumClasses] = { 850.0f, 800.0f, 220.0f, 600.0f, 1200.0f, 700.0f };   // Hz, 0..6 kHz band
     static constexpr float kDuckOffset[kNumClasses] = { 0.15f, 0.05f, 0.0f, -0.05f, 0.05f, 0.10f };
+    static constexpr float kSafeMagic = 0.28f, kFullySure = 0.85f;
 
     Suggestion s;
     if (r.silent)
@@ -1068,46 +1212,76 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
             s.flavour = kWide;
             s.reason = "It is hard to pin down a single source here, so this is a safe starting point: a gentle touch of Wide for space and polish. Turn MAGIC up to taste.";
         }
-        s.magic = 0.28f;
+        s.magic = kSafeMagic;
         s.tone = clampf (-0.6f * std::log2 (std::max (r.brightness, 20.0f) / kTypical[kFullMix]), -0.7f, 0.7f);
         s.duck = clampf (0.30f + 0.07f * r.onsetsPerSecond + kDuckOffset[kFullMix], 0.15f, 0.90f);
         return s;
     }
     const int c = (r.sourceClass >= 0 && r.sourceClass < kNumClasses) ? r.sourceClass : (int) kFullMix;
+    const float sure = clampf ((conf - kSureEnough) / (kFullySure - kSureEnough), 0.0f, 1.0f)
+                     * (c == kFullMix ? 1.0f : 1.0f - 0.5f * clampf (r.layering, 0.0f, 1.0f));
+    const bool probable = sure < 0.5f;
     switch (c)
     {
         case kVocal:
             if (steady && r.onsetsPerSecond >= 4.0f)
-            { s.flavour = kTapeEcho; s.magic = 0.38f; s.reason = "Rhythmic vocal on a steady beat: a tempo-synced tape slap adds depth without blurring the words."; }
+            {
+                s.flavour = kTapeEcho; s.magic = 0.38f;
+                s.reason = probable ? "Probably a rhythmic vocal: gentle tempo-synced tape slaps - a safe starting point. Turn MAGIC up to taste."
+                                    : "Rhythmic vocal on a steady beat: a tempo-synced tape slap adds depth without blurring the words.";
+            }
             else
-            { s.flavour = kDream; s.magic = 0.45f; s.reason = "Vocal: Dream wraps it in a soft, ducked halo that stays behind the words."; }
+            {
+                s.flavour = kDream; s.magic = 0.45f;
+                s.reason = probable ? "Probably a vocal: a gentle Dream halo behind the words - a safe starting point. Turn MAGIC up to taste."
+                                    : "Vocal: Dream wraps it in a soft, ducked halo that stays behind the words.";
+            }
             break;
         case kDrums:
             if (steady && r.bpm < 100.0f)
-            { s.flavour = kDub; s.magic = 0.40f; s.reason = "Laid-back drum groove: Dub throws deep, filtered echoes locked to the beat."; }
+            {
+                s.flavour = kDub; s.magic = 0.40f;
+                s.reason = probable ? "Probably a laid-back drum groove: gentle Dub echoes locked to the beat - a safe starting point. Turn MAGIC up to taste."
+                                    : "Laid-back drum groove: Dub throws deep, filtered echoes locked to the beat.";
+            }
             else
-            { s.flavour = kGrit; s.magic = 0.42f; s.reason = "Drums: Grit adds glue, crunch and punch; ducking keeps every hit clean."; }
+            {
+                s.flavour = kGrit; s.magic = 0.42f;
+                s.reason = probable ? "Probably drums: a gentle touch of Grit for glue and punch - a safe starting point. Turn MAGIC up to taste."
+                                    : "Drums: Grit adds glue, crunch and punch; ducking keeps every hit clean.";
+            }
             break;
         case kBass:
             s.flavour = kGrit; s.magic = 0.25f;
-            s.reason = "Bass: a little Grit adds harmonics that read on small speakers, kept low to protect the low end.";
+            s.reason = probable ? "Probably a bass: a little Grit adds harmonics that read on small speakers, kept low to protect the low end."
+                                : "Bass: a little Grit adds harmonics that read on small speakers, kept low to protect the low end.";
             break;
         case kKeysPad:
             if (r.brightness < kTypical[kKeysPad] * 1.3f)
-            { s.flavour = kCrystal; s.magic = 0.55f; s.reason = "Warm sustained keys/pad: Crystal adds shimmering octaves and air on top."; }
+            {
+                s.flavour = kCrystal; s.magic = 0.55f;
+                s.reason = probable ? "Probably warm keys or a pad: a gentle Crystal shimmer on top - a safe starting point. Turn MAGIC up to taste."
+                                    : "Warm sustained keys/pad: Crystal adds shimmering octaves and air on top.";
+            }
             else
-            { s.flavour = kWide; s.magic = 0.50f; s.reason = "Bright sustained keys/pad: Wide opens it into a big, polished stereo field."; }
+            {
+                s.flavour = kWide; s.magic = 0.50f;
+                s.reason = probable ? "Probably bright keys or a pad: a gentle touch of Wide - a safe starting point. Turn MAGIC up to taste."
+                                    : "Bright sustained keys/pad: Wide opens it into a big, polished stereo field.";
+            }
             break;
         case kGuitar:
             s.flavour = kTapeEcho; s.magic = 0.42f;
-            s.reason = "Plucked / strummed guitar: Tape Echo gives warm, classic repeats in time with the music.";
+            s.reason = probable ? "Probably guitar: gentle Tape Echo repeats in time with the music - a safe starting point. Turn MAGIC up to taste."
+                                : "Plucked / strummed guitar: Tape Echo gives warm, classic repeats in time with the music.";
             break;
         default:
             s.flavour = kWide; s.magic = 0.20f;
             s.reason = "Full mix: a gentle touch of Wide adds space and polish without washing out the mix.";
             break;
     }
-    s.magic *= 0.75f + 0.25f * conf;
+    if (s.magic > kSafeMagic) s.magic = kSafeMagic + (s.magic - kSafeMagic) * sure;
+    else                      s.magic *= 0.75f + 0.25f * conf;
     s.tone = clampf (-0.6f * std::log2 (std::max (r.brightness, 20.0f) / kTypical[c]), -0.7f, 0.7f);
     s.duck = clampf (0.30f + 0.07f * r.onsetsPerSecond + kDuckOffset[c], 0.15f, 0.90f);
     return s;

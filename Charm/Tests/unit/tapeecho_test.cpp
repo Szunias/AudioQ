@@ -809,7 +809,7 @@ void testCpu()
         double best = 1e9;
         for (int r = 0; r < 7; ++r) best = std::min (best, timeIt ([&] { o = run (fx, nL, nR, 512); }));
         const double pct = 100.0 * best / secs;
-        check (pct < 1.0, "CPU < 1 % of one core", "%-16s %.3f %%", c.name, pct);
+        check (pct < 1.0 * cpuGateScale(), "CPU < 1 % of one core", "%-16s %.3f %%", c.name, pct);
     }
 }
 } // namespace

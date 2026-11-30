@@ -92,9 +92,13 @@ public:
         reset();
     }
 
-    void reset()
+    /** Registers the delay memory for an incremental clear (see ClearSpans). Call after prepare(). */
+    void collectAudioBuffers (ClearSpans& c) { for (auto& d : line) c.add (d.buf); }
+
+    /** clearAudio = false leaves the delay memory to the caller's ClearSpans (process only after it finished). */
+    void reset (bool clearAudio = true)
     {
-        for (auto& d : line) d.reset();
+        for (auto& d : line) { if (clearAudio) d.reset(); else d.write = 0; }
         ic1[0] = ic1[1] = ic2[0] = ic2[1] = 0.0f;
         vlp[0] = vlp[1] = 0.0f;
 
@@ -135,6 +139,16 @@ public:
     void process (float* left, float* right, int numSamples) noexcept
     {
         if (! prepared || numSamples <= 0) return;
+
+        if (freshAfterReset)
+        {
+            // reset() ran with whatever targets the previous session left; the first block after it starts
+            // from the current targets, so the output after a reset never depends on earlier use
+            dPan = tgt.pan; dTrem = tgt.tremolo; dFilt = tgt.filter; dChor = tgt.chorus;
+            shapeS = tgt.shape; phaseOff = tgt.phase;
+            startDepths();
+            primeModulators();
+        }
 
         if (transportPending)
         {

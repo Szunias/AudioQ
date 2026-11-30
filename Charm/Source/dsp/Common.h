@@ -17,7 +17,10 @@ constexpr float kTwoPi = 6.28318530717958647692f;
 /** Exact comparison, for cache invalidation and sentinels (keeps -Wfloat-equal quiet where exactness is intended). */
 template <typename T> inline bool exactlyEqual (T a, T b) noexcept { return std::equal_to<T>{} (a, b); }
 
-inline float clampf (float v, float lo, float hi) noexcept { return v < lo ? lo : (v > hi ? hi : v); }
+/** NaN-safe clamp: a NaN maps to lo (so a poisoned parameter can never reach an index computation). */
+inline float clampf (float v, float lo, float hi) noexcept { return v >= lo ? (v <= hi ? v : hi) : lo; }
+/** v if finite, otherwise fallback. */
+inline float finiteOr (float v, float fallback) noexcept    { return std::isfinite (v) ? v : fallback; }
 inline float lerp (float a, float b, float t) noexcept     { return a + (b - a) * t; }
 inline float dbToGain (float db) noexcept                  { return std::pow (10.0f, db * 0.05f); }
 inline float gainToDb (float g) noexcept                   { return 20.0f * std::log10 (std::max (g, 1.0e-9f)); }
@@ -66,11 +69,47 @@ struct Ramp
         remaining = std::max (1, samples);
         step = (target - current) / (float) remaining;
     }
+    /** Re-arms only when the target actually moves, so a target that is re-sent every block finishes
+        as one linear ramp of `samples` (a fixed time) instead of restarting at every block boundary. */
+    void glideTo (float t, int samples) noexcept
+    {
+        if (std::abs (t - target) > 1.0e-7f) setTarget (t, samples);
+    }
     float next() noexcept
     {
         if (remaining > 0) { current += step; if (--remaining == 0) current = target; }
         return current;
     }
+};
+
+/** A list of audio buffers to zero incrementally: lets a module drop its state in a cheap "light" reset
+    on the audio thread and have the (multi-megabyte) delay memory cleared in bounded slices over the
+    following idle blocks. Spans are registered in prepare() (allocation happens there only). */
+struct ClearSpans
+{
+    struct Span { float* data; size_t size; };
+    std::vector<Span> spans;
+    size_t span = 0, pos = 0;
+    bool pending = false;
+
+    void clearList() { spans.clear(); span = pos = 0; pending = false; }
+    void add (std::vector<float>& v) { if (! v.empty()) spans.push_back ({ v.data(), v.size() }); }
+    void begin() noexcept { span = 0; pos = 0; pending = ! spans.empty(); }
+    /** Zeroes at most `budget` samples; returns the number zeroed. pending turns false when done. */
+    size_t step (size_t budget) noexcept
+    {
+        size_t done = 0;
+        while (pending && done < budget)
+        {
+            const Span& sp = spans[span];
+            const size_t k = std::min (budget - done, sp.size - pos);
+            std::fill (sp.data + pos, sp.data + pos + k, 0.0f);
+            pos += k; done += k;
+            if (pos >= sp.size) { pos = 0; if (++span >= spans.size()) pending = false; }
+        }
+        return done;
+    }
+    size_t total() const noexcept { size_t t = 0; for (const auto& sp : spans) t += sp.size; return t; }
 };
 
 /** RBJ biquad (transposed direct form II), per-channel state. */

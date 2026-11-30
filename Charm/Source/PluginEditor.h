@@ -55,6 +55,7 @@ private:
 
     std::vector<float> visWet, visDry;
     charm::CharmTelemetry telemetry;
+    double lastFrameMs = -1.0e9;   // when the last fresh telemetry frame arrived
     float accentPos = 0.0f;   // animated flavour index (cross-fade)
     juce::Image backdrop;     // cached background (grain + vignette), rebuilt on resize
     juce::Image bloom;        // low-resolution radial accent bloom, re-tinted when the accent moves

@@ -309,7 +309,7 @@ HeaderBar::HeaderBar (CharmAudioProcessor& p) : proc (p)
 
     bypassButton->setClickingTogglesState (true);
     if (auto* bp = proc.getAPVTS().getParameter (ParamIDs::bypass))
-        bypassAttachment = std::make_unique<juce::ButtonParameterAttachment> (*bp, *bypassButton, &proc.getUndoManager());
+        bypassAttachment = std::make_unique<juce::ButtonParameterAttachment> (*bp, *bypassButton, nullptr);   // bypass is not an undo step
 
     prevButton->onClick = [this] { proc.getPresets().previous(); updatePresetDisplay(); };
     nextButton->onClick = [this] { proc.getPresets().next(); updatePresetDisplay(); };
@@ -590,19 +590,23 @@ void HeaderBar::showSaveDialog()
     aw->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
     auto* raw = aw.get();
 
-    openDialog (std::move (aw), [this, raw] (int result)
+    const juce::String loadedUserName = current.factory ? juce::String() : current.name;
+    openDialog (std::move (aw), [this, raw, loadedUserName] (int result)
     {
         if (result != 1) return;
         const auto name = raw->getTextEditorContents ("name").trim();
         if (name.isEmpty()) return;
-        if (proc.getPresets().saveUser (name))
-            updatePresetDisplay();
-        else
-            juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<HeaderBar> (this)]
+        juce::Component::SafePointer<HeaderBar> safe (this);
+        if (PresetManager::userPresetExists (name) && name != loadedUserName)
+        {
+            // never overwrite another user preset silently (asked after this dialog has closed)
+            juce::MessageManager::callAsync ([safe, name]
             {
-                if (safe != nullptr)
-                    safe->showMessage ("Could not save", "CHARM could not write the preset file. Check that the preset folder is writable.");
+                if (safe != nullptr) safe->confirmOverwrite (name);
             });
+            return;
+        }
+        savePreset (name);
     });
 
     if (auto* ed = raw->getTextEditor ("name"))
@@ -610,6 +614,34 @@ void HeaderBar::showSaveDialog()
         ed->grabKeyboardFocus();
         ed->selectAll();
     }
+}
+
+void HeaderBar::savePreset (const juce::String& name)
+{
+    if (proc.getPresets().saveUser (name))
+        updatePresetDisplay();
+    else
+    {
+        juce::Component::SafePointer<HeaderBar> safe (this);   // (no init-capture: MSVC rejects it in nested lambdas)
+        juce::MessageManager::callAsync ([safe]
+        {
+            if (safe != nullptr)
+                safe->showMessage ("Could not save", "CHARM could not write the preset file. Check that the preset folder is writable.");
+        });
+    }
+}
+
+void HeaderBar::confirmOverwrite (const juce::String& name)
+{
+    auto aw = std::make_unique<juce::AlertWindow> ("Replace preset?",
+                                                   "A user preset called \"" + name + "\" already exists. Replace it with the current sound?",
+                                                   juce::MessageBoxIconType::NoIcon, nullptr);
+    aw->addButton ("Replace", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    aw->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+    openDialog (std::move (aw), [this, name] (int result)
+    {
+        if (result == 1) savePreset (name);
+    });
 }
 
 void HeaderBar::showMessage (const juce::String& title, const juce::String& text)

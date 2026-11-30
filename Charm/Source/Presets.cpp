@@ -74,7 +74,12 @@ void PresetManager::rescanUserPresets()
             p.factory = false;
             p.file = f;
             for (auto* e : xml->getChildWithTagNameIterator ("PARAM"))
-                p.values.push_back ({ e->getStringAttribute ("id"), (float) e->getDoubleAttribute ("value") });
+            {
+                // a missing, malformed or non-finite value falls back to the parameter's default in load()
+                const double v = e->getDoubleAttribute ("value", std::numeric_limits<double>::quiet_NaN());
+                if (std::isfinite (v))
+                    p.values.push_back ({ e->getStringAttribute ("id"), (float) v });
+            }
             presets.push_back (std::move (p));
         }
     }
@@ -94,8 +99,7 @@ void PresetManager::load (int index)
     index = juce::jlimit (0, (int) presets.size() - 1, index);
     const auto& p = presets[(size_t) index];
 
-    if (auto* um = apvts.undoManager)
-        um->beginNewTransaction ("Load preset " + p.name);
+    if (onBeginLoad) onBeginLoad();
 
     // Tempo settings, output trim and bypass belong to the session, not to the sound
     static const juce::StringArray keep { "BYPASS", "SYNC", "BPM", "OUTPUT", "THROW" };
@@ -107,17 +111,35 @@ void PresetManager::load (int index)
 
         float target = ranged->getDefaultValue();
         for (const auto& [id, value] : p.values)
-            if (id == ranged->getParameterID())
-                target = ranged->convertTo0to1 (value);
+            if (id == ranged->getParameterID() && std::isfinite (value))
+                target = ranged->convertTo0to1 (ranged->getNormalisableRange().snapToLegalValue (value));
 
         ranged->beginChangeGesture();
         ranged->setValueNotifyingHost (target);
         ranged->endChangeGesture();
     }
-    juce::ignoreUnused (apvts.copyState());   // flush into the open undo transaction
 
     current = index;
+    if (onEndLoad) onEndLoad (p.name);
     if (onChange) onChange();
+}
+
+void PresetManager::restoreCurrent (const juce::String& name, bool factory, int legacyIndex) noexcept
+{
+    if (name.isNotEmpty())
+        for (int i = 0; i < (int) presets.size(); ++i)
+            if (presets[(size_t) i].factory == factory && presets[(size_t) i].name == name)
+            {
+                current = i;
+                return;
+            }
+    setCurrentIndexFromState (legacyIndex);
+}
+
+bool PresetManager::userPresetExists (const juce::String& rawName)
+{
+    const auto name = rawName.trim().replaceCharacters ("/\\:*?\"<>|", "_________");
+    return name.isNotEmpty() && getUserPresetFolder().getChildFile (name + ".charmPreset").existsAsFile();
 }
 
 void PresetManager::next()     { load ((current + 1) % juce::jmax (1, (int) presets.size())); }

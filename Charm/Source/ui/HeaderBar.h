@@ -40,6 +40,8 @@ private:
     void showSaveDialog();
     void showAbout();
     void showMessage (const juce::String& title, const juce::String& text);
+    void savePreset (const juce::String& name);
+    void confirmOverwrite (const juce::String& name);
     void openDialog (std::unique_ptr<juce::AlertWindow>, std::function<void (int)> onResult);
     void updatePresetDisplay();
     bool soundDiffersFromPreset() const;

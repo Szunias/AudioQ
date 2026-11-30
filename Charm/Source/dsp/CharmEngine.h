@@ -11,6 +11,7 @@
 #include "TripleBuffer.h"
 #include "Telemetry.h"
 #include <atomic>
+#include <limits>
 
 /**
     CHARM engine: wires the modules along the flavour trajectory selected by MAGIC.
@@ -59,29 +60,53 @@ public:
             v->assign ((size_t) maxBlock, 0.0f);
 
         magicSmooth.setTime (0.03f, sr);
-        lastTilt = 1.0e9f;
         widthSplit = std::exp (-kTwoPi * 180.0f / sr);
+        rampLen = std::max (1, (int) std::lround (0.02f * sr));                  // 20 ms for every gain/width move
+        tiltCoef = 1.0f - std::exp (-(float) kTiltStep / (0.02f * sr));         // Tone glides with tau = 20 ms
+
+        clearer.clearList();
+        echo.collectAudioBuffers (clearer);
+        space.collectAudioBuffers (clearer);
+        motion.collectAudioBuffers (clearer);
         reset();
     }
 
-    void reset()
-    {
-        saturator.reset(); echo.reset(); space.reset(); motion.reset(); mixReady.reset();
-        meterIn.reset(); meterOut.reset(); autoGain.reset();
-        for (auto& b : tiltLow) b.reset();
-        for (auto& b : tiltHigh) b.reset();
-        sideLp = 0;
-        magicSmooth.reset (lastMagic);
-        widthRamp.reset (1.0f); echoGain.reset (0.0f); spaceGain.reset (0.0f); sendRamp.reset (0.0f);
-        outGain.reset (1.0f); throwSend.reset (1.0f); throwHold = 0;
-        first = true;
-    }
+    /** Full reset (clears all delay memory at once). Use off the audio thread or when the cost is acceptable. */
+    void reset() { resetState (true); }
+
+    /** Audio-thread reset: drops all state in a few microseconds and leaves the delay memory (several MB
+        at high rates) to be zeroed in slices by clearSome() over the following idle blocks. process()
+        finishes any remaining part first, so the engine never plays stale audio. */
+    void resetDeferred() { resetState (false); }
+    bool clearPending() const noexcept { return clearer.pending; }
+    /** Zeroes at most `samples` floats of pending delay memory; returns how many were zeroed. */
+    size_t clearSome (size_t samples) noexcept { return clearer.step (samples); }
+    size_t delayMemorySize() const noexcept { return clearer.total(); }
 
     /** In-place stereo processing. left/right may alias (mono: pass the same pointer twice). */
-    void process (float* left, float* right, int n, const Settings& s)
+    void process (float* left, float* right, int n, const Settings& in)
     {
+        if (clearer.pending) clearer.step (std::numeric_limits<size_t>::max());
+
+        // a malformed state or automation value must never reach the DSP as NaN / inf
+        Settings s = in;
+        s.magic = clampf (in.magic, 0.0f, 1.0f);           // clampf maps NaN to the lower bound
+        s.mix = clampf (in.mix, 0.0f, 1.0f);
+        s.duck = clampf (in.duck, 0.0f, 1.0f);
+        s.variation = clampf (in.variation, 0.0f, 1.0f);
+        s.throwAmount = clampf (in.throwAmount, 0.0f, 1.0f);
+        s.tone = std::isfinite (in.tone) ? clampf (in.tone, -1.0f, 1.0f) : 0.0f;
+        s.outputDb = std::isfinite (in.outputDb) ? clampf (in.outputDb, -24.0f, 24.0f) : 0.0f;
+        s.bpm = std::isfinite (in.bpm) ? clampf (in.bpm, 30.0f, 300.0f) : 120.0f;
+        if (! std::isfinite (in.ppq)) s.ppq = 0.0;
+
         for (int off = 0; off < n; off += maxBlock)
-            processChunk (left + off, right + off, std::min (maxBlock, n - off), s, left == right);
+        {
+            Settings sc = s;
+            if (s.playing && off > 0)   // each chunk carries the song position of its own first sample
+                sc.ppq = s.ppq + (double) off / (double) sr * (double) s.bpm / 60.0;
+            processChunk (left + off, right + off, std::min (maxBlock, n - off), sc, left == right);
+        }
     }
 
     const VisTap& getVisTap() const noexcept { return vis; }
@@ -97,6 +122,52 @@ public:
     ResolvedParams lastResolved() const noexcept { return current; }
 
 private:
+    static constexpr int kTiltStep = 16;          // Tone shelf coefficients are recomputed every 16 samples while gliding
+    static constexpr float kFoldMax = 2.0f;       // beat-synced echoes longer than this are folded down an octave...
+    static constexpr float kUnfold = 1.8f;        // ...and unfolded again only below this (hysteresis)
+
+    void resetState (bool clearAudio)
+    {
+        saturator.reset(); echo.reset (clearAudio); space.reset (clearAudio); motion.reset (clearAudio); mixReady.reset();
+        if (clearAudio) clearer.pending = false; else clearer.begin();
+        meterIn.reset(); meterOut.reset(); autoGain.reset();
+        for (auto& b : tiltLow) b.reset();
+        for (auto& b : tiltHigh) b.reset();
+        tiltFresh = true;
+        sideLp = 0;
+        magicSmooth.reset (lastMagic);
+        widthRamp.reset (1.0f); echoGain.reset (0.0f); spaceGain.reset (0.0f); sendRamp.reset (0.0f);
+        outGain.reset (1.0f); throwSend.reset (1.0f); spaceSend.reset (1.0f); throwHold = 0;
+        echoFold = 1.0f;
+        first = true;
+    }
+
+    /** Biquad coefficient set, interpolated per sample while Tone glides (no coefficient steps = no zipper). */
+    struct Coefs
+    {
+        float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+        void add (const Coefs& d) noexcept { b0 += d.b0; b1 += d.b1; b2 += d.b2; a1 += d.a1; a2 += d.a2; }
+        static Coefs from (const Biquad& q) noexcept { return { q.b0, q.b1, q.b2, q.a1, q.a2 }; }
+        static Coefs step (const Coefs& from, const Coefs& to, float inv) noexcept
+        {
+            return { (to.b0 - from.b0) * inv, (to.b1 - from.b1) * inv, (to.b2 - from.b2) * inv, (to.a1 - from.a1) * inv, (to.a2 - from.a2) * inv };
+        }
+    };
+    static float tdf2 (Biquad& st, const Coefs& c, float x) noexcept
+    {
+        const float y = c.b0 * x + st.z1;
+        st.z1 = sanitize (c.b1 * x - c.a1 * y + st.z2);
+        st.z2 = sanitize (c.b2 * x - c.a2 * y);
+        return y;
+    }
+    void tiltCoefs (float db, Coefs& lo, Coefs& hi) const noexcept
+    {
+        Biquad l, h;
+        l.set (Biquad::Type::lowShelf, 320.0f, 0.6f, -0.5f * db, sr);
+        h.set (Biquad::Type::highShelf, 3200.0f, 0.6f, 0.5f * db, sr);
+        lo = Coefs::from (l); hi = Coefs::from (h);
+    }
+
     void processChunk (float* L, float* R, int n, const Settings& s, bool mono)
     {
         // ---------------------------------------------------------------- parameters (block rate)
@@ -117,19 +188,51 @@ private:
         saturator.setParams (sp);
 
         TapeEcho::Params ep;
-        const float tL = p.echoBeatsL > 0 ? beatsToSeconds (p.echoBeatsL, bpm) : p.echoFreeMsL * 0.001f;
-        const float tR = p.echoBeatsR > 0 ? beatsToSeconds (p.echoBeatsR, bpm) : p.echoFreeMsR * 0.001f;
-        ep.timeL = clampf (fitEcho (tL), 0.01f, 2.0f);
-        ep.timeR = clampf (fitEcho (tR), 0.01f, 2.0f);
-        // THROW: the send is pushed while held; the tail is allowed to ring out after release
-        throwHold = std::max (clampf (s.throwAmount, 0.0f, 1.0f), throwHold * std::exp (-(float) n / (3.0f * sr)));
-        ep.feedback = clampf (p.feedback + 0.3f * throwHold * (1.0f - p.feedback), 0.0f, 1.0f);
+        const bool syncL = p.echoBeatsL > 0, syncR = p.echoBeatsR > 0;
+        const bool freeTime = ! syncL && ! syncR;   // Haas / slap times in ms (Wide): THROW goes to the Space instead
+        float tL = syncL ? beatsToSeconds (p.echoBeatsL, bpm) : p.echoFreeMsL * 0.001f;
+        float tR = syncR ? beatsToSeconds (p.echoBeatsR, bpm) : p.echoFreeMsR * 0.001f;
+        {
+            // Very long beat-synced echoes at slow tempi are folded down by octaves so they stay musical and fit
+            // the tape. Both sides share one factor (the L/R rhythm is kept) and the fold has hysteresis, so a
+            // tempo hovering at the boundary never flips it back and forth.
+            const float longest = std::max (syncL ? tL : 0.0f, syncR ? tR : 0.0f);
+            float f = echoFold;
+            while (longest * f > kFoldMax && f > 1.0f / 64.0f) f *= 0.5f;
+            while (f < 1.0f && longest * f * 2.0f < kUnfold) f *= 2.0f;
+            echoFold = f;
+            if (syncL) tL *= f;
+            if (syncR) tR *= f;
+        }
+        ep.timeL = clampf (tL, 0.01f, 2.0f);
+        ep.timeR = clampf (tR, 0.01f, 2.0f);
+
+        // THROW: the send is pushed while held; the return (and extra feedback) stays open afterwards so the
+        // thrown phrase rings out. New input after the release is normalised by that open return, so it reaches
+        // the output only at the flavour's own level (the next phrase is not thrown as well).
+        const float thr = s.throwAmount;
+        throwHold = std::max (thr, throwHold * std::exp (-(float) n / (3.0f * sr)));
+        float echoRet = p.echoLevel, echoSend = 1.0f, spaceRet = p.spaceLevel, spaceIn = 1.0f, decayBoost = 0.0f;
+        if (! freeTime)
+        {
+            ep.feedback = clampf (p.feedback + 0.3f * throwHold * (1.0f - p.feedback), 0.0f, 1.0f);
+            echoRet = std::max (p.echoLevel, 0.45f * throwHold);
+            echoSend = std::max (p.echoLevel, 0.45f * thr) * (1.0f + 1.5f * thr) / std::max (echoRet, 1.0e-6f);
+        }
+        else
+        {
+            // a 10-20 ms Haas line cannot ring out: throw into the Space (longer decay while the throw rings)
+            ep.feedback = p.feedback;
+            spaceRet = std::max (p.spaceLevel, 0.4f * throwHold);
+            spaceIn = std::max (p.spaceLevel, 0.4f * thr) * (1.0f + 1.5f * thr) / std::max (spaceRet, 1.0e-6f);
+            decayBoost = 2.5f * throwHold;
+        }
         ep.pingPong = p.pingPong; ep.lowCut = p.echoLowCut; ep.highCut = clampf (p.echoHighCut, 800.0f, 16000.0f);
         ep.age = p.age; ep.wow = p.wow; ep.diffusion = p.echoDiffusion; ep.width = p.echoWidth;
         echo.setParams (ep);
 
         Space::Params rp;
-        rp.size = p.size; rp.decay = p.decay; rp.damping = p.damping; rp.preDelay = p.preDelay;
+        rp.size = p.size; rp.decay = p.decay + decayBoost; rp.damping = p.damping; rp.preDelay = p.preDelay;
         rp.diffusion = p.spaceDiffusion; rp.modulation = p.modulation; rp.shimmer = p.shimmer;
         rp.shimmerInterval = p.shimmerInterval; rp.lowCut = p.spaceLowCut; rp.width = p.spaceWidth;
         space.setParams (rp);
@@ -144,24 +247,23 @@ private:
         dp.amount = p.duckAmount; dp.envelope = p.duckEnvelope; dp.release = p.duckRelease;
         mixReady.setParams (dp);
 
-        if (std::abs (p.wetTilt - lastTilt) > 0.01f)
-        {
-            lastTilt = p.wetTilt;
-            for (auto& b : tiltLow)  { const float z1 = b.z1, z2 = b.z2; b.set (Biquad::Type::lowShelf, 320.0f, 0.6f, -0.5f * p.wetTilt, sr); b.z1 = z1; b.z2 = z2; }
-            for (auto& b : tiltHigh) { const float z1 = b.z1, z2 = b.z2; b.set (Biquad::Type::highShelf, 3200.0f, 0.6f, 0.5f * p.wetTilt, sr); b.z1 = z1; b.z2 = z2; }
-        }
+        tiltTarget = p.wetTilt;
+        if (tiltFresh) { tiltSm = tiltTarget; tiltCoefs (tiltSm, loC, hiC); tiltFresh = false; }
 
-        widthRamp.setTarget (lerp (1.0f, p.bodyWidth, mix), n);
-        echoGain.setTarget (std::max (p.echoLevel, 0.45f * throwHold) * mix, n);
-        throwSend.setTarget (1.0f + 1.5f * clampf (s.throwAmount, 0.0f, 1.0f), n);
-        spaceGain.setTarget (p.spaceLevel * mix, n);
-        sendRamp.setTarget (p.echoToSpace, n);
+        // gains, width and sends move over a fixed 20 ms (or the block, if longer), independent of the host buffer
+        const int ramp = std::max (n, rampLen);
+        widthRamp.glideTo (lerp (1.0f, p.bodyWidth, mix), ramp);
+        echoGain.glideTo (echoRet * mix, ramp);
+        throwSend.glideTo (echoSend, ramp);
+        spaceGain.glideTo (spaceRet * mix, ramp);
+        spaceSend.glideTo (spaceIn, ramp);
+        sendRamp.glideTo (p.echoToSpace, ramp);
 
         // ---------------------------------------------------------------- input metering + dry copy
         float* dL = dryL.data(); float* dR = dryR.data();
         std::copy (L, L + n, dL);
         if (! mono) std::copy (R, R + n, dR); else std::copy (L, L + n, dR);
-        meterIn.process (dL, dR, n);
+        if (mono) meterIn.processMono (dL, n); else meterIn.process (dL, dR, n);
 
         // ---------------------------------------------------------------- body: drive + width
         float* bR = R;   // body right
@@ -191,20 +293,38 @@ private:
         float* siL = spaceInL.data(); float* siR = spaceInR.data();
         for (int i = 0; i < n; ++i)
         {
-            const float send = sendRamp.next();
-            siL[i] = L[i] + send * eL[i];
-            siR[i] = bR[i] + send * eR[i];
+            const float send = sendRamp.next(), in = spaceSend.next();
+            siL[i] = in * L[i] + send * eL[i];
+            siR[i] = in * bR[i] + send * eR[i];
         }
         float* rL = spaceL.data(); float* rR = spaceR.data();
         space.process (siL, siR, rL, rR, n);
 
         // ---------------------------------------------------------------- wet bus
         float* wL = wetL.data(); float* wR = wetR.data();
-        for (int i = 0; i < n; ++i)
+        for (int i0 = 0; i0 < n; i0 += kTiltStep)
         {
-            const float ge = echoGain.next(), gs = spaceGain.next();
-            wL[i] = tiltHigh[0].process (tiltLow[0].process (ge * eL[i] + gs * rL[i]));
-            wR[i] = tiltHigh[1].process (tiltLow[1].process (ge * eR[i] + gs * rR[i]));
+            const int i1 = std::min (n, i0 + kTiltStep);
+            Coefs dLo, dHi;   // per-sample coefficient increments (zero once the glide has settled)
+            Coefs endLo = loC, endHi = hiC;
+            const bool gliding = std::abs (tiltTarget - tiltSm) > 0.0f;
+            if (gliding)
+            {
+                tiltSm += (tiltTarget - tiltSm) * tiltCoef;
+                if (std::abs (tiltTarget - tiltSm) < 0.005f) tiltSm = tiltTarget;
+                tiltCoefs (tiltSm, endLo, endHi);
+                const float inv = 1.0f / (float) (i1 - i0);
+                dLo = Coefs::step (loC, endLo, inv);
+                dHi = Coefs::step (hiC, endHi, inv);
+            }
+            for (int i = i0; i < i1; ++i)
+            {
+                if (gliding) { loC.add (dLo); hiC.add (dHi); }
+                const float ge = echoGain.next(), gs = spaceGain.next();
+                wL[i] = tdf2 (tiltHigh[0], hiC, tdf2 (tiltLow[0], loC, ge * eL[i] + gs * rL[i]));
+                wR[i] = tdf2 (tiltHigh[1], hiC, tdf2 (tiltLow[1], loC, ge * eR[i] + gs * rR[i]));
+            }
+            loC = endLo; hiC = endHi;   // exact at the end of every sub-block
         }
         motion.process (wL, wR, n);
 
@@ -216,19 +336,26 @@ private:
 
         // ---------------------------------------------------------------- sum, loudness match, output
         for (int i = 0; i < n; ++i) { L[i] += wL[i]; bR[i] += wR[i]; }
-        meterOut.process (L, bR, n);
+        if (mono)
+        {
+            // measure what a mono host actually receives (the fold below), as one channel
+            float* fold = echoInL.data();   // free again once the echo has run
+            for (int i = 0; i < n; ++i) fold[i] = 0.5f * (L[i] + bR[i]);
+            meterOut.processMono (fold, n);
+        }
+        else meterOut.process (L, bR, n);
 
         const float inLufs = meterIn.shortTermLufs(), outLufs = meterOut.shortTermLufs();
         if (s.autoGain) autoGain.update (inLufs, outLufs, n);
         const float ag = s.autoGain ? autoGain.gain() : 1.0f;
-        outGain.setTarget (ag * dbToGain (clampf (s.outputDb, -24.0f, 24.0f)), n);
+        outGain.glideTo (ag * dbToGain (s.outputDb), ramp);
 
         double inE = 0, outE = 0;
         for (int i = 0; i < n; ++i)
         {
             const float g = outGain.next();
-            L[i] = safety (L[i] * g);
-            bR[i] = safety (bR[i] * g);
+            L[i] = safety (L[i] * g, std::abs (dL[i] * g));
+            bR[i] = safety (bR[i] * g, std::abs (dR[i] * g));
             inE += (double) dL[i] * dL[i] + (double) dR[i] * dR[i];
             outE += (double) L[i] * L[i] + (double) bR[i] * bR[i];
             vis.push (0.5f * (dL[i] + dR[i]), 0.5f * (wL[i] + wR[i]));
@@ -258,22 +385,17 @@ private:
         telemetry.publish();
     }
 
-    /** Very long beat-synced echoes at slow tempi are folded down by halving so they stay musical and fit the buffer. */
-    static float fitEcho (float seconds) noexcept
+    /** Safety soft knee against runaway feedback, relative to the dry level at the same sample: the dry
+        programme itself is never shaped (MAGIC 0 is an identity at any level, hot float signals pass), only
+        what the effect adds on top of it is limited. With the dry below -1 dBFS the result stays <= 0 dBFS. */
+    static float safety (float x, float dryAbs) noexcept
     {
-        while (seconds > 1.5f) seconds *= 0.5f;
-        return seconds;
-    }
-
-    /** Transparent below -1 dBFS; soft knee above, never exceeding 0 dBFS. Protects against self-oscillating feedback. */
-    static float safety (float x) noexcept
-    {
-        constexpr float knee = 0.891f;   // -1 dBFS
+        const float knee = std::max (0.891f, dryAbs);           // -1 dBFS, or the dry sample itself if hotter
+        const float ceil = std::max (1.0f, dryAbs + 0.109f);
         const float a = std::abs (x);
         if (a <= knee) return x;
-        const float over = (a - knee) / (1.0f - knee);
-        const float y = knee + (1.0f - knee) * fastTanh (over);
-        return std::copysign (std::min (y, 1.0f), x);
+        const float y = knee + (ceil - knee) * fastTanh ((a - knee) / (ceil - knee));
+        return std::copysign (std::min (y, ceil), x);
     }
 
     float sr = 48000.0f;
@@ -289,12 +411,16 @@ private:
 
     std::vector<float> dryL, dryR, monoR, echoInL, echoInR, echoL, echoR, spaceInL, spaceInR, spaceL, spaceR, wetL, wetR;
     std::array<Biquad, 2> tiltLow, tiltHigh;
-    float lastTilt = 1.0e9f;
+    float tiltSm = 0, tiltTarget = 0, tiltCoef = 0.05f;
+    Coefs loC, hiC;   // current wet tilt shelf coefficients (shared by both channels)
+    bool tiltFresh = true;
     float sideLp = 0, widthSplit = 0.97f;
     OnePole magicSmooth;
     float lastMagic = 0;
-    Ramp widthRamp, echoGain, spaceGain, sendRamp, outGain, throwSend;
-    float throwHold = 0;
+    int rampLen = 960;
+    Ramp widthRamp, echoGain, spaceGain, sendRamp, outGain, throwSend, spaceSend;
+    float throwHold = 0, echoFold = 1.0f;
+    ClearSpans clearer;
     bool first = true;
     double freeBeats = 0;
 

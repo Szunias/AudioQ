@@ -107,14 +107,15 @@ public:
             reset();
         }
         /** Clears the buffer; `phase` (0..1) offsets the grain clock (used to decorrelate L and R). */
-        void reset (double phase = 0.0) noexcept
+        void reset (double phase = 0.0, bool clearAudio = true) noexcept
         {
-            buf.reset();
+            if (clearAudio) buf.reset(); else buf.write = 0;
             p = phase - std::floor (phase);
             off[0] = off[1] = 0.0;
             restart[0] = restart[1] = false;
         }
         void push (float x) noexcept { buf.push (x); }
+        void collectAudioBuffers (ClearSpans& c) { c.add (buf.buf); c.add (ref); c.add (lin); }
 
         float process (float x, float ratio) noexcept
         {
@@ -260,16 +261,28 @@ public:
         reset();
     }
 
-    /** Clears all audio state; every smoothed parameter snaps to its current target on the next block. */
-    void reset() noexcept
+    /** Registers the delay memory for an incremental clear (see ClearSpans). Call after prepare(). */
+    void collectAudioBuffers (ClearSpans& c)
+    {
+        for (auto& l : lines) c.add (l.buf);
+        for (auto& a : loopAp) c.add (a.buf);
+        c.add (preL.buf); c.add (preR.buf);
+        for (int s = 0; s < kDiffStages; ++s) { c.add (apL[s].buf); c.add (apR[s].buf); }
+        shiftL.collectAudioBuffers (c); shiftR.collectAudioBuffers (c);
+    }
+
+    /** Clears all audio state; every smoothed parameter snaps to its current target on the next block.
+        clearAudio = false leaves the delay memory to the caller's ClearSpans (process only after it finished). */
+    void reset (bool clearAudio = true) noexcept
     {
         if (! prepared) return;
-        for (auto& l : lines) l.reset();
-        for (auto& a : loopAp) a.reset();
-        preL.reset(); preR.reset();
-        for (int s = 0; s < kDiffStages; ++s) { apL[s].reset(); apR[s].reset(); }
+        auto clr = [clearAudio] (auto& d) { if (clearAudio) d.reset(); else d.write = 0; };
+        for (auto& l : lines) clr (l);
+        for (auto& a : loopAp) clr (a);
+        clr (preL); clr (preR);
+        for (int s = 0; s < kDiffStages; ++s) { clr (apL[s]); clr (apR[s]); }
         hpL.reset(); hpR.reset();
-        shiftL.reset (0.0); shiftR.reset (0.25);
+        shiftL.reset (0.0, clearAudio); shiftR.reset (0.25, clearAudio);
         shLpL.reset(); shLpR.reset(); shHpL.reset(); shHpR.reset();
         shimRetL = shimRetR = 0.0f;
         shEnv = outEnv = 0.0f;

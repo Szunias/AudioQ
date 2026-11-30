@@ -4,6 +4,7 @@
 #include "dsp/CharmEngine.h"
 #include "dsp/Analyzer.h"
 #include "Presets.h"
+#include "ParamUndo.h"
 #include <atomic>
 #include <memory>
 
@@ -38,6 +39,7 @@ public:
     //==============================================================================
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
+    void reset() override;
     bool isBusesLayoutSupported (const BusesLayout&) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using AudioProcessor::processBlock;
@@ -49,7 +51,9 @@ public:
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 12.0; }
+    /** Worst case: Dub at MAGIC 1 with a high-feedback variation and 1.5 s echoes needs ~75 s to fall below
+        -90 dB; THROW held can sustain longer. A fixed, conservative value (hosts are not told about changes). */
+    double getTailLengthSeconds() const override { return 90.0; }
 
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
@@ -95,8 +99,11 @@ private:
     void setParam (const char* id, float plainValue);
     class ListenThread;
 
+    static constexpr size_t kClearSlice = 32768;   // delay memory zeroed per bypassed block (~128 KB)
+
     juce::UndoManager undoManager;
     juce::AudioProcessorValueTreeState apvts;
+    std::unique_ptr<ParamUndo> paramUndo;
     std::unique_ptr<PresetManager> presets;
 
     charm::CharmEngine engine;

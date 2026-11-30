@@ -40,7 +40,16 @@ public:
     static juce::File getUserPresetFolder();
 
     std::function<void()> onChange;
-    void setCurrentIndexFromState (int index) noexcept { current = index; }
+    /** Called around load() so the owner can record the whole load as one undo step. */
+    std::function<void()> onBeginLoad;
+    std::function<void (const juce::String& presetName)> onEndLoad;
+
+    /** Restores the selection saved with a session: by name and kind (the list order can change between
+        sessions as user presets are added); falls back to the clamped legacy index. */
+    void restoreCurrent (const juce::String& name, bool factory, int legacyIndex) noexcept;
+    void setCurrentIndexFromState (int index) noexcept { current = juce::jlimit (0, juce::jmax (0, (int) presets.size() - 1), index); }
+    /** True if a user preset file with this (sanitised) name already exists. */
+    static bool userPresetExists (const juce::String& name);
 
 private:
     void addFactoryPresets();

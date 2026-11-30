@@ -218,6 +218,9 @@ int main (int argc, char** argv)
                 expect (text.isNotEmpty(), "getText non-empty: " + name);
                 const float back = p->getValueForText (text);
                 expect (std::isfinite (back) && back >= 0.0f && back <= 1.0f, "getValueForText in range: " + name + " '" + text + "'");
+                // a typed value must land on the displayed setting (stepped/choice params may quantise)
+                expect (std::abs (back - v) < 0.01f || p->getText (back, 64) == text,
+                        "getValueForText round-trips: " + name + " '" + text + "' -> " + juce::String (back, 3));
             }
         }
 
@@ -326,30 +329,37 @@ int main (int argc, char** argv)
 
         for (auto* p : params)
             p->setValueNotifyingHost (p->getDefaultValue());
+        for (int k = 0; k < 25; ++k)   // let the host deliver everything the automation thread queued
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (20);
     }
 
     {
         section ("state round trip");
         juce::Random r (5);
-        auto& params = plugin->getParameters();
+        // A fresh instance: the fuzzed one can still receive values queued by the concurrent-automation thread
+        // through the host's parameter dispatcher at an unpredictable moment, which made this check flaky.
+        auto original = load (fm, desc, 48000.0, 512);
+        expect (original != nullptr, "fresh instance for the state test");
+        auto* subject = original != nullptr ? original.get() : plugin.get();
+        auto& params = subject->getParameters();
         // As in a host: change parameters while the processor is active; a VST3 processor
         // receives them inside process().
         {
-            plugin->setRateAndBufferSizeDetails (48000.0, 512);
-            plugin->prepareToPlay (48000.0, 512);
+            subject->setRateAndBufferSizeDetails (48000.0, 512);
+            subject->prepareToPlay (48000.0, 512);
             for (auto* p : params)
-                if (p != plugin->getBypassParameter())
+                if (p != subject->getBypassParameter())
                     p->setValueNotifyingHost (r.nextFloat());
-            juce::AudioBuffer<float> io (totalChannels (*plugin), 512);
+            juce::AudioBuffer<float> io (totalChannels (*subject), 512);
             juce::MidiBuffer midi;
-            for (int b = 0; b < 8; ++b) { io.clear(); plugin->processBlock (io, midi); }
-            plugin->releaseResources();
+            for (int b = 0; b < 8; ++b) { io.clear(); subject->processBlock (io, midi); }
+            subject->releaseResources();
         }
         for (int k = 0; k < 10; ++k)
             juce::MessageManager::getInstance()->runDispatchLoopUntil (20);
 
         juce::MemoryBlock state;
-        plugin->getStateInformation (state);
+        subject->getStateInformation (state);
         expect (state.getSize() > 0, "state not empty");
         if (std::getenv ("HV_DEBUG"))
         {
@@ -393,13 +403,29 @@ int main (int argc, char** argv)
                             "parameter restored: " + key + " (" + v1[key] + " vs " + v2[key] + ")");
             std::printf ("  %d parameters compared through the saved state\n", v1.size());
 
-            auto a = renderDeterministic (*plugin, 48000.0, 512, 1.0, 11);
+            juce::StringArray before;
+            for (int k = 0; k < params.size(); ++k)
+                before.add (params[k]->getName (16) + " " + juce::String (params[k]->getValue(), 4) + "/" + juce::String (p2[k]->getValue(), 4));
+            auto a = renderDeterministic (*subject, 48000.0, 512, 1.0, 11);
             auto b = renderDeterministic (*second, 48000.0, 512, 1.0, 11);
             double maxDiff = 0.0;
+            int firstDiff = -1;
             for (int ch = 0; ch < a.getNumChannels(); ++ch)
                 for (int i = 0; i < a.getNumSamples(); ++i)
-                    maxDiff = juce::jmax (maxDiff, (double) std::abs (a.getSample (ch, i) - b.getSample (ch, i)));
+                {
+                    const double d = std::abs (a.getSample (ch, i) - b.getSample (ch, i));
+                    if (d > 1.0e-6 && (firstDiff < 0 || i < firstDiff)) firstDiff = i;
+                    maxDiff = juce::jmax (maxDiff, d);
+                }
             std::printf ("  restored instance max sample difference %.3g\n", maxDiff);
+            if (maxDiff >= 1.0e-6)
+            {
+                std::printf ("    first differing sample %d; host-side values (original/restored) before rendering: %s\n",
+                             firstDiff, before.joinIntoString (", ").toRawUTF8());
+                juce::StringArray sv;
+                for (auto& key : v1.getAllKeys()) sv.add (key + " " + v1[key] + "/" + v2[key]);
+                std::printf ("    saved state values (original/restored): %s\n", sv.joinIntoString (", ").toRawUTF8());
+            }
             expect (maxDiff < 1.0e-6, "restored instance renders identically");
 
             // garbage state must not crash

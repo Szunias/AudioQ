@@ -39,10 +39,12 @@ Echo times follow the host tempo (or the tempo Listen detected when there is no 
 - **Mix-Ready**: how strongly the effect gets out of the source's way (50 % is the flavour's default, 0 is off).
 - **Output** and **Auto Gain**.
 - **Tempo**: host tempo when available, otherwise a manual BPM.
-- **THROW**: hold to throw the current phrase into the echoes (dub style); release and the tail rings out.
+- **THROW**: hold to throw the current phrase into the echoes (dub style); release and the tail rings out, while
+  the next phrase stays at the flavour's normal level. In Wide (Haas delays) the throw goes into the space.
 - **Surprise**: a new, reproducible variation of the current flavour (echo divisions, shimmer interval, motion rate);
   Shift-click also picks a different flavour.
-- Presets (12 factory, user presets as `.charmPreset` files), undo/redo, resizable UI (75–200 %).
+- Presets (12 factory, user presets as `.charmPreset` files), undo/redo of your own edits (host automation,
+  THROW and bypass never land in the history), resizable UI (75–200 %).
 
 ## Signal flow
 
@@ -79,5 +81,5 @@ Pass `-DJUCE_DIR=/path/to/JUCE` to use a local JUCE checkout. Targets: `Charm_VS
 - `CharmRender --out charm-demo --magic-sweep` renders every factory preset over matching material, plus a MAGIC sweep
   per flavour, to WAV.
 
-CI (`.github/workflows/charm.yml`) builds on Linux, Windows and macOS, runs all of the above and pluginval at
-strictness 10.
+CI (`.github/workflows/charm.yml`) builds on Linux and Windows on every push (macOS with AU on manual dispatch),
+runs all of the above and pluginval at strictness 10.
