@@ -255,6 +255,14 @@ public:
         maxPitchFrames = maxSamples / kPitchHop + 2;
         pitchSal.assign ((size_t) maxPitchFrames, 0.0f);
         pitchHz.assign ((size_t) maxPitchFrames, 0.0f);
+        // the bins below 30 Hz of the zero-padded pitch spectrum (DC, drift, envelope modulation): their share of a
+        // frame's autocorrelation is removed from the coherence's low band, so it is 30..300 Hz
+        numInfraBins = std::min (kMaxInfraBins, std::max (1, (int) std::ceil (30.0 * 2.0 * kN / fa)));
+        maxCohLag = (int) (0.4 * kN);
+        infraCos.assign ((size_t) (numInfraBins * (maxCohLag + 2)), 0.0f);
+        for (int k = 0; k < numInfraBins; ++k)
+            for (int tau = 0; tau <= maxCohLag + 1; ++tau)
+                infraCos[(size_t) (k * (maxCohLag + 2) + tau)] = (float) ((k == 0 ? 1.0 : 2.0) / (2.0 * kN) * std::cos (2.0 * kPiD * k * tau / (2.0 * kN)));
 
         prepared = true;
         reset();
@@ -589,6 +597,7 @@ public:
 private:
     static constexpr double kPiD = 3.14159265358979323846;
     static constexpr int kOrder = 10, kN = 1 << kOrder, kHop = 128, kPitchHop = 256, kFluxLag = 2;
+    static constexpr int kMaxInfraBins = 8;   // bins below 30 Hz of the 2N-point pitch spectrum (6 at fa <= 12.6 kHz)
     static constexpr float kOnsetDelta = 0.06f;
 
     //---------------------------------------------------------------------------------------- producer
@@ -781,7 +790,7 @@ private:
         double salSum = 0; int salCnt = 0;
         double harmSum = 0, harmW = 0, cohSum = 0, cohW = 0; int cohN = 0, usedN = 0;
         const int tauLo0 = std::max (tauMin, (int) std::floor (fa / 300.0));
-        const int maxCohLag = (int) (0.4 * kN);
+        float infraP[kMaxInfraBins] = {};
         const int kHarmBin = (int) std::lround (300.0 * 2.0 * kN / fa);
         for (int t = 0; t < P; ++t)
         {
@@ -801,6 +810,7 @@ private:
                 b[2 * k] = p; b[2 * k + 1] = 0.0f;
                 hi[2 * k] = k >= kHarmBin ? p : 0.0f; hi[2 * k + 1] = 0.0f;   // the same frame above 300 Hz
                 if (k >= kHarmBin) hiE += p;
+                if (k < numInfraBins) infraP[k] = p;
             }
             fft2->inverse (b);
             fft2->inverse (hi);
@@ -819,17 +829,27 @@ private:
                 ++usedN;
                 // coherence: is the top periodic at the LOW band's own pitch? One source (a bass, a voice, a single
                 // note) spans both bands with one period; a bass line under a voice, or a pad over a bass, does not.
-                // The low-band autocorrelation is the full one minus the upper one (both from the same power spectrum).
-                // Measured only where the low band carries energy (>= -20 dB re the top: not a female voice alone).
-                const float lo0 = b[0] - hi[0];
+                // The low-band (30..300 Hz) autocorrelation is the full one minus the upper one minus the part below
+                // 30 Hz (all from the same power spectrum; DC and envelope drift would otherwise pass for a slow
+                // "pitch"). Measured only where the low band carries energy (>= -20 dB re the top: not a female voice alone).
+                auto infra = [&] (int tau)
+                {
+                    float acc = 0;
+                    for (int k = 0; k < numInfraBins; ++k) acc += infraP[k] * infraCos[(size_t) (k * (maxCohLag + 2) + tau)];
+                    return acc;
+                };
+                const float lo0 = b[0] - hi[0] - infra (0);
                 if (lo0 > 0.01f * hi[0])
                 {
                     int tl = 0; float lbest = 0;
-                    auto lon = [&] (int tau) { return ((b[tau] - hi[tau]) / lo0) / winAcf[(size_t) tau]; };
-                    for (int tau = tauLo0; tau <= tauMax; ++tau)   // low-band pitch, 40..300 Hz
+                    auto lon = [&] (int tau) { return ((b[tau] - hi[tau] - infra (tau)) / lo0) / winAcf[(size_t) tau]; };
+                    // low-band pitch, 40..300 Hz. Peak strengths are capped at 1: in a frame whose level changes (a
+                    // note starting or ending) the window correction overshoots at long lags, and a far multiple of
+                    // the period must not beat the period itself
+                    for (int tau = tauLo0; tau <= tauMax; ++tau)
                     {
                         const float v = lon (tau);
-                        if (v > lon (tau - 1) && v >= lon (tau + 1) && v > lbest) { lbest = v; tl = tau; }
+                        if (v > lon (tau - 1) && v >= lon (tau + 1) && std::min (v, 1.0f) > lbest) { lbest = std::min (v, 1.0f); tl = tau; }
                     }
                     for (int tau = tauLo0; tau < tl; ++tau)   // the shortest lag that is nearly as strong (a sinusoid's peaks are all equal)
                     {
@@ -997,7 +1017,8 @@ private:
     static_assert (std::atomic<uint32_t>::is_always_lock_free, "lock-free atomic<uint32_t> required");
 
     // ---- analysis workspace (analysis thread only)
-    int maxSamples = 0, maxFrames = 0, maxPitchFrames = 0, numBands = 0;
+    int maxSamples = 0, maxFrames = 0, maxPitchFrames = 0, numBands = 0, numInfraBins = 1, maxCohLag = 0;
+    std::vector<float> infraCos;
     std::vector<float> xbuf, fbuf, fbufHi, power, win, winAcf, bandHist;
     std::vector<double> bandAcc;
     std::vector<int> bandEdges, onsets;
