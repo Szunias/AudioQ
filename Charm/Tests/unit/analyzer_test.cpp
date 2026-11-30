@@ -1140,54 +1140,72 @@ int main (int argc, char** argv)
         testkit::check (lowOk, "kick alone: drums or unsure; sub-bass glide: bass or unsure (never a confident full mix)", "");
     }
 
-    // -------------------------------------------------------------- round 5: what a plucked string does that a keyboard does not
-    // Regression checks for the round-5 rules, written with them (the held-out version is the r5:: family of
-    // analyzer_heldout_test.cpp): a plucked string darkens after each onset and an organ does not (brightness decay); organ
-    // chords and chops are therefore never a confident guitar; a bright picked bass is never keys; a tom / rim groove with no
-    // hats or snare is drums or unsure, never a confident full mix. (The round-4 classifier on the same items: organ chords
-    // guitar 0.51 / 0.52 for two of three seeds, one extra-bright picked bass keys 0.53, the tom / rim grooves full mix 0.69 .. 0.75.)
-    std::printf ("  round 5 (plucked or not, one string in the bass register, struck-only grooves):\n");
+    // -------------------------------------------------------------- round 5 / 6: what a plucked string does that a keyboard does not
+    // Regression checks for the round-5 rules (the held-out version is the r5:: family of analyzer_heldout_test.cpp), multi-seed
+    // since round 6: each generator family runs over kSeeds seeds (rates cycling 48 / 44.1 / 96 kHz, tempi moving with the seed) and
+    // the checks hold per family, with margin, instead of on one lucky draw. Round 6 history: with portable random distributions a
+    // different noise realisation of these organ chords measured a brightness decay of -4.4 dB/s and was called guitar - the round-5
+    // brightness decay (anchored at one peak frame) has no margin on held notes (-4.1 .. +2.8 dB/s on these organ chords over 12
+    // seeds, -1.7 on a 96 kHz Karplus-Strong strum), so held notes are now judged by the within-note level / tone decay (12 seeds:
+    // organ chords level -0.03 .. +0.37, tone >= -1.04 dB/s; strums level <= -4.98), the anchored brightness decay only judges gated
+    // chops (organ chops >= -0.35 over 12 seeds). Pass rates over 12 seeds before / after round 6: organ chords and chops 24 / 24
+    // unsure both (the test seeds: 1 guitar before), strums 12 / 12 guitar both, picked basses 21 / 24 bass with 2 keys before,
+    // 21 / 24 bass with 0 keys after (the rest unsure), tom / rim grooves 12 / 12 drums both.
     {
-        float gtrMax = -1e9f, orgMin = 1e9f;
-        int organs = 0, organGuitar = 0, organKeys = 0;
-        for (unsigned s = 0; s < 3; ++s)
+        constexpr int kSeeds = 6;
+        std::printf ("  round 5 / 6 (plucked or not, one string in the bass register, struck-only grooves; %d seeds per family):\n", kSeeds);
+        const double rates[3] = { 48000.0, 44100.0, 96000.0 };
+        float gtrLevelMax = -1e9f, orgLevelMin = 1e9f, orgToneMin = 1e9f, chopBrightMin = 1e9f;
+        int organs = 0, organGuitar = 0, organKeys = 0, organConfOther = 0, strums = 0, strumGuitar = 0, strumKeys = 0;
+        for (unsigned s = 0; s < (unsigned) kSeeds; ++s)
         {
-            const double sr = s == 1 ? 44100.0 : 48000.0;
-            gtrMax = std::max (gtrMax, analyseSignal (synth::guitar (sr, 9.0, 500u + s), sr).features.brightnessDecay);
+            const double sr = rates[s % 3];
+            const Analyzer::Report g = analyseSignal (synth::guitar (sr, 9.0, 500u + s), sr);
+            if (gDump) dumpRow ("guitar strums", g);
+            gtrLevelMax = std::max (gtrLevelMax, g.features.levelDecay);
+            ++strums; strumGuitar += g.sourceClass == Analyzer::kGuitar; strumKeys += g.sourceClass == Analyzer::kKeysPad;
             for (bool chops : { false, true })
             {
                 const Analyzer::Report r = analyseSignal (synth::organChords (sr, 90.0 + 8.0 * s, 9.0, 510u + s, chops), sr);
                 if (gDump) dumpRow (chops ? "organ chops" : "organ chords", r);
-                orgMin = std::min (orgMin, r.features.brightnessDecay);
+                if (chops) chopBrightMin = std::min (chopBrightMin, r.features.brightnessDecay);
+                else { orgLevelMin = std::min (orgLevelMin, r.features.levelDecay); orgToneMin = std::min (orgToneMin, r.features.toneDecay); }
                 ++organs;
                 organGuitar += r.sourceClass == Analyzer::kGuitar;
                 organKeys += r.sourceClass == Analyzer::kKeysPad;
+                organConfOther += r.sourceClass != Analyzer::kKeysPad && r.classConfidence >= Analyzer::kSureEnough;
             }
         }
-        testkit::check (gtrMax < -3.0f && orgMin > -1.5f, "brightness decay: plucked strums darken (< -3 dB/s), organ chords and chops do not (> -1.5)",
-                        "guitar <= %.1f dB/s, organ >= %.1f dB/s", gtrMax, orgMin);
-        // (these saw organs are brighter than the r5 family's and sit at the edge of the guitar prototype: the round-5 rules remove
-        // the "guitar" answers but leave them unsure, best guess keys for 5 of 6)
-        testkit::check (organGuitar == 0, "organ chords / chops -> keys or unsure, never guitar", "%d / %d keys, %d guitar", organKeys, organs, organGuitar);
+        // the rules' full-evidence points: held notes hold above -1.5 dB/s (level and tone), a string decays below -2.5 (level); a
+        // chop's doubt is complete above -6 dB/s (brightness)
+        testkit::check (gtrLevelMax < -3.0f && orgLevelMin > -1.5f && orgToneMin > -1.5f,
+                        "level / tone decay: strums decay (level < -3 dB/s), held organ chords hold (level and tone > -1.5)",
+                        "strums level <= %.1f dB/s; organ chords level >= %.2f, tone >= %.2f dB/s", gtrLevelMax, orgLevelMin, orgToneMin);
+        testkit::check (chopBrightMin > -6.0f, "brightness decay: organ chops never clearly darken (> -6 dB/s)", "organ chops >= %.1f dB/s", chopBrightMin);
+        testkit::check (organGuitar == 0 && organConfOther == 0, "organ chords / chops -> keys or unsure, never guitar", "%d / %d keys, %d guitar",
+                        organKeys, organs, organGuitar);
+        testkit::check (strumGuitar == strums && strumKeys == 0, "Karplus-Strong strums (96 kHz ones too) -> guitar, never keys", "%d / %d guitar",
+                        strumGuitar, strums);
 
         int pb = 0, pbBass = 0, pbKeys = 0, tg = 0, tgDrums = 0, tgConfOther = 0;
-        for (unsigned s = 0; s < 3; ++s)
+        for (unsigned s = 0; s < (unsigned) kSeeds; ++s)
         {
-            const double sr = s == 2 ? 96000.0 : 48000.0;
+            const double sr = rates[(s + 2) % 3];
             for (bool xb : { false, true })
             {
-                const Analyzer::Report rb = analyseSignal (synth::pickedBass (sr, 100.0 + 10.0 * s, 9.0, 520u + s, xb), sr);
+                const Analyzer::Report rb = analyseSignal (synth::pickedBass (sr, 100.0 + 4.0 * s, 9.0, 520u + s, xb), sr);
                 if (gDump) dumpRow (xb ? "picked bass, extra bright" : "picked bass", rb);
                 ++pb; pbBass += rb.sourceClass == Analyzer::kBass; pbKeys += rb.sourceClass == Analyzer::kKeysPad;
             }
-            const Analyzer::Report rt = analyseSignal (synth::tomGroove (sr, 96.0 + 8.0 * s, 9.0, 530u + s), sr);
+            const Analyzer::Report rt = analyseSignal (synth::tomGroove (sr, 96.0 + 4.0 * s, 9.0, 530u + s), sr);
             if (gDump) dumpRow ("tom / rim groove", rt);
             ++tg; tgDrums += rt.sourceClass == Analyzer::kDrums;
             tgConfOther += rt.sourceClass != Analyzer::kDrums && rt.classConfidence >= Analyzer::kSureEnough;
         }
-        testkit::check (pbKeys == 0 && pbBass >= pb - 1, "bright picked bass lines -> bass (all but one; else unsure), never keys", "%d / %d bass, %d keys",
+        testkit::check (pbKeys == 0 && 3 * pbBass >= 2 * pb, "bright picked bass lines -> bass (>= 2 / 3; else unsure), never keys", "%d / %d bass, %d keys",
                         pbBass, pb, pbKeys);
-        testkit::check (tgConfOther == 0, "tom / rim grooves (no hats, no snare) -> drums or unsure, never a confident other class", "%d / %d drums", tgDrums, tg);
+        testkit::check (tgConfOther == 0 && tgDrums >= tg - 1, "tom / rim grooves (no hats, no snare) -> drums (all but one) or unsure, never a confident other class",
+                        "%d / %d drums", tgDrums, tg);
     }
 
     // -------------------------------------------------------------- tempo beyond the four reference loops (informational + octave rule)
