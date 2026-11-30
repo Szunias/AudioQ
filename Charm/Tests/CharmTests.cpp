@@ -136,14 +136,6 @@ struct Rig
     }
 };
 
-Vec noiseVec (double sr, double seconds, float amp, uint32_t seed)
-{
-    Vec v ((size_t) (sr * seconds));
-    sig::Rng r (seed);
-    for (auto& x : v) x = amp * r.uni();
-    return v;
-}
-
 //==============================================================================
 void p1Transparency()
 {
@@ -301,7 +293,7 @@ void p6Bypass()
         err = std::max (err, d);
     }
     if (firstBad > 0) std::printf ("    first deviating sample %d\n", (int) firstBad);
-    report ("P6", "bypassed output == input (bit exact after the fade)", err == 0.0, "max deviation " + juce::String (err, 9));
+    report ("P6", "bypassed output == input (bit exact after the fade)", err <= 0.0, "max deviation " + juce::String (err, 9));
     // click check: the largest sample step during the fade vs. the material's own largest step
     double maxStep = 0, ownStep = 0;
     for (size_t i = 1; i < (size_t) (0.04 * sr); ++i) maxStep = std::max (maxStep, (double) std::abs (b[0][i] - b[0][i - 1]));

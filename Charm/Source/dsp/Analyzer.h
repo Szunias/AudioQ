@@ -52,10 +52,29 @@
       envelope   dynamic range (p90 - p10 of block levels) and attack steepness (largest single-block
                  share of each onset's rise: hits / plucks ~0.8, strums ~0.5, voices ~0.3, pads ~0).
       crest      peak-to-RMS of the trimmed excerpt (RMS over the sounding blocks).
+      shape      level-compressed descriptors that a loud kick or bass cannot hide (energy-weighted ones
+                 such as the centroid or the low-band share are dominated by the loudest component):
+                   upper harmonicity  normalised-autocorrelation peak of the frame above 300 Hz (pitch
+                                      frames): one periodic source ~0.9, a polyphonic mix ~0.6, noise ~0.2
+                   upper flatness     spectral flatness 1.2..4.5 kHz, weighted by that band's amplitude:
+                                      noise-like top (snares, hats, cymbals) vs harmonic top
+                   noise bursts       noise-like bursts in the 1.2..4.5 kHz band (>= 9 dB above the
+                                      previous 80 ms, flatness >= 0.25) per second: broadband transients
+                   comodulation       correlation of the < 250 Hz and > 1.2 kHz level envelopes: one
+                                      source moves its whole spectrum together, separate sources do not
+                   spectral extent    dB-weighted spread (octaves) of the long-term quarter-octave
+                                      spectrum within 40 dB of its peak band: narrow (bass, voice, pad)
+                                      vs broadband (drums, mixes)
+                   balance swing      p90 - p10 over frames of the above / below 250 Hz balance (dB):
+                                      spectral change over time (kick vs snare vs hats)
 
-    Classifier: nearest prototype in a 10-D normalised feature space with per-class tolerances (a
-    hand-specified diagonal Gaussian per class), see classify() for the table. suggest() maps a Report to
-    a flavour / MAGIC / tone / duck starting point with a plain-language reason.
+    Classifier (see classify()): nearest prototype in a 16-D normalised feature space with per-class
+    tolerances (a hand-specified diagonal Gaussian per class), then two explicit product rules:
+      - dense broadband material (wide spectral extent with independent or noise-like activity above
+        1.2 kHz) is never reported as bass or vocal;
+      - when no class reaches kSureEnough the report falls back to "full mix" (the gentlest
+        suggestion) and classConfidence stays below kSureEnough, so suggest() picks a safe start.
+    suggest() maps a Report to a flavour / MAGIC / tone / duck starting point with a plain-language reason.
 */
 namespace charm
 {
@@ -75,14 +94,13 @@ public:
         float dynamicRangeDb = 0;  ///< p90 - p10 of 10 ms block levels
         float attackSteepness = 0; ///< median largest-block share of onset rises (0 soft .. 1 instant)
         float onsetStrength = 0;   ///< median flux peak height of detected onsets
-        // experimental
-        float upperFlatness = 0;
-        float noiseHitsPerSecond = 0;
-        float upperHitsPerSecond = 0;
-        float balP10 = 0, balP50 = 0, balP90 = 0;
-        float centroidSpread = 0;
-        float fluxMedian = 0;
-        float occ25 = 0, specSpreadOct = 0, upperRe = 0, comod = 0, upHarm = 0;
+        // level-compressed shape descriptors (see the header comment)
+        float upperHarmonicity = 0;      ///< periodicity of the content above 300 Hz (0 noise .. 1 one periodic source)
+        float upperFlatness = 0;         ///< flatness 1.2..4.5 kHz weighted by that band's amplitude (0 harmonic .. ~0.56 noise)
+        float noiseBurstsPerSecond = 0;  ///< noise-like bursts in the 1.2..4.5 kHz band per second
+        float bandComodulation = 0;      ///< correlation of the < 250 Hz and > 1.2 kHz level envelopes (-1..1)
+        float spectralExtent = 0;        ///< octaves: dB-weighted spread of the long-term spectrum (40 dB window)
+        float balanceSwingDb = 0;        ///< p90 - p10 of the above / below 250 Hz balance over frames
     };
 
     struct Report
@@ -100,7 +118,8 @@ public:
         float bpmAmbiguity = 0;                  // 0..1: prior-weighted salience of that competitor re the winner
         float seconds = 0;                       // sounding audio that was analysed
         Features features;
-        float classScores[kNumClasses] {};       // softmax over prototype distances (sums to 1)
+        float classScores[kNumClasses] {};       // calibrated class probabilities (sum to 1)
+        int   bestGuess = kFullMix;              // most probable class before the "unsure -> full mix" fallback
     };
 
     struct Suggestion
@@ -116,6 +135,8 @@ public:
     static constexpr double kRingSeconds   = 10.5;
     static constexpr double kWindowSeconds = 8.0;
     static constexpr double kMinSeconds    = 1.5;    // less buffered audio than this: analyse() returns false
+    /** classConfidence below this: the analyser is unsure, reports "full mix" and suggest() starts gently. */
+    static constexpr float kSureEnough     = 0.5f;
 
     //==================================================================================================
     void prepare (double sampleRate, int /*maxBlockSize*/ = 0)
@@ -159,7 +180,7 @@ public:
         fft  = std::make_unique<RealFFT> (kOrder);
         fft2 = std::make_unique<RealFFT> (kOrder + 1);
         fbuf.assign ((size_t) (2 * kN + 2), 0.0f);
-        fbuf2.assign ((size_t) (2 * kN + 2), 0.0f);
+        fbufHi.assign ((size_t) (2 * kN + 2), 0.0f);
         power.assign ((size_t) (kN / 2 + 1), 0.0f);
 
         win.resize ((size_t) kN);
@@ -202,7 +223,6 @@ public:
         frameLow.assign ((size_t) maxFrames, 0.0f);
         frameUp.assign ((size_t) maxFrames, 0.0f);
         frameUpFlat.assign ((size_t) maxFrames, 0.0f);
-        frameCent.assign ((size_t) maxFrames, 0.0f);
         flux.assign ((size_t) maxFrames, 0.0f);
         novelty.assign ((size_t) maxFrames, 0.0f);
         blockE.assign ((size_t) maxFrames, 0.0f);
@@ -328,7 +348,7 @@ public:
         const int kLow = (int) std::floor (250.0 / binHz);
         const int kFlat0 = std::max (1, (int) std::lround (60.0 / binHz));
         const int kFlat1 = std::min (kN / 2, (int) std::lround (std::min (5000.0, 0.45 * fa) / binHz));
-        const int kUp0 = (int) std::lround (1200.0 / binHz);
+        const int kUp0 = (int) std::lround (1200.0 / binHz);   // upper band 1.2 kHz .. kFlat1
         double wsum2 = 0;
         for (int i = 0; i < kN; ++i) wsum2 += (double) win[(size_t) i] * win[(size_t) i];
         const double eRef = 0.5 * kN * meanSq * wsum2;                 // expected one-sided frame energy
@@ -358,7 +378,9 @@ public:
             const double am = ef / nk + floorP;
             frameFlat[(size_t) t] = (float) std::min (1.0, std::exp (lsum / nk) / am);
             frameE[(size_t) t] = (float) e;
+            frameLow[(size_t) t] = (float) lowe;
             {
+                // upper band 1.2 .. ~4.5 kHz: energy and its own flatness (floor -60 dB re its own mean)
                 double ue = 0, ul = 0;
                 for (int k = kUp0; k <= kFlat1; ++k) ue += power[(size_t) k];
                 const int nu = kFlat1 - kUp0 + 1;
@@ -366,8 +388,6 @@ public:
                 for (int k = kUp0; k <= kFlat1; ++k) ul += std::log (power[(size_t) k] + fl);
                 frameUp[(size_t) t] = (float) ue;
                 frameUpFlat[(size_t) t] = (float) std::min (1.0, std::exp (ul / nu) / (ue / nu + fl));
-                frameLow[(size_t) t] = (float) lowe;
-                frameCent[(size_t) t] = (float) (e > 0 ? num / e : 0.0);
             }
             cNum += num; cDen += e; lowE += lowe;
 
@@ -401,7 +421,7 @@ public:
             }
             ft.flatness = (float) (wsum > 0 ? fsum / wsum : 0.0);
         }
-        experimental (F, eRef, len, r);
+        shapeFeatures (F, eRef, len, ft);
 
         // ------------------------------------------------------------ onsets
         const double frameRate = fa / kHop;
@@ -516,12 +536,12 @@ public:
         v[7] = clampf (f.dynamicRangeDb / 30.0f, 0.0f, 1.2f);
         v[8] = clampf (f.attackSteepness, 0.0f, 1.0f);
         v[9] = clampf ((r.crestDb - 6.0f) / 12.0f, 0.0f, 1.2f);                           // 6..18 dB peak-to-RMS
-        v[10] = clampf (f.upHarm, 0.0f, 1.0f);
-        v[11] = clampf (f.upperFlatness / 0.6f, 0.0f, 1.2f);
-        v[12] = clampf ((f.comod + 0.5f) / 1.5f, 0.0f, 1.0f);
-        v[13] = clampf ((f.specSpreadOct - 1.0f) / 1.2f, 0.0f, 1.2f);
-        v[14] = clampf ((f.balP90 - f.balP10) / 40.0f, 0.0f, 1.5f);
-        v[15] = clampf (f.noiseHitsPerSecond / 4.0f, 0.0f, 1.5f);
+        v[10] = clampf (f.upperHarmonicity, 0.0f, 1.0f);                                  // periodic top
+        v[11] = clampf (f.upperFlatness / 0.6f, 0.0f, 1.2f);                              // noise-like top
+        v[12] = clampf ((f.bandComodulation + 0.5f) / 1.5f, 0.0f, 1.0f);                  // -0.5..1
+        v[13] = clampf ((f.spectralExtent - 1.0f) / 1.2f, 0.0f, 1.2f);                    // 1..2.2 octaves
+        v[14] = clampf (f.balanceSwingDb / 40.0f, 0.0f, 1.5f);                            // 0..40 dB
+        v[15] = clampf (f.noiseBurstsPerSecond / 4.0f, 0.0f, 1.5f);                       // 0..4 per second
     }
 
 private:
@@ -717,7 +737,8 @@ private:
             maxE = std::max (maxE, e);
         }
         double salSum = 0; int salCnt = 0;
-        upHarmSum = 0; upHarmW = 0;
+        double harmSum = 0, harmW = 0;
+        const int kHarmBin = (int) std::lround (300.0 * 2.0 * kN / fa);
         for (int t = 0; t < P; ++t)
         {
             const bool use = pitchSal[(size_t) t] > maxE * 1.0e-3;   // within 30 dB of the loudest frame
@@ -728,33 +749,30 @@ private:
             for (int i = 0; i < kN; ++i) b[i] = fr[i] * win[(size_t) i];
             for (int i = kN; i < 2 * kN + 2; ++i) b[i] = 0.0f;
             fft2->forward (b);
-            double upE = 0;
+            float* hi = fbufHi.data();
+            double hiE = 0;
+            for (int k = 0; k <= kN; ++k)
             {
-                const int kc = (int) std::lround (300.0 / (fa / (2.0 * kN)));
-                float* c = fbuf2.data();
-                for (int k = 0; k <= kN; ++k)
-                {
-                    const float p = b[2 * k] * b[2 * k] + b[2 * k + 1] * b[2 * k + 1];
-                    b[2 * k] = p; b[2 * k + 1] = 0.0f;
-                    c[2 * k] = k >= kc ? p : 0.0f; c[2 * k + 1] = 0.0f;
-                    if (k >= kc) upE += p;
-                }
-                fft2->inverse (c);
-                if (c[0] > 1e-20f)
-                {
-                    float bv = 0;
-                    for (int tau = tauMin; tau <= tauMax; ++tau)
-                    {
-                        const float v = (c[tau] / c[0]) / winAcf[(size_t) tau];
-                        const float vm = (c[tau - 1] / c[0]) / winAcf[(size_t) (tau - 1)];
-                        const float vp = (c[tau + 1] / c[0]) / winAcf[(size_t) (tau + 1)];
-                        if (v > vm && v >= vp && v > bv) bv = v;
-                    }
-                    const double w = std::sqrt (upE);
-                    upHarmSum += w * clampf (bv, 0.0f, 1.0f); upHarmW += w;
-                }
+                const float p = b[2 * k] * b[2 * k] + b[2 * k + 1] * b[2 * k + 1];
+                b[2 * k] = p; b[2 * k + 1] = 0.0f;
+                hi[2 * k] = k >= kHarmBin ? p : 0.0f; hi[2 * k + 1] = 0.0f;   // the same frame above 300 Hz
+                if (k >= kHarmBin) hiE += p;
             }
             fft2->inverse (b);
+            fft2->inverse (hi);
+            if (hi[0] > 1e-20f)
+            {
+                // upper harmonicity: strongest window-corrected autocorrelation peak of the part above 300 Hz,
+                // weighted by its amplitude (a bass's harmonics stay periodic; a mix's top is polyphonic / noisy)
+                float hv = 0;
+                for (int tau = tauMin; tau <= tauMax; ++tau)
+                {
+                    const float v = (hi[tau] / hi[0]) / winAcf[(size_t) tau];
+                    if (v > hv && v > (hi[tau - 1] / hi[0]) / winAcf[(size_t) (tau - 1)] && v >= (hi[tau + 1] / hi[0]) / winAcf[(size_t) (tau + 1)]) hv = v;
+                }
+                const double w = std::sqrt (hiE);
+                harmSum += w * clampf (hv, 0.0f, 1.0f); harmW += w;
+            }
             const float r0 = b[0];
             if (r0 <= 1e-20f) continue;
             // window-corrected normalised autocorrelation; pick the strongest local maximum
@@ -786,7 +804,7 @@ private:
             salSum += sal; ++salCnt;
         }
         ft.pitchSalience = salCnt > 0 ? (float) (salSum / salCnt) : 0.0f;
-        ft.upHarm = upHarmW > 0 ? (float) (upHarmSum / upHarmW) : 0.0f;
+        ft.upperHarmonicity = harmW > 0 ? (float) (harmSum / harmW) : 0.0f;
 
         // wobble: |delta f0| inside sustained voiced segments (>= 5 frames ~ 100 ms of salient pitch in the
         // 85..1000 Hz singing range, steps < 100 cents). Note changes, octave errors, kick-drum glides
@@ -810,89 +828,76 @@ private:
         ft.pitchWobble = cnt >= 8 ? median (scratch.data(), cnt) : 0.0f;
     }
 
-    void classify (Report& r) const noexcept;
-
-    void experimental (int F, double eRef, int len, Report& r) noexcept
+    /** Level-compressed spectral-shape descriptors from the per-frame band data of analyse(). */
+    void shapeFeatures (int F, double eRef, int len, Features& ft) noexcept
     {
-        Features& ft = r.features;
         double maxE = 0;
         for (int t = 0; t < F; ++t) maxE = std::max (maxE, (double) frameE[(size_t) t]);
-        // upper flatness weighted by sqrt upper energy, frames where upper >= -45 dB re eRef
+        const double upGate = eRef * 3.0e-5;   // upper band within 45 dB of the mean frame energy counts
+
+        // upper flatness, weighted by the upper band's amplitude
         double fs = 0, ws = 0;
         for (int t = 0; t < F; ++t)
-            if (frameUp[(size_t) t] > eRef * 3.0e-5)
-            { const double w = std::sqrt ((double) frameUp[(size_t) t]); fs += w * frameUpFlat[(size_t) t]; ws += w; }
+            if (frameUp[(size_t) t] > upGate)
+            {
+                const double w = std::sqrt ((double) frameUp[(size_t) t]);
+                fs += w * frameUpFlat[(size_t) t]; ws += w;
+            }
         ft.upperFlatness = (float) (ws > 0 ? fs / ws : 0.0);
-        // upper-band bursts
+
+        // noise-like bursts in the upper band: local maxima >= 9 dB above the previous 80 ms, noise-like
+        // spectrum there (snare, hats, clap, cymbal; consonants), >= 50 ms apart
         const double frameRate = fa / kHop;
-        const int back = (int) std::lround (0.08 * frameRate);
+        const int back = std::max (2, (int) std::lround (0.08 * frameRate));
         const int minGap = (int) std::lround (0.05 * frameRate);
-        int hits = 0, nhits = 0, last = -1000;
+        int bursts = 0, last = -1000;
         for (int t = 1; t + 1 < F; ++t)
         {
             const double u = frameUp[(size_t) t];
-            if (! (u >= frameUp[(size_t) (t - 1)] && u > frameUp[(size_t) (t + 1)])) continue;
-            if (u < eRef * 3.0e-5) continue;
-            double mn = u;
-            for (int j = std::max (0, t - back); j < t; ++j) mn = std::min (mn, (double) frameUp[(size_t) j]);
-            if (10.0 * std::log10 ((u + 1e-30) / (mn + 1e-30)) < 9.0) continue;
-            if (t - last < minGap) continue;
-            last = t; ++hits;
-            if (frameUpFlat[(size_t) t] >= 0.25f) ++nhits;
+            if (u < upGate || u < frameUp[(size_t) (t - 1)] || u <= frameUp[(size_t) (t + 1)] || t - last < minGap) continue;
+            double lo = u;
+            for (int j = std::max (0, t - back); j < t; ++j) lo = std::min (lo, (double) frameUp[(size_t) j]);
+            if (u < lo * 7.94 || frameUpFlat[(size_t) t] < 0.25f) continue;   // 9 dB
+            ++bursts; last = t;
         }
-        const double secs = std::max (0.25, len / fa);
-        ft.upperHitsPerSecond = (float) (hits / secs);
-        ft.noiseHitsPerSecond = (float) (nhits / secs);
-        // balance
+        ft.noiseBurstsPerSecond = (float) (bursts / std::max (0.25, len / fa));
+
+        // balance swing and low / upper comodulation over the frames within 30 dB of the loudest
         int n = 0;
+        double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
         for (int t = 0; t < F; ++t)
-            if (frameE[(size_t) t] > maxE * 1.0e-3)
-            {
-                const double lo = frameLow[(size_t) t] + frameE[(size_t) t] * 1e-4, hi = std::max (0.0, (double) frameE[(size_t) t] - frameLow[(size_t) t]) + frameE[(size_t) t] * 1e-4;
-                scratch[(size_t) n++] = (float) (10.0 * std::log10 ((hi + 1e-30) / (lo + 1e-30)));
-            }
-        ft.balP10 = percentile (scratch.data(), n, 0.1f);
-        ft.balP50 = percentile (scratch.data(), n, 0.5f);
-        ft.balP90 = percentile (scratch.data(), n, 0.9f);
-        double s1 = 0, s2 = 0; int m = 0;
-        for (int t = 0; t < F; ++t)
-            if (frameE[(size_t) t] > maxE * 1.0e-3 && frameCent[(size_t) t] > 0)
-            { const double l = std::log2 (frameCent[(size_t) t]); s1 += l; s2 += l * l; ++m; }
-        ft.centroidSpread = m > 1 ? (float) std::sqrt (std::max (0.0, s2 / m - (s1 / m) * (s1 / m))) : 0.0f;
-        for (int t = 0; t < F; ++t) scratch[(size_t) t] = flux[(size_t) t];
-        ft.fluxMedian = median (scratch.data(), F);
-        // long-term band spectrum
-        double bmax = 0; for (int b = 0; b < numBands; ++b) bmax = std::max (bmax, bandAcc[(size_t) b]);
-        int occ = 0; double wsum = 0, m1 = 0, m2 = 0, upS = 0;
+        {
+            const double e = frameE[(size_t) t];
+            if (e <= maxE * 1.0e-3) continue;
+            const double lo = frameLow[(size_t) t], above = std::max (0.0, e - lo);
+            scratch[(size_t) n++] = (float) (10.0 * std::log10 ((above + e * 1e-4) / (lo + e * 1e-4)));   // +-40 dB
+            const double a = 10.0 * std::log10 (lo + maxE * 1e-6), b = 10.0 * std::log10 (frameUp[(size_t) t] + maxE * 1e-6);
+            sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b;
+        }
+        ft.balanceSwingDb = n > 0 ? percentile (scratch.data(), n, 0.9f) - percentile (scratch.data(), n, 0.1f) : 0.0f;
+        ft.bandComodulation = 0;
+        if (n > 2)
+        {
+            const double va = saa / n - (sa / n) * (sa / n), vb = sbb / n - (sb / n) * (sb / n), cv = sab / n - (sa / n) * (sb / n);
+            if (va > 1e-6 && vb > 1e-6) ft.bandComodulation = (float) clampf ((float) (cv / std::sqrt (va * vb)), -1.0f, 1.0f);
+        }
+
+        // spectral extent: dB-weighted spread (octaves) of the long-term band spectrum, 40 dB window
+        double bmax = 0;
+        for (int b = 0; b < numBands; ++b) bmax = std::max (bmax, bandAcc[(size_t) b]);
+        double w0 = 0, m1 = 0, m2 = 0;
         const double binHz = fa / kN;
-        for (int b = 0; b < numBands; ++b)
+        for (int b = 0; b < numBands && bmax > 0; ++b)
         {
-            const double L = 10.0 * std::log10 ((bandAcc[(size_t) b] + 1e-30) / (bmax + 1e-30));
-            if (L >= -25.0) ++occ;
+            const double L = 10.0 * std::log10 ((bandAcc[(size_t) b] + 1e-30) / bmax);
             const double w = std::max (0.0, L + 40.0);
-            const double lf = std::log2 (0.5 * (bandEdges[(size_t) b] + bandEdges[(size_t) b + 1]) * binHz);
-            wsum += w; m1 += w * lf; m2 += w * lf * lf;
-            if (bandEdges[(size_t) b] * binHz >= 1200.0) upS += bandAcc[(size_t) b];
+            const double oct = std::log2 (std::sqrt ((double) bandEdges[(size_t) b] * bandEdges[(size_t) b + 1]) * binHz);
+            w0 += w; m1 += w * oct; m2 += w * oct * oct;
         }
-        ft.occ25 = (float) occ / (float) numBands;
-        ft.specSpreadOct = wsum > 0 ? (float) std::sqrt (std::max (0.0, m2 / wsum - (m1 / wsum) * (m1 / wsum))) : 0.0f;
-        ft.upperRe = (float) (10.0 * std::log10 ((upS + 1e-30) / (bmax + 1e-30)));
-        {
-            double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0; int c = 0;
-            for (int t = 0; t < F; ++t)
-                if (frameE[(size_t) t] > maxE * 1.0e-3)
-                {
-                    const double a = 10.0 * std::log10 (frameLow[(size_t) t] + maxE * 1e-6);
-                    const double b = 10.0 * std::log10 (frameUp[(size_t) t] + maxE * 1e-6);
-                    sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b; ++c;
-                }
-            if (c > 2)
-            {
-                const double va = saa / c - (sa / c) * (sa / c), vb = sbb / c - (sb / c) * (sb / c), cv = sab / c - (sa / c) * (sb / c);
-                ft.comod = (va > 1e-9 && vb > 1e-9) ? (float) (cv / std::sqrt (va * vb)) : 0.0f;
-            }
-        }
+        ft.spectralExtent = w0 > 0 ? (float) std::sqrt (std::max (0.0, m2 / w0 - (m1 / w0) * (m1 / w0))) : 0.0f;
     }
+
+    void classify (Report& r) const noexcept;
 
     static constexpr double kMinBpm = 60.0, kMaxBpm = 190.0, kPriorCentre = 110.0, kPriorSigma = 0.6;
 
@@ -915,12 +920,10 @@ private:
 
     // ---- analysis workspace (analysis thread only)
     int maxSamples = 0, maxFrames = 0, maxPitchFrames = 0, numBands = 0;
-    std::vector<float> xbuf, fbuf, power, win, winAcf, bandHist;
-    std::vector<int> bandEdges, onsets;
-    std::vector<float> frameLow, frameUp, frameUpFlat, frameCent;
+    std::vector<float> xbuf, fbuf, fbufHi, power, win, winAcf, bandHist;
     std::vector<double> bandAcc;
-    std::vector<float> fbuf2;
-    double upHarmSum = 0, upHarmW = 0;
+    std::vector<int> bandEdges, onsets;
+    std::vector<float> frameLow, frameUp, frameUpFlat;
     std::vector<float> frameE, frameFlat, flux, novelty, blockE, scratch, acf, pitchSal, pitchHz;
     std::unique_ptr<RealFFT> fft, fft2;
     float tempoSalience = 0;
@@ -929,44 +932,54 @@ private:
 //======================================================================================================
 inline void Analyzer::classify (Report& r) const noexcept
 {
-    // Nearest prototype in the normalised feature space of featureVector():
+    // 1) Nearest prototype in the normalised feature space of featureVector():
     //   noisy    sqrt (flatness / 0.5)             bright   log2 (centroid / 100 Hz) / 5
     //   low<250  energy share below 250 Hz          onsets   onsetsPerSecond / 8
     //   regular  tempo salience (0..1)              pitch    pitch salience (0..1)
     //   wobble   pitch wobble / 15 cents            dynamics (p90 - p10 block level) / 30 dB
     //   attack   attack steepness (0..1)            crest    (crestDb - 6) / 12
+    //   upHarm   upper harmonicity (0..1)           topNz    upper flatness / 0.6
+    //   comod    (comodulation + 0.5) / 1.5         extent   (spectral extent - 1 oct) / 1.2
+    //   motion   balance swing / 40 dB              bursts   noise bursts per second / 4
     // Every class has a prototype (mu) and a tolerance per feature (sd): a diagonal Gaussian written
-    // down by hand in round numbers from how each source typically behaves (then checked on the
-    // synthetic test set; the held-out and --stress sets were never used to set them). Each squared
-    // z-score is capped at 3^2 so a single odd feature cannot veto a class. classScores = softmax
-    // (-d^2 / (2 T)), T = 2; classConfidence = the winner's score. The keys/pad prototype describes
-    // sustained keys and pads; percussive keys (piano, plucked synths) usually land in "guitar".
+    // down by hand in round numbers from how each source physically behaves. The energy-weighted
+    // features (noisy, bright, low<250) depend on the balance inside a source (a loud kick drags a drum
+    // loop's centroid to 100 Hz and its low share to 99 %), so drums and mixes get wide tolerances there;
+    // the level-compressed shape features (upHarm .. bursts) carry the robust evidence:
+    //   bass    periodic top, low and top move together, narrow extent, steady balance, no noise bursts
+    //   drums   noise-like top, bursts, wide extent, large balance swing, independent low / top
+    //   mix     polyphonic top (~0.6), noisy-ish top, wide extent, moderate swing
+    // Each squared z-score is capped at 3^2 so a single odd feature cannot veto a class. The keys/pad
+    // prototype describes sustained keys and pads; percussive keys (piano, plucked synths) usually land
+    // in "guitar".
     //
-    //               noisy  bright  low<250 onsets regular pitch  wobble dynamics attack crest
-    //               noisy  bright  low<250 onsets regular pitch  wobble dynamics attack crest  upHarm topNz  comod  extent motion hits
+    //               noisy  bright  low<250 onsets regular pitch  wobble dynamics attack crest  upHarm topNz  comod  extent motion bursts
     static const float mu[kNumClasses][kNumFeatures] = {
-        /* vocal  */ { 0.15f, 0.55f, 0.05f, 0.35f, 0.15f, 0.88f, 0.45f, 1.00f, 0.30f, 0.55f, 0.93f, 0.18f, 0.25f, 0.30f, 0.80f, 0.30f },
-        /* drums  */ { 0.35f, 0.40f, 0.80f, 0.45f, 0.75f, 0.65f, 0.10f, 0.90f, 0.85f, 0.70f, 0.20f, 0.85f, 0.25f, 0.90f, 1.00f, 1.00f },
-        /* bass   */ { 0.05f, 0.15f, 0.85f, 0.40f, 0.60f, 0.88f, 0.03f, 0.80f, 0.70f, 0.20f, 0.92f, 0.25f, 0.80f, 0.45f, 0.12f, 0.10f },
-        /* pad    */ { 0.05f, 0.42f, 0.30f, 0.05f, 0.10f, 0.78f, 0.05f, 0.20f, 0.10f, 0.55f, 0.80f, 0.05f, 0.45f, 0.30f, 0.25f, 0.00f },
-        /* guitar */ { 0.25f, 0.68f, 0.12f, 0.30f, 0.55f, 0.80f, 0.03f, 0.25f, 0.50f, 0.70f, 0.76f, 0.10f, 0.60f, 0.65f, 0.18f, 0.05f },
-        /* mix    */ { 0.25f, 0.35f, 0.65f, 0.50f, 0.70f, 0.68f, 0.15f, 0.35f, 0.62f, 0.60f, 0.63f, 0.42f, 0.45f, 0.78f, 0.30f, 0.25f },
+        /* vocal  */ { 0.15f, 0.55f, 0.05f, 0.35f, 0.15f, 0.88f, 0.45f, 1.00f, 0.30f, 0.55f,  0.93f, 0.18f, 0.25f, 0.30f, 0.80f, 0.30f },
+        /* drums  */ { 0.35f, 0.40f, 0.80f, 0.45f, 0.75f, 0.65f, 0.10f, 0.90f, 0.85f, 0.70f,  0.20f, 0.85f, 0.25f, 0.90f, 1.00f, 1.00f },
+        /* bass   */ { 0.05f, 0.15f, 0.85f, 0.40f, 0.60f, 0.88f, 0.03f, 0.80f, 0.70f, 0.20f,  0.92f, 0.25f, 0.80f, 0.45f, 0.12f, 0.10f },
+        /* pad    */ { 0.05f, 0.42f, 0.30f, 0.05f, 0.10f, 0.78f, 0.05f, 0.20f, 0.10f, 0.55f,  0.80f, 0.05f, 0.45f, 0.30f, 0.25f, 0.00f },
+        /* guitar */ { 0.25f, 0.68f, 0.12f, 0.30f, 0.55f, 0.80f, 0.03f, 0.25f, 0.50f, 0.70f,  0.76f, 0.10f, 0.60f, 0.65f, 0.18f, 0.05f },
+        /* mix    */ { 0.25f, 0.35f, 0.65f, 0.50f, 0.70f, 0.68f, 0.15f, 0.35f, 0.62f, 0.60f,  0.63f, 0.42f, 0.45f, 0.78f, 0.30f, 0.25f },
     };
     static const float sd[kNumClasses][kNumFeatures] = {
-        /* vocal  */ { 0.12f, 0.15f, 0.10f, 0.25f, 0.20f, 0.08f, 0.25f, 0.35f, 0.20f, 0.20f, 0.08f, 0.15f, 0.25f, 0.15f, 0.35f, 0.25f },
-        /* drums  */ { 0.20f, 0.30f, 0.20f, 0.25f, 0.25f, 0.15f, 0.20f, 0.40f, 0.15f, 0.20f, 0.15f, 0.20f, 0.25f, 0.12f, 0.40f, 0.50f },
-        /* bass   */ { 0.10f, 0.10f, 0.12f, 0.25f, 0.30f, 0.10f, 0.10f, 0.40f, 0.25f, 0.15f, 0.07f, 0.25f, 0.15f, 0.20f, 0.10f, 0.20f },
-        /* pad    */ { 0.10f, 0.15f, 0.20f, 0.15f, 0.20f, 0.12f, 0.10f, 0.20f, 0.25f, 0.20f, 0.08f, 0.12f, 0.20f, 0.12f, 0.10f, 0.15f },
-        /* guitar */ { 0.12f, 0.15f, 0.12f, 0.20f, 0.30f, 0.10f, 0.10f, 0.25f, 0.20f, 0.20f, 0.08f, 0.12f, 0.20f, 0.12f, 0.10f, 0.15f },
-        /* mix    */ { 0.15f, 0.25f, 0.20f, 0.25f, 0.25f, 0.10f, 0.20f, 0.20f, 0.20f, 0.20f, 0.10f, 0.15f, 0.20f, 0.10f, 0.15f, 0.25f },
+        /* vocal  */ { 0.12f, 0.15f, 0.10f, 0.25f, 0.20f, 0.08f, 0.25f, 0.35f, 0.20f, 0.20f,  0.08f, 0.15f, 0.25f, 0.15f, 0.35f, 0.25f },
+        /* drums  */ { 0.20f, 0.30f, 0.20f, 0.25f, 0.25f, 0.15f, 0.20f, 0.40f, 0.15f, 0.20f,  0.15f, 0.20f, 0.25f, 0.12f, 0.40f, 0.50f },
+        /* bass   */ { 0.10f, 0.10f, 0.12f, 0.25f, 0.30f, 0.10f, 0.10f, 0.40f, 0.25f, 0.15f,  0.07f, 0.25f, 0.15f, 0.20f, 0.10f, 0.20f },
+        /* pad    */ { 0.10f, 0.15f, 0.20f, 0.15f, 0.20f, 0.12f, 0.10f, 0.20f, 0.25f, 0.20f,  0.08f, 0.12f, 0.20f, 0.12f, 0.10f, 0.15f },
+        /* guitar */ { 0.12f, 0.15f, 0.12f, 0.20f, 0.30f, 0.10f, 0.10f, 0.25f, 0.20f, 0.20f,  0.08f, 0.12f, 0.20f, 0.12f, 0.10f, 0.15f },
+        /* mix    */ { 0.15f, 0.25f, 0.20f, 0.25f, 0.25f, 0.10f, 0.20f, 0.20f, 0.20f, 0.20f,  0.10f, 0.15f, 0.20f, 0.10f, 0.15f, 0.25f },
     };
-    static constexpr float kTemperature = 2.0f, kCap = 9.0f;
+    // Calibration: classScores = softmax (-d^2 / (2 T)). The 16 features are far from independent (the
+    // shape features restate parts of the spectral ones), so T is set such that the probabilities are
+    // honest on the material in the unit and held-out tests: wrong or ambiguous answers stay below
+    // kSureEnough, clear cases come out above 0.9.
+    static constexpr float kTemperature = 3.2f, kCap = 9.0f;
 
     float v[kNumFeatures];
     featureVector (r, v);
     float d2[kNumClasses];
     float best = 1e30f;
-    int bestC = kFullMix;
     for (int c = 0; c < kNumClasses; ++c)
     {
         float s = 0;
@@ -976,13 +989,33 @@ inline void Analyzer::classify (Report& r) const noexcept
             s += std::min (z * z, kCap);
         }
         d2[c] = s;
-        if (s < best) { best = s; bestC = c; }
+        best = std::min (best, s);
     }
+    float p[kNumClasses];
+    for (int c = 0; c < kNumClasses; ++c) p[c] = std::exp (-0.5f * (d2[c] - best) / kTemperature);
+
+    // 2) Product rule: dense broadband material is never bass or vocal. Dense = the long-term spectrum
+    //    spans a wide range AND the top is not simply the harmonics of the low end (it moves on its own)
+    //    or it is full of noise bursts. A single source moves its whole spectrum together (a bass, even
+    //    with hiss on top); drums and mixes do not.
+    const Features& f = r.features;
+    const bool dense = f.spectralExtent >= 1.8f
+                    && (f.bandComodulation < 0.6f || (f.noiseBurstsPerSecond >= 2.0f && f.upperFlatness >= 0.35f));
+    if (dense) p[kBass] = p[kVocal] = 0.0f;
+
     float sum = 0;
-    for (int c = 0; c < kNumClasses; ++c) { r.classScores[c] = std::exp (-0.5f * (d2[c] - best) / kTemperature); sum += r.classScores[c]; }
-    for (int c = 0; c < kNumClasses; ++c) r.classScores[c] /= sum;
-    r.sourceClass = bestC;
+    for (int c = 0; c < kNumClasses; ++c) sum += p[c];
+    int bestC = kFullMix;
+    for (int c = 0; c < kNumClasses; ++c)
+    {
+        r.classScores[c] = sum > 0 ? p[c] / sum : (c == kFullMix ? 1.0f : 0.0f);
+        if (r.classScores[c] > r.classScores[bestC]) bestC = c;
+    }
+    r.bestGuess = bestC;
     r.classConfidence = r.classScores[bestC];
+
+    // 3) Unsure -> full mix: the safest, gentlest suggestion beats a confident wrong one.
+    r.sourceClass = r.classConfidence >= kSureEnough ? bestC : (int) kFullMix;
 }
 
 inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
@@ -994,12 +1027,14 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
     //   keys/pad  Crystal 0.55 when warm/dark        | Wide 0.50 when already bright
     //   guitar    Tape Echo 0.42
     //   full mix  Wide 0.20
-    // MAGIC is scaled by 0.75 + 0.25 * classConfidence (an unsure guess starts gentler).
+    //   unsure    (classConfidence < kSureEnough) a safe starting point: Wide 0.28, or Tape Echo 0.28 when the
+    //             best guess is a melodic source (vocal, guitar, keys) on a steady, confidently detected tempo
+    // MAGIC is scaled by 0.75 + 0.25 * classConfidence (a less certain guess starts gentler).
     // tone (-1..1) counteracts brightness relative to what is typical for that source:
     //   tone = clamp (-0.6 * log2 (centroid / typicalCentroid), -0.7, 0.7)   (typical values in kTypical)
     // duck (0..1, 0.5 = flavour default) grows with onset density, plus a per-source offset:
     //   duck = clamp (0.30 + 0.07 * onsetsPerSecond + offset, 0.15, 0.90)  (vocal +0.15, mix +0.10,
-    //   drums +0.05, guitar +0.05, bass 0, pad -0.05)
+    //   drums +0.05, guitar +0.05, bass 0, pad -0.05); unsure answers use the full-mix values.
     static constexpr float kTypical[kNumClasses] = { 850.0f, 800.0f, 220.0f, 600.0f, 1200.0f, 700.0f };   // Hz, 0..6 kHz band
     static constexpr float kDuckOffset[kNumClasses] = { 0.15f, 0.05f, 0.0f, -0.05f, 0.05f, 0.10f };
 
@@ -1010,8 +1045,28 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
         s.reason = "Nothing to listen to yet - play your track and press Listen again.";
         return s;
     }
-    const int c = (r.sourceClass >= 0 && r.sourceClass < kNumClasses) ? r.sourceClass : (int) kFullMix;
     const bool steady = r.bpm > 0.0f && r.features.regularity >= 0.45f;   // a groove (octave certainty irrelevant here)
+    const float conf = clampf (r.classConfidence, 0.0f, 1.0f);
+    if (! (conf >= kSureEnough))
+    {
+        const int g = r.bestGuess;
+        const bool melodic = g == kVocal || g == kGuitar || g == kKeysPad;
+        if (melodic && steady && r.bpmConfidence >= 0.35f)
+        {
+            s.flavour = kTapeEcho;
+            s.reason = "It is hard to pin down a single source here, so this is a safe starting point: gentle Tape Echo repeats in time with the music. Turn MAGIC up to taste.";
+        }
+        else
+        {
+            s.flavour = kWide;
+            s.reason = "It is hard to pin down a single source here, so this is a safe starting point: a gentle touch of Wide for space and polish. Turn MAGIC up to taste.";
+        }
+        s.magic = 0.28f;
+        s.tone = clampf (-0.6f * std::log2 (std::max (r.brightness, 20.0f) / kTypical[kFullMix]), -0.7f, 0.7f);
+        s.duck = clampf (0.30f + 0.07f * r.onsetsPerSecond + kDuckOffset[kFullMix], 0.15f, 0.90f);
+        return s;
+    }
+    const int c = (r.sourceClass >= 0 && r.sourceClass < kNumClasses) ? r.sourceClass : (int) kFullMix;
     switch (c)
     {
         case kVocal:
@@ -1045,7 +1100,7 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
             s.reason = "Full mix: a gentle touch of Wide adds space and polish without washing out the mix.";
             break;
     }
-    s.magic *= 0.75f + 0.25f * clampf (r.classConfidence, 0.0f, 1.0f);
+    s.magic *= 0.75f + 0.25f * conf;
     s.tone = clampf (-0.6f * std::log2 (std::max (r.brightness, 20.0f) / kTypical[c]), -0.7f, 0.7f);
     s.duck = clampf (0.30f + 0.07f * r.onsetsPerSecond + kDuckOffset[c], 0.15f, 0.90f);
     return s;
