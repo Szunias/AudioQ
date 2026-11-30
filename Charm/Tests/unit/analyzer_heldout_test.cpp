@@ -3452,9 +3452,12 @@ int main (int argc, char** argv)
         testkit::check (subOk >= 4, "round 4: sub-bass glides alone are bass (>= 4 of 6; else the unsure fallback)", "%d / %d", subOk, sub);
     }
     {
-        // round 5. The thresholds were set after the family's first full run (the items were written after the rules; the
-        // round-4 classifier gave on the same items: picked basses 6 / 7 bass, organs 7 / 9 keys with the stabs + room a
-        // guitar 0.79, the tom / rim grooves full mix at 0.55 .. 0.77, the reggae mixes 3 / 3 full mix or unsure)
+        // round 5. The thresholds were set after the family's first full run (the items were written after the rules). The
+        // round-4 classifier on the same items: picked basses 6 / 7 bass (the percussive-keys prototype does not claim these,
+        // so they guard the bass rules rather than exercise the new one), organs 6 / 9 keys with the stabs + room a guitar 0.79,
+        // the tom / rim grooves and the kick under rims full mix at 0.52 .. 0.77 (now unsure, best guess drums for 3 of 4 - the
+        // struck-register rule moves part of their full-mix share, not all of it), the reggae mixes 3 / 3 full mix or unsure,
+        // the guitars 4 / 4 guitar (the skank chops + room now fall back to unsure: the room keeps their top up after the mute)
         int bass = 0, bassOk = 0, bassKeys = 0, organ = 0, organKeys = 0, organGuitar = 0, perc = 0, percOk = 0, percWrong = 0, reggae = 0, reggaeBad = 0,
             gtr = 0, gtrKeys = 0;
         for (int i = r5First; i < r5Last; ++i)

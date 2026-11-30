@@ -1319,8 +1319,8 @@ inline void Analyzer::classify (Report& r) const noexcept
     // its prototypes and rules the --stress sweep gives 19 unsure fallbacks and the scored held-out items no
     // unacceptable answer at or above kSureEnough (its reliability bins stay above their own confidence). Round 4 kept
     // it too (with the r4:: family the --stress sweep is unchanged and the reliability bins still hold), and so did round 5
-    // (its rules only move shares between classes; the --stress sweep gains one acceptable answer and loses one confident
-    // wrong one, and the reliability bins of the held-out test, the r5:: family included, still hold).
+    // (its rules only move shares between classes; the --stress sweep gains one acceptable answer and loses two confident
+    // wrong ones, and the reliability bins of the held-out test, the r5:: family included, still hold).
     static constexpr float kTemperature = 3.2f, kCap = 9.0f;
 
     float v[kNumFeatures];

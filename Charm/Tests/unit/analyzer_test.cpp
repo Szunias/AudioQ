@@ -622,9 +622,11 @@ inline Vec organChords (double sr, double bpm, double seconds, unsigned seed, bo
 
 /** Round 5: a bright picked bass line, additive: the harmonics of each note (E1 .. A2) up to 4 kHz with the weights of a
     string plucked at 1/12 of its length (sin (pi n / 12) / n: near the bridge, so bright), each decaying with
-    tau = 1.2 s / (1 + (f / 1.5 kHz)^2) (the top dies first), released over 15 ms at 75 % of the eighth. */
-inline Vec pickedBass (double sr, double bpm, double seconds, unsigned seed)
+    tau = 1.2 s / (1 + (f / 1.5 kHz)^2) (the top dies first), released over 15 ms at 75 % of the eighth. extraBright: plucked at
+    1/24 with a hard pick (the top lasts: 3 kHz), a faster decay (0.5 s) - the bright, percussive bass a piano prototype can claim. */
+inline Vec pickedBass (double sr, double bpm, double seconds, unsigned seed, bool extraBright = false)
 {
+    const double pickDiv = extraBright ? 24.0 : 12.0, tau0 = extraBright ? 0.5 : 1.2, fd = extraBright ? 3000.0 : 1500.0;
     Rand rnd (seed);
     const size_t n = (size_t) (seconds * sr);
     Vec out (n, 0.0f);
@@ -636,7 +638,7 @@ inline Vec pickedBass (double sr, double bpm, double seconds, unsigned seed)
         const size_t at = (size_t) (s * eighth * sr), m = (size_t) ((len + 0.015) * sr);
         for (int h = 1; h * f0 < 4000.0; ++h)
         {
-            const double f = h * f0, amp = vel * std::sin (3.141592653589793 * h / 12.0) / h, tau = 1.2 / (1.0 + (f / 1500.0) * (f / 1500.0));
+            const double f = h * f0, amp = vel * std::sin (3.141592653589793 * h / pickDiv) / h, tau = tau0 / (1.0 + (f / fd) * (f / fd));
             const double ph = rnd.uni (0.0f, 1.0f);
             for (size_t i = 0; i < m && at + i < n; ++i)
             {
@@ -1142,7 +1144,8 @@ int main (int argc, char** argv)
     // Regression checks for the round-5 rules, written with them (the held-out version is the r5:: family of
     // analyzer_heldout_test.cpp): a plucked string darkens after each onset and an organ does not (brightness decay); organ
     // chords and chops are therefore never a confident guitar; a bright picked bass is never keys; a tom / rim groove with no
-    // hats or snare is drums or unsure, never a confident full mix.
+    // hats or snare is drums or unsure, never a confident full mix. (The round-4 classifier on the same items: organ chords
+    // guitar 0.51 / 0.52 for two of three seeds, one extra-bright picked bass keys 0.53, the tom / rim grooves full mix 0.69 .. 0.75.)
     std::printf ("  round 5 (plucked or not, one string in the bass register, struck-only grooves):\n");
     {
         float gtrMax = -1e9f, orgMin = 1e9f;
@@ -1163,17 +1166,20 @@ int main (int argc, char** argv)
         }
         testkit::check (gtrMax < -3.0f && orgMin > -1.5f, "brightness decay: plucked strums darken (< -3 dB/s), organ chords and chops do not (> -1.5)",
                         "guitar <= %.1f dB/s, organ >= %.1f dB/s", gtrMax, orgMin);
-        // (these saw organs are brighter than the r5 family's and sit at the edge of the guitar prototype: the rule removes the
-        // confident "guitar" - 1 of 6 at 0.52 before it - but leaves them unsure, best guess keys for 5 of 6)
+        // (these saw organs are brighter than the r5 family's and sit at the edge of the guitar prototype: the round-5 rules remove
+        // the "guitar" answers but leave them unsure, best guess keys for 5 of 6)
         testkit::check (organGuitar == 0, "organ chords / chops -> keys or unsure, never guitar", "%d / %d keys, %d guitar", organKeys, organs, organGuitar);
 
         int pb = 0, pbBass = 0, pbKeys = 0, tg = 0, tgDrums = 0, tgConfOther = 0;
         for (unsigned s = 0; s < 3; ++s)
         {
             const double sr = s == 2 ? 96000.0 : 48000.0;
-            const Analyzer::Report rb = analyseSignal (synth::pickedBass (sr, 100.0 + 10.0 * s, 9.0, 520u + s), sr);
-            if (gDump) dumpRow ("picked bass", rb);
-            ++pb; pbBass += rb.sourceClass == Analyzer::kBass; pbKeys += rb.sourceClass == Analyzer::kKeysPad;
+            for (bool xb : { false, true })
+            {
+                const Analyzer::Report rb = analyseSignal (synth::pickedBass (sr, 100.0 + 10.0 * s, 9.0, 520u + s, xb), sr);
+                if (gDump) dumpRow (xb ? "picked bass, extra bright" : "picked bass", rb);
+                ++pb; pbBass += rb.sourceClass == Analyzer::kBass; pbKeys += rb.sourceClass == Analyzer::kKeysPad;
+            }
             const Analyzer::Report rt = analyseSignal (synth::tomGroove (sr, 96.0 + 8.0 * s, 9.0, 530u + s), sr);
             if (gDump) dumpRow ("tom / rim groove", rt);
             ++tg; tgDrums += rt.sourceClass == Analyzer::kDrums;
