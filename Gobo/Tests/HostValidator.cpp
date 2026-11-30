@@ -326,30 +326,37 @@ int main (int argc, char** argv)
 
         for (auto* p : params)
             p->setValueNotifyingHost (p->getDefaultValue());
+        for (int k = 0; k < 25; ++k)   // let the host deliver everything the automation thread queued
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (20);
     }
 
     {
         section ("state round trip");
         juce::Random r (5);
-        auto& params = plugin->getParameters();
+        // A fresh instance: the fuzzed one can still receive values queued by the concurrent-automation thread
+        // through the host's parameter dispatcher at an unpredictable moment.
+        auto original = load (fm, desc, 48000.0, 512);
+        expect (original != nullptr, "fresh instance for the state test");
+        auto* subject = original != nullptr ? original.get() : plugin.get();
+        auto& params = subject->getParameters();
         // As in a host: change parameters while the processor is active; a VST3 processor
         // receives them inside process().
         {
-            plugin->setRateAndBufferSizeDetails (48000.0, 512);
-            plugin->prepareToPlay (48000.0, 512);
+            subject->setRateAndBufferSizeDetails (48000.0, 512);
+            subject->prepareToPlay (48000.0, 512);
             for (auto* p : params)
-                if (p != plugin->getBypassParameter())
+                if (p != subject->getBypassParameter())
                     p->setValueNotifyingHost (r.nextFloat());
-            juce::AudioBuffer<float> io (totalChannels (*plugin), 512);
+            juce::AudioBuffer<float> io (totalChannels (*subject), 512);
             juce::MidiBuffer midi;
-            for (int b = 0; b < 8; ++b) { io.clear(); plugin->processBlock (io, midi); }
-            plugin->releaseResources();
+            for (int b = 0; b < 8; ++b) { io.clear(); subject->processBlock (io, midi); }
+            subject->releaseResources();
         }
         for (int k = 0; k < 10; ++k)
             juce::MessageManager::getInstance()->runDispatchLoopUntil (20);
 
         juce::MemoryBlock state;
-        plugin->getStateInformation (state);
+        subject->getStateInformation (state);
         expect (state.getSize() > 0, "state not empty");
         if (std::getenv ("HV_DEBUG"))
         {
@@ -389,11 +396,11 @@ int main (int argc, char** argv)
             expect (v1.size() > 0, "plugin state carries its parameters");
             for (auto& key : v1.getAllKeys())
                 if (key != "BYPASS")
-                    expect (std::abs (v1[key].getDoubleValue() - v2[key].getDoubleValue()) < 1.0e-4,
+                    expect (std::abs (v1[key].getDoubleValue() - v2[key].getDoubleValue()) < 1.0e-4 * juce::jmax (1.0, std::abs (v1[key].getDoubleValue())),   // relative: float round trip of skewed ranges
                             "parameter restored: " + key + " (" + v1[key] + " vs " + v2[key] + ")");
             std::printf ("  %d parameters compared through the saved state\n", v1.size());
 
-            auto a = renderDeterministic (*plugin, 48000.0, 512, 1.0, 11);
+            auto a = renderDeterministic (*subject, 48000.0, 512, 1.0, 11);
             auto b = renderDeterministic (*second, 48000.0, 512, 1.0, 11);
             double maxDiff = 0.0;
             for (int ch = 0; ch < a.getNumChannels(); ++ch)

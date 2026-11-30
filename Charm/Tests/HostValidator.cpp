@@ -399,7 +399,7 @@ int main (int argc, char** argv)
             expect (v1.size() > 0, "plugin state carries its parameters");
             for (auto& key : v1.getAllKeys())
                 if (key != "BYPASS")
-                    expect (std::abs (v1[key].getDoubleValue() - v2[key].getDoubleValue()) < 1.0e-4,
+                    expect (std::abs (v1[key].getDoubleValue() - v2[key].getDoubleValue()) < 1.0e-4 * juce::jmax (1.0, std::abs (v1[key].getDoubleValue())),   // relative: float round trip of skewed ranges
                             "parameter restored: " + key + " (" + v1[key] + " vs " + v2[key] + ")");
             std::printf ("  %d parameters compared through the saved state\n", v1.size());
 
