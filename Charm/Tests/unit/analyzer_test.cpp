@@ -515,6 +515,71 @@ inline Vec layer (const Vec& a, const Vec& b, float relDb)
     return out;
 }
 
+/** Round 4: a kick + hats loop with no snare or clap - kick on every beat (decay `kickDecay`, 0.6+ s is an 808), hats on
+    the eighths and quiet sixteenths; tonal hats are four inharmonic partials (2.9 / 3.7 / 4.4 / 5.3 kHz) with a 40 ms
+    decay (a metallic hat, not noise), the others synth::hat. hats = false: the kick alone. */
+inline Vec kickHats (double sr, double bpm, double seconds, unsigned seed, bool hats, bool tonal, float kickDecay = 0.0f)
+{
+    Rand rnd (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    const double six = 15.0 / bpm;
+    for (int s = 0; s * six < seconds; ++s)
+    {
+        const size_t at = (size_t) std::max (0.0, (s * six + 0.002 * rnd.gauss()) * sr);
+        if (s % 4 == 0)
+        {
+            Vec k = kick (sr, rnd, rnd.uni (0.9f, 1.0f));
+            if (kickDecay > 0.0f)   // a long, tuned 808: the same body with a longer decay
+            {
+                k.assign ((size_t) (std::min (2.0, 5.0 * kickDecay) * sr), 0.0f);
+                double ph = 0;
+                for (size_t i = 0; i < k.size(); ++i)
+                {
+                    const double t = (double) i / sr;
+                    ph += 48.0 * (1.0 + 1.5 * std::exp (-t / 0.03)) / sr;
+                    k[i] = (float) (std::tanh (2.0 * std::sin (kPi2 * ph)) * std::exp (-t / kickDecay));
+                }
+            }
+            addAt (out, k, at, 1.0f);
+        }
+        if (! hats) continue;
+        const float vel = (s % 2 == 0 ? 0.35f : 0.18f) * rnd.uni (0.85f, 1.0f);
+        if (! tonal) { addAt (out, hat (sr, rnd, vel, false), at, 1.0f); continue; }
+        static const double partials[4] = { 2900.0, 3700.0, 4400.0, 5300.0 };
+        Vec h ((size_t) (0.2 * sr), 0.0f);
+        for (int p = 0; p < 4; ++p)
+        {
+            const double ph0 = rnd.uni (0.0f, 1.0f);
+            for (size_t i = 0; i < h.size(); ++i)
+                h[i] += (float) (0.25 * std::sin (kPi2 * (ph0 + partials[p] * (double) i / sr)) * std::exp (-(double) i / (0.04 * sr)));
+        }
+        addAt (out, h, at, vel);
+    }
+    normalise (out, -20.0f);
+    return out;
+}
+
+/** Round 4: a sub-bass line with portamento - a sine (or tanh-driven) at 41 .. 73 Hz, gliding to each new note. */
+inline Vec subGlide (double sr, double bpm, double seconds, unsigned seed, bool driven)
+{
+    Rand rnd (seed);
+    Vec out ((size_t) (seconds * sr), 0.0f);
+    static const double notes[5] = { 41.2, 49.0, 55.0, 65.4, 73.4 };
+    const double eighth = 30.0 / bpm;
+    double lf = std::log (notes[0]), target = lf, ph = 0, next = 0;
+    for (size_t i = 0; i < out.size(); ++i)
+    {
+        const double t = (double) i / sr;
+        if (t >= next) { target = std::log (notes[rnd.pick (5)]); next += eighth * (rnd.chance (0.5f) ? 2.0 : 1.0); }
+        lf = target + (lf - target) * std::exp (-1.0 / (0.03 * sr));   // ~100 ms glide
+        ph += std::exp (lf) / sr;
+        const double s = std::sin (kPi2 * ph);
+        out[i] = (float) (driven ? std::tanh (2.5 * s) : s);
+    }
+    normalise (out, -20.0f);
+    return out;
+}
+
 /** Plosive pops on a close mic: 32 Hz one-and-a-half-cycle bumps, 60 % of the peak, every 0.9 s. */
 inline void addPlosives (Vec& v, double sr)
 {
@@ -911,6 +976,54 @@ int main (int argc, char** argv)
         float sum = 0;
         for (float p : rp.classScores) sum += p;
         testkit::check (sum <= 1.0001f && rp.layering >= 0.0f && rp.layering <= 1.0f, "class scores sum to <= 1, layering in 0..1", "sum %.3f", sum);
+    }
+
+    // -------------------------------------------------------------- round 4: the register above the bass
+    // Regression checks for the round-4 rules, written with them (the held-out version is the r4:: family of
+    // analyzer_heldout_test.cpp): the register descriptors separate struck percussion from sustained notes; a kick + hats
+    // loop without snare or clap (noise or tonal hats, a short kick or a long 808) is drums, not a full mix; a kick alone
+    // and a sub-bass glide have no register above the bass, so they are never a confident full mix (nor the kick a bass).
+    std::printf ("  round 4 (register above the bass):\n");
+    {
+        float drumsMax = 0.0f, sustainedMin = 1.0f;
+        for (unsigned s = 0; s < 4; ++s)
+        {
+            const auto rd = analyseSignal (synth::drums (48000.0, 96.0 + 12.0 * s, 9.0, 400u + s, (int) s), 48000.0);
+            drumsMax = std::max (drumsMax, rd.features.midSustain);
+            for (int cls : { Analyzer::kKeysPad, Analyzer::kGuitar, Analyzer::kFullMix })
+                sustainedMin = std::min (sustainedMin, analyseSignal (synth::make (cls, 48000.0, 9.0, 410u + s * 7u + (unsigned) cls), 48000.0).features.midSustain);
+        }
+        testkit::check (drumsMax < 0.5f && sustainedMin > 0.85f, "mid sustain: drum loops struck, pads / guitars / mixes sustained", "drums <= %.2f, others >= %.2f",
+                        drumsMax, sustainedMin);
+
+        int kh = 0, khDrums = 0, khConfOther = 0;
+        float lo = 1.0f, hi = 0.0f;
+        for (int v = 0; v < 6; ++v)
+        {
+            const double sr = v % 3 == 0 ? 48000.0 : v % 3 == 1 ? 44100.0 : 96000.0;
+            const Analyzer::Report r = analyseSignal (synth::kickHats (sr, 122.0 + 6.0 * v, 9.0, 420u + (unsigned) v, true, v % 2 == 1, v >= 4 ? 0.8f : 0.0f), sr);
+            if (gDump) dumpRow ("kick + hats (no snare)", r);
+            ++kh; khDrums += r.sourceClass == Analyzer::kDrums;
+            khConfOther += r.sourceClass != Analyzer::kDrums && r.classConfidence >= Analyzer::kSureEnough;
+            lo = std::min (lo, r.classConfidence); hi = std::max (hi, r.classConfidence);
+        }
+        // (one tonal-hat loop stays unsure: it shows mid-only onsets, 0.6 /s, so nothing rules out notes above the bass)
+        testkit::check (khDrums >= kh - 1 && khConfOther == 0, "kick + hats loops without snare (noise / tonal hats, 808) -> drums, never a confident other class",
+                        "%d / %d drums, confidence %.2f .. %.2f (%d confident other)", khDrums, kh, lo, hi, khConfOther);
+
+        bool lowOk = true;
+        for (int v = 0; v < 4; ++v)
+        {
+            const double sr = v % 2 ? 44100.0 : 48000.0;
+            const Analyzer::Report r = v < 2 ? analyseSignal (synth::kickHats (sr, 124.0, 9.0, 430u + (unsigned) v, false, false, v ? 0.7f : 0.0f), sr)
+                                             : analyseSignal (synth::subGlide (sr, 130.0, 9.0, 440u + (unsigned) v, v == 3), sr);
+            if (gDump) dumpRow (v < 2 ? "kick alone" : "sub-bass glide", r);
+            const bool sure = r.classConfidence >= Analyzer::kSureEnough;
+            lowOk = lowOk && (v < 2 ? ! (sure && r.sourceClass != Analyzer::kDrums) : ! (sure && r.sourceClass != Analyzer::kBass));
+            std::printf ("    %-16s -> %s %.2f\n", v < 2 ? (v ? "808 alone" : "kick alone") : (v == 3 ? "driven sub glide" : "sine sub glide"),
+                         Analyzer::className (r.sourceClass), r.classConfidence);
+        }
+        testkit::check (lowOk, "kick alone: drums or unsure; sub-bass glide: bass or unsure (never a confident full mix)", "");
     }
 
     // -------------------------------------------------------------- tempo beyond the four reference loops (informational + octave rule)

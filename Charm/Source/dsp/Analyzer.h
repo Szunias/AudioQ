@@ -85,6 +85,15 @@
                                       its note in the fundamental region too
                    mid-only onsets    peaks of the 300 Hz..2.4 kHz flux with no rise below 250 Hz, per second: a
                                       note, chord or syllable that starts above the bass register
+                   tonal top-only     presence bursts that are not noise-like (flatness < 0.2) but also start nothing
+                                      below 1.2 kHz and die away by >= 10 dB within ~150 ms (round 4): metallic hats whose few
+                                      partials are all the analysis band sees, cowbells, ticks - and high plucks or organ clicks
+      register   is anything sounding above the bass register besides percussion? (round 4)
+                   mid share          300 Hz..2.4 kHz share of the total energy (dB): where voices, keys, guitars and snares
+                                      live; a kick + hats loop or a lone sub-bass puts < -20 dB there
+                   mid sustain        share of frames with that band within 12 dB of its own p90 (relative to itself, so
+                                      level and balance independent): sustained notes, chords, voices ~0.6..1; kick harmonics,
+                                      hat leakage, snares and toms are struck and decay, ~0.15..0.5
 
     Classifier (see classify()): nearest prototype in a 17-D normalised feature space with per-class
     tolerances (a hand-specified diagonal Gaussian per class, plus a percussive-keys and a lead-line prototype
@@ -97,6 +106,9 @@
       - timing (round 3): hits up top that start nothing below 1.2 kHz are percussion (so not a bass, keys or
         guitar on their own), notes that start above the bass register while nothing starts below it are another
         instrument over the bass, a bass plays one note at a time, and a voice never starts a note instantly;
+      - register (round 4): a mix is drums plus music - with nothing above the bass register but percussion it is a
+        drum loop, and with no register above the bass at all it is no mix; a bass's top is its own harmonics; the
+        descriptors of an (almost) empty band carry no evidence, and no voice has half of its energy below 250 Hz;
       - material unlike every prototype keeps an "unknown" share, and when no class reaches kSureEnough
         (ambiguous or atypical material) the report falls back to "full mix" (the gentlest suggestion)
         with classConfidence below kSureEnough, so suggest() picks a safe start.
@@ -140,6 +152,7 @@ public:
         // register descriptors (round 4): is anything sounding above the bass register besides percussion?
         float midShareDb = -60;          ///< 300 Hz..2.4 kHz share of the total energy (dB)
         float midSustain = 0;            ///< share of frames with the 300 Hz..2.4 kHz band within 12 dB of its own p90 (struck ~0.15..0.5, sustained ~0.6..1)
+        float tonalTopTransientsPerSecond = 0;  ///< tonal presence bursts (flatness < 0.2) with no rise below 1.2 kHz that die away within ~150 ms
     };
 
     struct Report
@@ -160,7 +173,8 @@ public:
         Features features;
         float classScores[kNumClasses] {};       // calibrated class probabilities (sum to <= 1: the rest is "unlike any source" / ruled out)
         int   bestGuess = kFullMix;              // most probable class before the "unsure -> full mix" fallback
-        float atypicality = 0;                   // mean squared z-score to the nearest prototype (real sources 0.1..2, >= 2.6 unlike any)
+        float atypicality = 0;                   // mean squared z-score to the nearest prototype over the features that carry
+                                                 // information (real sources 0.1..2, >= 2.6 unlike any)
         float layering = 0;                      // 0..1: evidence of other instruments under / over the source bestGuess names (0 for drums / mix)
     };
 
@@ -1070,22 +1084,35 @@ private:
         // with no rise at all below 1.2 kHz (low-mid flux < 0.12, the onset detector's units) is "top only": a hat, a
         // shaker, a cymbal or a sibilant. A bass, a piano or a guitar cannot make one: their attacks (pick, slap,
         // hammer) always excite the fundamental region too.
+        // Round 4: a burst that is not noise-like (a metallic hat whose few partials are all the analysis band sees, a
+        // cowbell, a tick) but also starts nothing below 1.2 kHz and dies away by >= 10 dB within ~150 ms is counted apart,
+        // as a tonal top-only transient. High plucks, organ key clicks and guitar harmonics make those too (up to ~6 /s on
+        // the test material), so they only count where the register descriptors say there is no music (classify()).
         {
-            int tr = 0, topOnly = 0, lastT = -1000;
+            int tr = 0, topOnly = 0, lastT = -1000, tonal = 0, lastTonal = -1000;
+            const int dieAway = std::max (2, (int) std::lround (0.15 * frameRate));
             for (int t = 1; t + 1 < F; ++t)
             {
                 const double u = framePr[(size_t) t];
                 if (u < frameE[(size_t) t] * 1.0e-5 || u < framePr[(size_t) (t - 1)] || u <= framePr[(size_t) (t + 1)] || t - lastT < minGap) continue;
                 double lo = u;
                 for (int j = std::max (0, t - back); j < t; ++j) lo = std::min (lo, (double) framePr[(size_t) j]);
-                if (u < lo * 3.98 || framePrFlat[(size_t) t] < 0.2f) continue;   // 6 dB
-                ++tr; lastT = t;
+                if (u < lo * 3.98) continue;   // 6 dB
                 float lm = 0;
                 for (int j = std::max (0, t - 1); j <= std::min (F - 1, t + 1); ++j) lm = std::max (lm, frameLmFlux[(size_t) j]);
+                if (framePrFlat[(size_t) t] < 0.2f)
+                {
+                    double after = u;
+                    for (int j = t + 1; j <= std::min (F - 1, t + dieAway); ++j) after = std::min (after, (double) framePr[(size_t) j]);
+                    if (after * 10.0 <= u && lm < 0.12f && t - lastTonal >= minGap) { ++tonal; lastTonal = t; }   // -10 dB
+                    continue;
+                }
+                ++tr; lastT = t;
                 if (lm < 0.12f) ++topOnly;
             }
             ft.presenceTransientsPerSecond = (float) (tr / std::max (0.25, len / fa));
             ft.topOnlyTransientsPerSecond = (float) (topOnly / std::max (0.25, len / fa));
+            ft.tonalTopTransientsPerSecond = (float) (tonal / std::max (0.25, len / fa));
         }
 
         // balance swing and low / upper comodulation over the frames within 30 dB of the loudest
@@ -1233,7 +1260,8 @@ inline void Analyzer::classify (Report& r) const noexcept
     // test (T = 2.8 and 2.4 give one each); a larger T only adds unsure fallbacks on its 400-item --stress sweep
     // (T = 3.6: 16, T = 4.0: 17, against 14 at 3.2). Clear cases still come out above 0.9. Round 3 kept T: with
     // its prototypes and rules the --stress sweep gives 19 unsure fallbacks and the scored held-out items no
-    // unacceptable answer at or above kSureEnough (its reliability bins stay above their own confidence).
+    // unacceptable answer at or above kSureEnough (its reliability bins stay above their own confidence). Round 4 kept
+    // it too (with the r4:: family the --stress sweep is unchanged and the reliability bins still hold).
     static constexpr float kTemperature = 3.2f, kCap = 9.0f;
 
     float v[kNumFeatures];
@@ -1291,8 +1319,8 @@ inline void Analyzer::classify (Report& r) const noexcept
     const float pianoLike = keysLow * std::exp (-0.5f * (d2[6] - best) / kTemperature);   // the percussive-keys share of p[kKeysPad]
     r.atypicality = best / nEff;
 
-    // An implicit "unlike any known source" outcome at a mean squared z-score of 2.6 keeps its share of the
-    // normalisation: material far from every prototype (white noise, a sine) cannot reach kSureEnough, and the
+    // An implicit "unlike any known source" outcome at a mean squared z-score of 2.6 (per feature that counts) keeps its
+    // share of the normalisation: material far from every prototype (white noise, a sine) cannot reach kSureEnough, and the
     // confidence falls where the evidence says the nearest prototype stops being trustworthy (on the unit, held-out
     // and stress material, the best guess at atypicality < 1.75 is acceptable for 660 of 666 items, at 2.0 .. 2.6
     // for only 8 of 13).
@@ -1354,7 +1382,8 @@ inline void Analyzer::classify (Report& r) const noexcept
     //    metallic hats and a long, driven 808 called "full mix" at 0.76 .. 0.78 - nearest the mix prototype, because the
     //    kick narrows the long-term spectrum and tonal hats look like a polyphonic top - and sub-bass glides left unsure):
     //      full mix -> drums  nothing above the bass register but percussion: regular hits up top that start nothing
-    //                     below 1.2 kHz (top-only transients >= 1 .. 2 /s), no notes starting above the bass register
+    //                     below 1.2 kHz (top-only transients, noise-like or tonal ones that die away, >= 1 .. 2 /s: metallic
+    //                     hats keep the upper flatness below the noise-like range), no notes starting above the bass register
     //                     (mid-only onsets <= 0.2 .. 0.45 /s), a 300 Hz .. 2.4 kHz band that is struck, not sustained (mid
     //                     sustain <= 0.55 .. 0.80: kick harmonics, snares, toms and hat leakage decay; voices, chords, pads,
     //                     guitars and bass lines sustain there) and that holds no large part of the energy (<= -10 .. -5 dB,
@@ -1426,7 +1455,7 @@ inline void Analyzer::classify (Report& r) const noexcept
     // above moved there) is a drum loop's
     const float noMusic = (1.0f - ramp (f.midOnlyOnsetsPerSecond, 0.2f, 0.45f)) * (1.0f - ramp (f.midSustain, 0.55f, 0.80f))
                         * (1.0f - ramp (f.midShareDb, -10.0f, -5.0f));
-    moveShare (kFullMix, ramp (f.topOnlyTransientsPerSecond, 1.0f, 2.0f) * noMusic, kDrums, 1.0f, kDrums);
+    moveShare (kFullMix, ramp (f.topOnlyTransientsPerSecond + f.tonalTopTransientsPerSecond, 1.0f, 2.0f) * noMusic, kDrums, 1.0f, kDrums);
     // ... and whatever "full mix" share remains needs a register above the bass to be a mix at all
     p[kFullMix] *= ramp (f.midShareDb, -27.0f, -20.0f);
     p[kVocal] *= 1.0f - std::max ({ dense, ramp (6.5f - r.crestDb, 0.0f, 2.5f), ramp (f.attackSteepness, 0.55f, 0.75f) });

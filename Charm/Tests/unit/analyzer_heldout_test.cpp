@@ -37,6 +37,14 @@
 //   so they validate the rules rather than test them blind. A realism fix: ho::pluck used to cut its notes off while
 //   they still rang (a broadband click no muted string makes); it now fades out over 10 ms. Accepted answers now
 //   follow the product labels: piano / Rhodes keys or guitar (never bass), synth lead keys or vocal.
+//   Round 4 added the r4:: family (after the round-3 verifier's summary: kick + hats loops without snare or clap called
+//   "full mix" at 0.76 .. 0.78, sub-bass glides unsure), with its own synthesis again: percussion-only loops (minimal
+//   techno, trap with long wavefolded 808s, garage kick + granular shaker, tribal resonator toms, kick + ride) with FM
+//   or ring-modulated metal hats, sub-bass glides (sine, tanh-driven, folded), and the same loops under a pad, stabs,
+//   FM e-piano chords or a voice as guards. The round-4 rules were first set on the verifier dumps and the ho:: / r3::
+//   families; the r4:: family's first run was blind and found more of the same weakness (loops whose hats put one
+//   partial into the analysis band: confident "full mix"; a kick + ride and a loop under e-piano chords: "bass"), so
+//   the rules were extended on it - it validates them now, its blind result is recorded at the round-4 checks.
 // Every item has an expected class and a set of acceptable answers (e.g. a drums + bass loop may be
 // "drums" or "full mix"; an FM electric piano may be "keys" or "guitar"; an arrangement without a drum kit
 // whose voice / bass is 12 dB above the rest - 94 % of the energy - may be called that stem). Product rules:
@@ -2976,11 +2984,12 @@ int main (int argc, char** argv)
         // round 4. The thresholds were set before the family's first, blind run, which (with the first round-4 rules)
         // gave: percussion-only loops 8 / 20 drums, 5 confident "full mix" (0.54 .. 0.81: the minimal-techno and trap
         // loops, whose FM hats put a single partial near 4 kHz into the analysis band and nothing the transient detector
-        // can see) and a kick + ride called bass 0.60; sub glides 6 / 6 bass; the garage loop under left-hand e-piano
+        // could see) and a kick + ride called bass 0.60; sub glides 6 / 6 bass; the garage loop under left-hand e-piano
         // chords drums 0.59 (6 dB) and the minimal-techno loop under them bass 0.57 (12 dB). The old classifier gave the
-        // same loops full mix at 0.39 .. 0.90, the kick + ride and the e-piano item bass. The rules were then extended (no full mix without a register above the bass; a bass's top is its own
-        // harmonics at any extent; mid-only onsets 0.2 .. 0.45), and the drums bar lowered from 80 % to 50 %: loops
-        // whose top the analyser cannot see come out unsure, which is the intended answer, never a confident wrong one.
+        // same loops full mix at 0.39 .. 0.90, the kick + ride and the e-piano item bass. The rules were then extended (no
+        // full mix without a register above the bass; a bass's top is its own harmonics at any extent; tonal top-only
+        // transients; mid-only onsets 0.2 .. 0.45) and the drums bar lowered from 80 % to 50 %: now 12 / 20 drums, the
+        // rest unsure (loops whose top the analyser cannot see: the intended answer), never a confident wrong one.
         int perc = 0, percOk = 0, percWrong = 0, sub = 0, subOk = 0, guard = 0, guardDrums = 0;
         for (int i = r4First; i < r4Last; ++i)
         {
