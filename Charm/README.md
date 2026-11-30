@@ -7,7 +7,8 @@ analog-style drive, tape echo, a lush reverb with shimmer, tempo-locked motion a
 the *flavour*. Three things make it more than a macro knob:
 
 1. **Listen.** Press it while your track plays. CHARM analyses the audio (what the source is, its tempo, brightness and
-   density) and sets itself up: flavour, MAGIC amount, tone and ducking (and the tempo when there is no host tempo).
+   density) and sets itself up: flavour, MAGIC amount, tone and ducking, the original variation, and the tempo when
+   there is no host tempo and the detected one is reliable.
    The panel shows the detected source, the input level and what Listen set (a row dims once you change that
    control), with one line on why. One undo step takes you back.
 2. **Mix-ready by design.** The effect is ducked out of the way of the dry signal: a six-band, zero-latency spectral
@@ -26,7 +27,7 @@ Zero latency. All six flavours are transparent at MAGIC 0.
 | **Dream** | Diffuse echoes into a large modulated hall (2 to 6 s), chorus, a touch of shimmer at the top |
 | **Crystal** | Pitched shimmer (an octave up by default) into a long, bright hall (3 to 10 s) with ping-pong echoes; for keys, pads and plucks |
 | **Grit** | Saturation from tube bite to fuzz as MAGIC rises, short slaps (1/16 and 1/8 by default) and a small room |
-| **Wide** | Mid/side width, Haas taps (11 ms left, 17 ms right), ensemble chorus and a short room; the low end stays mono |
+| **Wide** | Mid/side width, Haas taps (11 ms left, 17 ms right by default), ensemble chorus and a short room; the low end stays mono |
 | **Dub** | Dark ping-pong echoes (dotted 1/8 by default) with high feedback, a moving filter and a dark room |
 
 Echo times follow the host tempo (or the tempo Listen detected when there is no host clock: standalone, Sync off, or a

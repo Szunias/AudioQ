@@ -92,7 +92,9 @@ public:
             const double have = owner.samplesSinceListen.load();     // time since the press
             const double heard = owner.signalSinceListen.load();     // ... of it with signal
             const double silent = owner.silentRun.load();            // current run of silence
-            owner.listenProgress.store ((float) juce::jlimit (0.0, 1.0, heard / fresh));
+            const double first = owner.firstSignalAt.load();         // when signal first arrived (-1: not yet)
+            const double playing = first >= 0.0 ? have - first : 0.0;   // time since then, pauses included
+            owner.listenProgress.store ((float) juce::jlimit (0.0, 1.0, juce::jmax (heard, playing) / fresh));
 
             charm::Analyzer::Report r {};
             bool ok = false;
@@ -100,11 +102,12 @@ public:
                 const juce::ScopedLock sl (owner.analyzerLock);   // prepareToPlay may re-prepare the analyser
                 ok = owner.analyzer.analyse (r);
             }
-            // The first attempt (right after the press) may answer from the history alone; every later one waits
-            // for kFreshSeconds of new audio with signal, so a few hundred ms of music never decide the result.
+            // The first attempt (right after the press) may answer from the history alone. Every later one waits
+            // until the music has been playing for kFreshSeconds since its first sound (sparse parts and pauses
+            // count: a snare on 2 and 4, a phrase and a breath), so a few hundred ms never decide the result.
             const bool usable = ok && ! r.silent;
             const bool firstAttempt = attemptsOnHistory++ == 0;
-            if (usable && (firstAttempt || heard >= fresh))
+            if (usable && (firstAttempt || heard >= fresh || playing >= fresh))
             {
                 const auto s = charm::Analyzer::suggest (r);
                 const auto msg = describeResult (r, s);   // built here: published together with the report
@@ -114,10 +117,15 @@ public:
                     owner.triggerAsyncUpdate();
                 attemptsOnHistory = 0;
             }
-            else if ((silent >= kSilenceGiveUpSeconds * sr && heard < fresh) || have >= window * 2.0)
+            else if ((heard <= 0.0 && silent >= kSilenceGiveUpSeconds * sr) || have >= window * 2.0)
             {
+                // nothing at all reached the input, or something did but never enough to read (too quiet / too short)
+                const bool nothing = heard <= 0.0;
+                owner.listenFailure.store (nothing ? ListenFailure::noSignal : ListenFailure::tooQuiet);
                 if (publish (request, ListenState::failed,
-                             "Start playback of the part you want to treat, then press Listen again.", nullptr, nullptr))
+                             nothing ? "Start playback of the part you want to treat, then press LISTEN again."
+                                     : "Too quiet or too short to read. Play the part louder or for longer, then press LISTEN again.",
+                             nullptr, nullptr))
                     owner.triggerAsyncUpdate();
                 attemptsOnHistory = 0;
             }
@@ -328,15 +336,25 @@ void CharmAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 
     // Listen assistant: always feed the analyser (wait-free, cheap: it decimates internally)
     analyzer.push (L, R, n);
+
+    // Input sample peak (before bypass, so the Listen panel's INPUT readout works while bypassed): accumulated
+    // until the UI takes it (lock-free max; the UI exchanges it with 0).
+    float peak = 0.0f;
+    for (int i = 0; i < n; ++i)
+        peak = juce::jmax (peak, std::abs (L[i]), std::abs (R[i]));
+    if (! std::isfinite (peak)) peak = 0.0f;
+    for (float cur = inputPeak.load (std::memory_order_relaxed);
+         peak > cur && ! inputPeak.compare_exchange_weak (cur, peak, std::memory_order_relaxed);) {}
+
     if (listenState.load (std::memory_order_relaxed) == ListenState::listening)
     {
         // progress counts only audio that carries signal (peak above -60 dBFS); a run of silence is counted apart
-        float peak = 0.0f;
-        for (int i = 0; i < n; ++i)
-            peak = juce::jmax (peak, std::abs (L[i]), std::abs (R[i]));
-        samplesSinceListen.store (samplesSinceListen.load (std::memory_order_relaxed) + n, std::memory_order_relaxed);
+        const double since = samplesSinceListen.load (std::memory_order_relaxed);
+        samplesSinceListen.store (since + n, std::memory_order_relaxed);
         if (peak > 0.001f)
         {
+            if (firstSignalAt.load (std::memory_order_relaxed) < 0.0)
+                firstSignalAt.store (since, std::memory_order_relaxed);
             signalSinceListen.store (signalSinceListen.load (std::memory_order_relaxed) + n, std::memory_order_relaxed);
             silentRun.store (0.0, std::memory_order_relaxed);
         }
@@ -402,6 +420,7 @@ void CharmAudioProcessor::startListening()
     samplesSinceListen.store (0.0);
     signalSinceListen.store (0.0);
     silentRun.store (0.0);
+    firstSignalAt.store (-1.0);
     listenProgress.store (0.0f);
     listenThread->resetAttempts();
     {
@@ -486,7 +505,7 @@ void CharmAudioProcessor::applySuggestion (const charm::Analyzer::Report& r, con
     const bool reliable = r.bpmConfidence >= 0.35f && r.bpm >= 40.0f && r.bpm <= 240.0f;
     if (! hostTempoInUse && reliable)
         setParam (ParamIDs::bpm, r.bpm);
-    listenTempoBpm.store (reliable ? r.bpm : 0.0f);
+    listenTempoBpm.store (reliable ? (hostTempoInUse ? r.bpm : pBpm->load()) : 0.0f);   // the BPM as stored (0.1 steps)
     listenTempo.store (hostTempoInUse ? ListenTempo::host : (reliable ? ListenTempo::adopted : ListenTempo::none));
 }
 

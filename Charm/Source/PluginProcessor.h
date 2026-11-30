@@ -99,6 +99,11 @@ public:
     ListenTempo getListenTempo() const noexcept { return listenTempo.load(); }
     /** True once the last published Listen result has been applied to the parameters (on the message thread). */
     bool isListenResultApplied() const noexcept { return resultApplied.load(); }
+    /** Why the last Listen failed: nothing reached the input, or not enough to read. */
+    enum class ListenFailure { noSignal, tooQuiet };
+    ListenFailure getListenFailure() const noexcept { return listenFailure.load(); }
+    /** UI thread: the input's sample peak (linear) since the last call (works while bypassed too). */
+    float takeInputPeak() noexcept { return inputPeak.exchange (0.0f); }
     float getListenTempoBpm() const noexcept { return listenTempoBpm.load(); }
     /** "Surprise me": a reproducible new variation (and, optionally, a different flavour), one undo step. */
     void surprise (bool changeFlavour);
@@ -154,6 +159,9 @@ private:
     std::atomic<ListenTempo> listenTempo { ListenTempo::none };
     std::atomic<float> listenTempoBpm { 0.0f };
     std::atomic<bool> resultApplied { false };
+    std::atomic<ListenFailure> listenFailure { ListenFailure::noSignal };
+    std::atomic<float> inputPeak { 0.0f };            // input sample peak since the UI last took it
+    std::atomic<double> firstSignalAt { -1.0 };       // samplesSinceListen at the first block with signal
 
     // Listen. Every Listen press and every Cancel starts a new request; a result is published (and later
     // applied) only for the request that is still current, so a Cancel during an analysis wins.

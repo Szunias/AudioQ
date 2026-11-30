@@ -1754,8 +1754,8 @@ inline Analyzer::Suggestion Analyzer::suggest (const Report& r) noexcept
             if (steady && r.onsetsPerSecond >= 4.0f)
             {
                 s.flavour = kTapeEcho; s.magic = 0.38f;
-                s.reason = probable ? "Probably a rhythmic vocal: a gentle tempo-synced tape echo, a safe starting point."
-                                    : "On a steady beat: a tempo-synced tape echo adds depth without blurring the words.";
+                s.reason = probable ? "Probably a rhythmic vocal: a gentle tape echo, a safe starting point."
+                                    : "Rhythmic and steady: a tape echo adds depth without blurring the words.";
             }
             else
             {

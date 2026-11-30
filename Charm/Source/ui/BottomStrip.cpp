@@ -7,7 +7,7 @@ namespace
 
     const char* const kBarNames[] = { "DRIVE", "ECHO", "SPACE", "MOTION", "WIDTH" };
     const char* const kBarTips[] = {
-        "Drive: how far MAGIC pushes the saturation (lit while signal passes).",
+        "Drive: how far MAGIC pushes the saturation.",
         "Echo: the echo level MAGIC sets. The timing shows the note value and the delay time.",
         "Space: the reverb and shimmer level MAGIC sets.",
         "Motion: tempo-locked movement (pan, tremolo, filter, chorus) on the effect.",
@@ -67,8 +67,8 @@ namespace
 //======================================================================================================
 BottomStrip::BottomStrip()
 {
-    setTitle ("Engine");
-    setDescription ("Activity of drive, echo, space, motion and width, input and output levels and loudness.");
+    setTitle ("Depth");
+    setDescription ("Depth of drive, echo, space, motion and width, input and output peak levels and loudness.");
     setInterceptsMouseClicks (true, false);   // only for the tooltips
     lastTime = juce::Time::getMillisecondCounterHiRes();
 }
@@ -91,8 +91,8 @@ void BottomStrip::resized()
         barTrack[(size_t) i] = { x, 40.0f, bw, 5.0f };
     }
 
-    // meters: [IN ] [=====-----]  [-18.2 LUFS]
-    //         [OUT] [=====-----]  [-18.0 LUFS]
+    // meters: [IN ] [=====-----]  [-18.2 LUFS-M]
+    //         [OUT] [=====-----]  [-18.0 LUFS-M]
     //         dBFS  -48 -24 -12 -6 0
     const float mx = rightArea.getX() + 18.0f;
     const float labelW = 30.0f, readW = 76.0f;
@@ -115,7 +115,7 @@ void BottomStrip::setAccent (juce::Colour c)
 void BottomStrip::stepMeter (Meter& m, float targetDb, float dt, double now) noexcept
 {
     targetDb = juce::jlimit (kMinDb - 1.0f, 0.0f, std::isfinite (targetDb) ? targetDb : kMinDb - 1.0f);
-    if (targetDb > m.level) m.level += (targetDb - m.level) * 0.6f;            // quick attack
+    if (targetDb > m.level) m.level = targetDb;                                  // sample peak: instant attack
     else                    m.level = juce::jmax (targetDb, m.level - 26.0f * dt); // linear release, 26 dB/s
 
     if (m.level >= m.peak) { m.peak = m.level; m.holdUntil = now + 1200.0; }
@@ -128,14 +128,9 @@ void BottomStrip::setTelemetry (const charm::CharmTelemetry& t)
     const float dt = (float) juce::jlimit (0.0, 0.1, (now - lastTime) * 0.001);
     lastTime = now;
 
-    // Activity: each stage's depth (set by MAGIC and MIX) while signal is passing through it. The gate follows the
-    // input and the wet bus, so echoes and reverb tails keep their meters lit while they ring out, and silence
-    // (or a stopped transport) turns everything off.
-    const float level = juce::jmax (t.inDb, t.wetDb);
-    const float presenceTarget = juce::jlimit (0.0f, 1.0f, (level + 66.0f) / 12.0f);
-    presence += (presenceTarget - presence) * (1.0f - std::exp (-dt / (presenceTarget > presence ? 0.03f : 0.25f)));
-    const float targets[kNumBars] = { t.drive * presence, t.echo * presence, t.space * presence,
-                                      t.motion * presence, t.width * presence };
+    // Depth: how far MAGIC (scaled by MIX) sets each stage. These are settings, not measurements, so they are drawn
+    // as a neutral scale, not as lamp-coloured level meters.
+    const float targets[kNumBars] = { t.drive, t.echo, t.space, t.motion, t.width };
     const float k = 1.0f - std::exp (-dt / 0.08f);
     for (int i = 0; i < kNumBars; ++i)
     {
@@ -154,8 +149,8 @@ void BottomStrip::setTelemetry (const charm::CharmTelemetry& t)
     }
 
     // meters
-    stepMeter (inMeter, t.inDb, dt, now);
-    stepMeter (outMeter, t.outDb, dt, now);
+    stepMeter (inMeter, t.inPeakDb, dt, now);
+    stepMeter (outMeter, t.outPeakDb, dt, now);
     const float unitsPerDb = inTrack.getWidth() / -kMinDb;
     for (auto* m : { &inMeter, &outMeter })
     {
@@ -205,10 +200,10 @@ void BottomStrip::paint (juce::Graphics& g)
     const auto b = getLocalBounds().toFloat();
     drawPanel (g, b);
 
-    // ---- left: engine activity
+    // ---- left: the depth MAGIC sets for each stage
     g.setFont (Theme::label());
     g.setColour (Theme::textDim);
-    g.drawText ("ENGINE", juce::Rectangle<float> (16.0f, 8.0f, 220.0f, 13.0f), juce::Justification::centredLeft, false);
+    g.drawText ("DEPTH", juce::Rectangle<float> (16.0f, 8.0f, 220.0f, 13.0f), juce::Justification::centredLeft, false);
 
     const auto nameFont = caps (9.5f, 0.1f);
     const auto smallFont = Theme::font (9.5f);
@@ -229,7 +224,7 @@ void BottomStrip::paint (juce::Graphics& g)
             g.drawText (echoText, head, juce::Justification::centredRight, false);
         }
 
-        Theme::segmentRow (g, track, kSegments, v * (float) kSegments, accent, 1.5f);
+        Theme::segmentRow (g, track, kSegments, v * (float) kSegments, Theme::textDim, 1.5f);
     }
 
     // divider
@@ -247,7 +242,7 @@ void BottomStrip::paint (juce::Graphics& g)
 
     const auto numFont = Theme::font (11.5f);
     const auto unitFont = caps (8.5f, 0.08f);
-    const float unitW = juce::GlyphArrangement::getStringWidth (unitFont, "LUFS") + 2.0f;
+    const float unitW = juce::GlyphArrangement::getStringWidth (unitFont, "LUFS-M") + 2.0f;
     for (int i = 0; i < 2; ++i)
     {
         const auto r = i == 0 ? inReadout : outReadout;
@@ -256,10 +251,10 @@ void BottomStrip::paint (juce::Graphics& g)
         g.drawText (i == 0 ? inText : outText, r.withTrimmedRight (unitW + 4.0f), juce::Justification::centredRight, false);
         g.setFont (unitFont);
         g.setColour (Theme::textFaint);
-        g.drawText ("LUFS", r.withLeft (r.getRight() - unitW).translated (0.0f, 0.5f), juce::Justification::centredRight, false);
+        g.drawText ("LUFS-M", r.withLeft (r.getRight() - unitW).translated (0.0f, 0.5f), juce::Justification::centredRight, false);
     }
 
-    // dBFS scale under the bars (the readouts beside them are short-term loudness)
+    // dBFS scale under the bars (sample peak; the readouts beside them are momentary loudness)
     g.setFont (Theme::caps (8.5f, 0.02f));
     g.setColour (Theme::textDim);
     g.drawText ("dBFS", scaleRow.withWidth (30.0f), juce::Justification::centredLeft, false);
@@ -274,8 +269,8 @@ void BottomStrip::paint (juce::Graphics& g)
 
 void BottomStrip::drawMeter (juce::Graphics& g, const Meter& m, juce::Rectangle<float> track, bool)
 {
-    // 30 LED segments of 2 dB from -60 to 0 dBFS: neutral, the lamp colour from -6 dB, red in the top 2 dB.
-    // The peak hold lights one segment.
+    // Sample peak on 30 LED segments of 2 dB from -60 to 0 dBFS: neutral, the lamp colour from -6 dB, red in the top
+    // 2 dB. The peak hold lights one segment.
     constexpr int segments = 30;
     constexpr float gap = 1.5f;
     const float segW = (track.getWidth() - gap * (float) (segments - 1)) / (float) segments;
@@ -299,7 +294,7 @@ juce::String BottomStrip::getTooltip()
             return kBarTips[i];
 
     if (rightArea.contains (p))
-        return "Input and output levels (bars: RMS, dBFS, with peak hold) and short-term loudness (LUFS). "
+        return "Input and output sample peak (dBFS, with peak hold) and momentary loudness (LUFS-M, 400 ms). "
                "With Auto Gain on, OUT stays close to IN while you turn MAGIC.";
-    return "Engine: each meter shows how deep that stage works (set by MAGIC and MIX) while signal passes through it.";
+    return "Depth: how far MAGIC (scaled by MIX) sets each stage of the current flavour.";
 }

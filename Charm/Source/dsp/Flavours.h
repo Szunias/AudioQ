@@ -33,7 +33,7 @@ inline const char* flavourTagline (int f)
         "Large diffuse hall (2 to 6 s decay) with chorus and soft, diffused echoes; a touch of shimmer at the top.",
         "Pitched shimmer (an octave up by default) into a long, bright hall (3 to 10 s decay) with ping-pong echoes.",
         "Saturation that gets harder as MAGIC rises, short slaps (1/16 and 1/8 by default) and a moving filter.",
-        "Mid/side widening, Haas taps (11 ms left, 17 ms right), chorus and a small room.",
+        "Mid/side widening, Haas taps (11 ms left, 17 ms right by default), chorus and a small room.",
         "Dark ping-pong echoes (dotted 1/8 by default) with high feedback, a moving filter and tape age.",
     };
     return lines[std::clamp (f, 0, (int) numFlavours - 1)];

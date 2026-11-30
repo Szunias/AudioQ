@@ -512,6 +512,8 @@ void p11State()
     report ("P11", "factory presets present", pm.getNumFactoryPresets() >= 10, juce::String (pm.getNumFactoryPresets()));
 }
 
+Vec sine (double sr, double seconds, double hz, float amp);
+
 bool waitFor (std::function<bool()> cond, double seconds)
 {
     const auto t0 = juce::Time::getMillisecondCounterHiRes();
@@ -612,7 +614,65 @@ void p12Listen()
             rig.run (silence, silence);
             return rig.p->getListenState() == CharmAudioProcessor::ListenState::failed;
         }, 30.0);
-        report ("P12", "Listen on silence reports that it heard nothing", failed, rig.p->getListenMessage());
+        report ("P12", "Listen on silence reports that it heard nothing", failed
+                    && rig.p->getListenFailure() == CharmAudioProcessor::ListenFailure::noSignal, rig.p->getListenMessage());
+    }
+
+    // After the press (silent history), Listen waits until the music has played for 3 s since its first sound,
+    // pauses included: sparse parts and phrases with breaths get an answer, not "no signal". Audio is fed in
+    // 0.25 s chunks with short pauses so the Listen thread sees it arrive.
+    const auto feedUntilAnswer = [] (Rig& rig, const Vec& audio, double maxSeconds)
+    {
+        const size_t chunk = (size_t) (0.25 * rig.sr);
+        double fed = 0.0;
+        for (size_t pos = 0; fed < maxSeconds; pos += chunk, fed += 0.25)
+        {
+            Vec part (chunk, 0.0f);
+            for (size_t i = 0; i < chunk && pos + i < audio.size(); ++i) part[i] = audio[pos + i];
+            rig.run (part, part);
+            waitFor ([] { return false; }, 0.06);
+            const auto st = rig.p->getListenState();
+            if (st == CharmAudioProcessor::ListenState::done || st == CharmAudioProcessor::ListenState::failed) break;
+        }
+        waitFor ([&] { return rig.p->getListenState() != CharmAudioProcessor::ListenState::listening; }, 1.0);
+        return std::make_pair (rig.p->getListenState(), fed);
+    };
+    {
+        // a dry snare-like hit (0.3 s of decaying noise) every 1.33 s: about a quarter of the time has signal
+        Rig rig (sr, 512, 2, 2, false);
+        Vec sparse ((size_t) (8.0 * sr), 0.0f);
+        juce::Random rnd (11);
+        for (double t0 = 0.0; t0 < 8.0; t0 += 1.333)
+            for (size_t i = 0; i < (size_t) (0.3 * sr); ++i)
+            {
+                const size_t k = (size_t) (t0 * sr) + i;
+                if (k < sparse.size()) sparse[k] = 0.5f * (rnd.nextFloat() * 2.0f - 1.0f) * std::exp (-(float) i / (float) (0.05 * sr));
+            }
+        rig.p->startListening();
+        const auto [state, fed] = feedUntilAnswer (rig, sparse, 10.0);
+        report ("P12", "Listen answers sparse material (a hit every 1.33 s)", state == CharmAudioProcessor::ListenState::done,
+                "state " + juce::String ((int) state) + " after " + juce::String (fed, 2) + " s");
+    }
+    {
+        // a 2 s phrase, then a 4 s breath: answered from the phrase, not "no signal" after the pause
+        Rig rig (sr, 512, 2, 2, false);
+        auto phrase = sig::vocal (sr, 2.0, 7);
+        phrase.resize ((size_t) (6.0 * sr), 0.0f);
+        rig.p->startListening();
+        const auto [state, fed] = feedUntilAnswer (rig, phrase, 7.0);
+        report ("P12", "Listen answers a phrase followed by a pause", state == CharmAudioProcessor::ListenState::done,
+                "state " + juce::String ((int) state) + " after " + juce::String (fed, 2) + " s");
+    }
+    {
+        // audible to the signal gate (peaks above -60 dBFS) but below the analyser's -60 dBFS RMS floor: it never
+        // becomes readable, and the failure says so instead of claiming nothing arrived
+        Rig rig (sr, 512, 2, 2, false);
+        const auto faint = sine (sr, 14.0, 1000.0, 0.0012f);
+        rig.p->startListening();
+        const auto [state, fed] = feedUntilAnswer (rig, faint, 14.0);
+        report ("P12", "Listen on a signal too quiet to read reports 'too quiet', not 'no signal'",
+                state == CharmAudioProcessor::ListenState::failed && rig.p->getListenFailure() == CharmAudioProcessor::ListenFailure::tooQuiet,
+                "state " + juce::String ((int) state) + " after " + juce::String (fed, 2) + " s: " + rig.p->getListenMessage());
     }
 }
 

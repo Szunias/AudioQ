@@ -7,17 +7,17 @@
 /**
     The Listen panel (200 x 420 design units): "AUTO SET-UP".
 
-    A one-line description, the LISTEN key and a recessed display. The key carries the state (LED and
-    legend) and, while listening, a segment meter of the audio heard so far:
+    The LISTEN key, a recessed display and one key under it. The LISTEN key carries the state in its LED and
+    status legend (the printed legend never moves) and a segment strip that fills while it listens:
         idle       LED off
-        listening  LED lit, "WAITING" while no signal arrives, else the share heard ("40 %") - click cancels
-        done       LED green for a few seconds, "DONE"
-        failed     LED red, "NO SIGNAL"
+        listening  LED lit, "WAITING" until signal arrives, then how far it is ("40 %") - click cancels
+        done       LED green for a few seconds, "DONE" ("UNDONE" once the Listen step is undone)
+        failed     LED red, "NO SIGNAL" (nothing reached the input) or "TOO QUIET" (not enough to read)
     The display shows, in every state, the detected SOURCE (one LED per class: lit = detected, dim = only the
-    closest guess), the INPUT level, and the rows Listen sets (FLAVOUR, MAGIC, TONE, MIX-READY, TEMPO). A row
-    dims once its control has moved away from what Listen set, and the whole set dims ("UNDONE") after the
-    Listen step is undone. One short line says why. Under the display: CANCEL while listening, UNDO / REDO
-    (the Listen step only) once there is a result.
+    closest guess), the INPUT peak with a signal LED (live while bypassed), and the rows Listen sets (FLAVOUR,
+    MAGIC, TONE, MIX-READY, TEMPO). A row dims once its control has moved away from what Listen set, and the
+    whole set dims after the Listen step is undone. One short line says why (or what to do). The key under
+    the display is always there: CANCEL while listening, UNDO / REDO of the Listen step, disabled otherwise.
 */
 class ListenPanel : public juce::Component
 {
@@ -28,8 +28,8 @@ public:
     /** Called by the editor at 60 Hz: polls the Listen state and animates. */
     void refresh();
     void setAccent (juce::Colour);
-    /** Input level (dBFS, from the editor's telemetry) for the INPUT meter. */
-    void setInputLevel (float dbfs);
+    /** The input's sample peak (linear) since the last call, for the INPUT readout. */
+    void setInputPeak (float peak);
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -70,7 +70,9 @@ private:
     juce::TextLayout messageLayout;
 
     juce::Rectangle<float> display, sourceArea, inputArea, readoutArea, messageArea;
-    float inputShown = -100.0f, inputDrawn = -100.0f;
+    float inputShown = -100.0f, inputDrawn = -100.0f;   // peak (dBFS) with a falling release
+    double signalUntil = 0.0;                            // the INPUT LED holds for a moment after each signal
+    bool signalShown = false;
     juce::Colour accent { 0xffe9a93b };
     bool undoShowsRedo = false;
     bool pillUndid = false;      // the pill itself undid the Listen step shown on the display

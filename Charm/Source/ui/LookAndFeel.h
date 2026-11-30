@@ -39,6 +39,17 @@ public:
     }
 
     juce::Font getPopupMenuFont() override { return Theme::font (13.0f); }
+
+    /** Resize corner: a small triangle of grip dots in the faceplate colours. */
+    void drawCornerResizer (juce::Graphics& g, int w, int h, bool isMouseOver, bool isMouseDragging) override
+    {
+        g.setColour (isMouseOver || isMouseDragging ? Theme::textDim : Theme::textFaint.withAlpha (0.6f));
+        const float s = juce::jmin ((float) w, (float) h) / 16.0f;
+        for (int row = 0; row < 3; ++row)
+            for (int col = 0; col <= row; ++col)
+                g.fillEllipse (juce::Rectangle<float> (2.0f * s, 2.0f * s)
+                                   .withCentre ({ (float) w - (3.0f + 4.5f * (float) col) * s, (float) h - (3.0f + 4.5f * (float) (row - col)) * s }));
+    }
     juce::Font getTextButtonFont (juce::TextButton&, int) override { return Theme::font (12.0f, true); }
 
     void drawPopupMenuBackground (juce::Graphics& g, int width, int height) override

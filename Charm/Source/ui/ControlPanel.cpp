@@ -168,14 +168,15 @@ public:
         g.setColour (hot ? Theme::text : Theme::text.withAlpha (0.86f));
         g.drawText (valueText, juce::Rectangle<float> (0.0f, kValueY, (float) getWidth(), 14.0f), juce::Justification::centred, false);
 
-        if (showsMeter)   // segmented gain-reduction meter: 10 steps of 1.2 dB, labelled so it is not read as the value
+        if (showsMeter)   // how far the effect is ducked: 10 steps of 1.2 dB, labelled so it is not read as the value
         {
             const auto m = meterArea();
             Theme::segmentRow (g, m, kSegments, meter * (float) kSegments, accent, 1.0f);
             g.setFont (Theme::caps (8.5f, 0.04f));
             g.setColour (Theme::textDim);
-            g.drawText ("GR", m.withX (m.getX() - 22.0f).withWidth (19.0f).expanded (0.0f, 3.0f), juce::Justification::centredRight, false);
-            g.drawText ("-12", m.withX (m.getRight() + 3.0f).withWidth (20.0f).expanded (0.0f, 3.0f), juce::Justification::centredLeft, false);
+            g.drawText ("DUCK", juce::Rectangle<float> (1.0f, m.getY() - 3.0f, m.getX() - 4.0f, m.getHeight() + 6.0f), juce::Justification::centredRight, false);
+            g.drawText ("-12", juce::Rectangle<float> (m.getRight() + 3.0f, m.getY() - 3.0f, (float) getWidth() - m.getRight() - 4.0f, m.getHeight() + 6.0f),
+                        juce::Justification::centredLeft, false);
         }
     }
 
@@ -262,12 +263,12 @@ private:
     }
 
     static constexpr float kKnobCentreY = 32.0f, kArcR = 25.0f, kCapR = 18.0f;
-    static constexpr float kLabelY = 65.0f, kValueY = 78.0f, kMeterY = 93.0f, kMeterW = 39.0f;
+    static constexpr float kLabelY = 65.0f, kValueY = 78.0f, kMeterY = 93.0f, kMeterW = 32.0f;
     static constexpr int kSegments = 10;
 
     juce::Rectangle<float> meterArea() const
     {
-        return { ((float) getWidth() - kMeterW) * 0.5f, kMeterY, kMeterW, 5.0f };
+        return { 33.0f, kMeterY, kMeterW, 5.0f };   // DUCK legend on the left, -12 on the right, all inside the cell
     }
 
     void parameterChanged (float plain)
@@ -411,8 +412,11 @@ public:
             g.setColour (Theme::bg0.withAlpha (0.55f));
             g.fillRoundedRectangle (r, Theme::keyRadius);
         }
-        g.setColour (gestureActive || wheelGesture || showFocusRing ? accent.withAlpha (0.6f) : Theme::line.brighter (hot ? 0.35f : 0.0f));
-        g.drawRoundedRectangle (r, Theme::keyRadius, 1.0f);
+        if (! host || showFocusRing)
+        {
+            g.setColour (gestureActive || wheelGesture || showFocusRing ? accent.withAlpha (0.6f) : Theme::line.brighter (hot ? 0.35f : 0.0f));
+            g.drawRoundedRectangle (r, Theme::keyRadius, 1.0f);
+        }
 
         const auto numberFont = Theme::font (13.0f);
         const auto unitFont = Theme::caps (9.0f, 0.06f);
@@ -660,17 +664,24 @@ public:
             g.drawRoundedRectangle (r.expanded (3.0f), 8.0f, 1.0f);
         }
 
-        // LED (lit while THROW is held, fading with the throw envelope), legend and state - the LISTEN key's layout
-        const juce::Point<float> ledC { r.getX() + 17.0f, r.getCentreY() };
+        // LED (lit while THROW is held, fading with the throw envelope), legend and state: the LISTEN key's layout.
+        // "HOLD" is printed under the legend: how to use it, not a state.
+        const juce::Point<float> ledC { r.getX() + 17.0f, r.getY() + 17.0f };
         Theme::led (g, ledC, 8.0f, accent, juce::jmax (active ? 1.0f : 0.0f, level));
 
         const auto textRow = juce::Rectangle<float> (r.getX() + 31.0f, ledC.y - 8.0f, r.getWidth() - 43.0f, 16.0f);
         g.setFont (Theme::caps (12.5f, 0.2f));
         g.setColour (active || isMouseOver() ? Theme::text : Theme::text.withAlpha (0.9f));
         g.drawText ("THROW", textRow, juce::Justification::centredLeft, false);
+        if (active)
+        {
+            g.setFont (Theme::caps (9.0f, 0.06f));
+            g.setColour (accent);
+            g.drawText ("ON", textRow, juce::Justification::centredRight, false);
+        }
         g.setFont (Theme::caps (9.0f, 0.08f));
-        g.setColour (active ? accent : Theme::textDim);
-        g.drawText (active ? "THROWING" : "HOLD", textRow, juce::Justification::centredRight, false);
+        g.setColour (Theme::textDim);
+        g.drawText ("HOLD TO THROW", textRow.translated (0.0f, 22.0f), juce::Justification::centredLeft, false);
     }
 
     /** The component is larger than the pad so its focus ring is not clipped; only the pad is clickable. */
@@ -760,7 +771,7 @@ ControlPanel::ControlPanel (juce::AudioProcessorValueTreeState& s) : apvts (s)
                           "Double-click for neutral.");
     mixKnob->setTooltip ("Mix: how much of the effect you hear. 100 % is the full CHARM sound (double-click to get back there).");
     duckKnob->setTooltip ("Mix-Ready: tucks the effect out of the way wherever your sound needs the space, so echoes and "
-                          "reverb never muddy it. The little meter shows how much it is ducking right now (up to 12 dB).");
+                          "reverb never muddy it. The DUCK meter shows how far the effect (never your dry sound) is ducked right now, up to 12 dB.");
     outputKnob->setTooltip ("Output: final level trim (double-click for 0 dB).");
     duckKnob->setTitle ("Mix-Ready");
     duckKnob->setShowsMeter (true);
@@ -800,12 +811,13 @@ void ControlPanel::resized()
     duckKnob->setBounds   (x0,         y0 + cellH + 4, cellW, cellH);
     outputKnob->setBounds (x0 + cellW, y0 + cellH + 4, cellW, cellH);
 
-    autoGainPill->setBounds (16, 262, 96, 24);
-    gainTextArea = { 116, 262, 68, 24 };
+    // two columns (16..120 | 124..184), rows on a 32-unit pitch; THROW's bottom edge lines up with the Listen key's
+    autoGainPill->setBounds (16, 262, 104, 26);
+    gainTextArea = { 124, 262, 60, 26 };
     tempoField->setBounds (16, 294, 104, 26);
-    syncPill->setBounds (124, 295, 60, 24);
+    syncPill->setBounds (124, 294, 60, 26);
     const int m = (int) ThrowPad::kGlowMargin;
-    throwPad->setBounds (16 - m, 336 - m, 168 + 2 * m, 68 + 2 * m);   // pad 168 x 68, focus-ring margin around it
+    throwPad->setBounds (16 - m, 334 - m, 168 + 2 * m, 74 + 2 * m);   // pad 168 x 74, focus-ring margin around it
 }
 
 void ControlPanel::paint (juce::Graphics& g)

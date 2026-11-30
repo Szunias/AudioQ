@@ -33,21 +33,6 @@ namespace
         return id == "BYPASS" || id == "SYNC" || id == "BPM" || id == "OUTPUT" || id == "THROW";
     }
 
-    /** Positions of the pips of a die face on a 3 x 3 grid (-1, 0, 1). */
-    int diePips (int face, juce::Point<int>* out) noexcept
-    {
-        switch (juce::jlimit (1, 6, face))
-        {
-            case 1:  out[0] = { 0, 0 }; return 1;
-            case 2:  out[0] = { -1, -1 }; out[1] = { 1, 1 }; return 2;
-            case 3:  out[0] = { -1, -1 }; out[1] = { 0, 0 }; out[2] = { 1, 1 }; return 3;
-            case 4:  out[0] = { -1, -1 }; out[1] = { 1, -1 }; out[2] = { -1, 1 }; out[3] = { 1, 1 }; return 4;
-            case 6:  out[0] = { -1, -1 }; out[1] = { 1, -1 }; out[2] = { -1, 1 }; out[3] = { 1, 1 };
-                     out[4] = { -1, 0 }; out[5] = { 1, 0 }; return 6;
-            default: out[0] = { -1, -1 }; out[1] = { 1, -1 }; out[2] = { -1, 1 }; out[3] = { 1, 1 };
-                     out[4] = { 0, 0 }; return 5;
-        }
-    }
 }
 
 namespace
@@ -281,7 +266,7 @@ private:
 };
 
 //======================================================================================================
-/** SURPRISE with a die that rolls for a moment when clicked. */
+/** SURPRISE: a key that picks a new variation (Shift: a new flavour too). */
 class HeaderBar::SurpriseButton : public juce::Button
 {
 public:
@@ -297,46 +282,22 @@ public:
 
     void setAccent (juce::Colour c) { accent = c; repaint(); }
 
-    void tick (double nowSeconds)
-    {
-        if (rollStart < 0.0) return;
-        const double age = nowSeconds - rollStart;
-        const int f = age > 0.3 ? finalFace : 1 + (int) (nowSeconds * 14.0) % 6;   // a short roll, then the new face
-        if (age > 0.3) rollStart = -1.0;
-        if (f != face) { face = f; repaint(); }
-    }
-
     void paintButton (juce::Graphics& g, bool over, bool down) override
     {
         const auto r = Theme::key (g, getLocalBounds().toFloat(), over, down);
-
-        // die
-        const juce::Point<float> dc { r.getX() + 18.0f, r.getCentreY() };
-        const auto ink = over ? Theme::text : Theme::textDim;
-        g.setColour (ink);
-        g.drawRoundedRectangle (juce::Rectangle<float> (13.0f, 13.0f).withCentre (dc), 2.5f, 1.3f);
-        juce::Point<int> pips[6];
-        const int n = diePips (face, pips);
-        for (int i = 0; i < n; ++i)
-            g.fillEllipse (juce::Rectangle<float> (2.3f, 2.3f).withCentre ({ dc.x + 3.3f * (float) pips[i].x, dc.y + 3.3f * (float) pips[i].y }));
-
         g.setFont (Theme::caps (10.5f, 0.1f));
         g.setColour (over ? Theme::text : Theme::text.withAlpha (0.9f));
-        g.drawText ("SURPRISE", r.withTrimmedLeft (32.0f).withTrimmedRight (8.0f), juce::Justification::centredLeft, false);
+        g.drawText ("SURPRISE", r, juce::Justification::centred, false);
     }
 
 private:
     using juce::Button::clicked;
     void clicked (const juce::ModifierKeys& mods) override
     {
-        finalFace = 1 + juce::Random::getSystemRandom().nextInt (6);
-        rollStart = juce::Time::getMillisecondCounterHiRes() * 0.001;
         if (onSurprise) onSurprise (mods.isShiftDown() || mods.isPopupMenu());
     }
 
     juce::Colour accent { 0xffe9a93b };
-    double rollStart = -1.0;
-    int face = 5, finalFace = 5;
 };
 
 //======================================================================================================
@@ -583,7 +544,6 @@ void HeaderBar::refresh()
     if (canUndo != undoButton->isEnabled()) undoButton->setEnabled (canUndo);
     if (canRedo != redoButton->isEnabled()) redoButton->setEnabled (canRedo);
 
-    surpriseButton->tick (juce::Time::getMillisecondCounterHiRes() * 0.001);
 
     if (++slowCounter >= 6)   // ~10 Hz is plenty for names and tooltips
     {

@@ -93,6 +93,10 @@ You can also press **Find offset** at any time. GOBO never changes the alignment
 At **Reduction 0 dB** GOBO becomes a measurement tool: the output nulls with the input while it keeps
 showing the path, delay, polarity and RT60.
 
+The panel follows the same rules as CHARM: light comes only from lamps that mean something. Amber marks the bleed
+and the model, cyan the cleaned output, red only GUARD and a missing reference. An engaged key (LEARN, HOLD) is lit,
+never a solid slab, and every control shares the same corners.
+
 ## Measured results (honest numbers)
 
 All numbers come from the automated suite (`GoboTests`) and the render harness (`GoboRender`). Both use

@@ -116,6 +116,9 @@ public:
     {
         if (! telemetry.acquire()) return false;
         t = telemetry.front();
+        // sample peaks since the previous pull (every chunk in between, not just the newest frame's)
+        t.inPeakDb  = gainToDb (inPeakAcc.exchange (0.0f, std::memory_order_relaxed));
+        t.outPeakDb = gainToDb (outPeakAcc.exchange (0.0f, std::memory_order_relaxed));
         return true;
     }
 
@@ -374,6 +377,7 @@ private:
         if (firstChunk) { outGain.reset (ag * trim); userGain.reset (trim); }
         else            { outGain.glideTo (ag * trim, ramp); userGain.glideTo (trim, ramp); }
         double inE = 0, outE = 0;
+        float inPk = 0.0f, outPk = 0.0f;
         uint32_t fixedHere = 0;
         for (int i = 0; i < n; ++i)
         {
@@ -383,7 +387,11 @@ private:
             bR[i] = safety (bR[i] * g, std::abs (dR[i] * gr), fixedHere);
             inE += (double) dL[i] * dL[i] + (double) dR[i] * dR[i];
             outE += (double) L[i] * L[i] + (double) bR[i] * bR[i];
+            inPk = std::max (inPk, std::max (std::abs (dL[i]), std::abs (dR[i])));
+            outPk = std::max (outPk, std::max (std::abs (L[i]), std::abs (bR[i])));
         }
+        accumulatePeak (inPeakAcc, std::isfinite (inPk) ? inPk : 0.0f);
+        accumulatePeak (outPeakAcc, outPk);
         if (fixedHere != 0) repaired.fetch_add (fixedHere, std::memory_order_relaxed);   // one lock-free add per chunk
         if (mono) { /* mono hosts: fold the stereo result */ for (int i = 0; i < n; ++i) L[i] = 0.5f * (L[i] + bR[i]); }
 
@@ -409,6 +417,12 @@ private:
         t.magic = m; t.flavour = s.flavour; t.throwAmount = s.throwAmount;
         t.serial = ++serial;
         telemetry.publish();
+    }
+
+    /** Lock-free running max (the audio thread raises it, the UI thread takes and clears it). */
+    static void accumulatePeak (std::atomic<float>& acc, float v) noexcept
+    {
+        for (float cur = acc.load (std::memory_order_relaxed); v > cur && ! acc.compare_exchange_weak (cur, v, std::memory_order_relaxed);) {}
     }
 
     /** Safety soft knee against runaway feedback, relative to the dry level at the same sample (scaled by the
@@ -461,5 +475,6 @@ private:
     uint32_t serial = 0;
     static_assert (std::atomic<uint32_t>::is_always_lock_free, "the repair counter is updated on the audio thread");
     std::atomic<uint32_t> repaired { 0 };   // see repairedSamples()
+    std::atomic<float> inPeakAcc { 0.0f }, outPeakAcc { 0.0f };   // sample peaks since the UI last pulled a frame
 };
 } // namespace charm

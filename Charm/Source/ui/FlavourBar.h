@@ -7,7 +7,7 @@
 /**
     Flavour selector (428 x 50 design units): six mode keys bound to the "FLAVOUR" choice parameter.
 
-    Each key is a hardware-style key with a small LED and the flavour's name. The selected key's LED is lit in
+    Six identical hardware-style keys, each with a small LED above the flavour's name. The selected key's LED is lit in
     the lamp colour and its legend is the brightest; the LED fades over ~70 ms when the selection moves.
 
     Click selects (one undoable gesture). With keyboard focus: Left/Right (and Home/End) move the

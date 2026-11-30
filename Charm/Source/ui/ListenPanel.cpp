@@ -51,6 +51,15 @@ public:
 
     void setAccent (juce::Colour c) { accent = c; repaint(); }
 
+    /** The status legend's details: the result was undone; why the last attempt failed. */
+    void setDetails (bool isUndone, CharmAudioProcessor::ListenFailure why)
+    {
+        if (isUndone == undone && why == failure) return;
+        undone = isUndone;
+        failure = why;
+        repaint();
+    }
+
     void setMode (State s)
     {
         mode = s;
@@ -65,7 +74,8 @@ public:
             case State::failed:
             case State::idle:
                 setTooltip ("Play your track, then click: CHARM analyses a few seconds of the input and sets the flavour, "
-                            "MAGIC, tone, Mix-Ready and (without a host tempo) the tempo. One undo step reverts it.");
+                            "MAGIC, tone and Mix-Ready, resets the variation to the original, and sets the tempo when there "
+                            "is no host tempo and the detected one is reliable. One undo step reverts it.");
                 setDescription ("Press to analyse the input and set CHARM up for it.");
                 break;
         }
@@ -92,8 +102,8 @@ public:
         const bool listening = mode == State::listening;
         const auto r = Theme::key (g, getLocalBounds().toFloat(), over, down, 6.0f);
 
-        // status LED: lit while listening, green for a moment when done, red when nothing was heard
-        const auto ledC = juce::Point<float> (r.getX() + 17.0f, listening ? r.getY() + 17.0f : r.getCentreY());
+        // status LED: lit while listening, green for a moment when done, red when nothing could be read
+        const auto ledC = juce::Point<float> (r.getX() + 17.0f, r.getY() + 17.0f);
         const auto ledColour = mode == State::failed ? Theme::warn : (mode == State::done ? Theme::good : accent);
         const bool isLit = listening || mode == State::failed || (mode == State::done && doneLedOn);
         Theme::led (g, ledC, 8.0f, ledColour, isLit ? 1.0f : 0.0f);
@@ -103,7 +113,7 @@ public:
         const auto textRow = juce::Rectangle<float> (textX, ledC.y - 8.0f, r.getRight() - 12.0f - textX, 16.0f);
         g.setFont (Theme::caps (12.5f, 0.2f));
         g.setColour (over || listening ? Theme::text : Theme::text.withAlpha (0.9f));
-        g.drawText (listening ? "LISTENING" : "LISTEN", textRow, juce::Justification::centredLeft, false);
+        g.drawText ("LISTEN", textRow, juce::Justification::centredLeft, false);
 
         juce::String right;
         switch (mode)
@@ -111,18 +121,16 @@ public:
             case State::idle:      break;
             case State::listening: right = showWaiting ? juce::String ("WAITING")
                                                        : juce::String (juce::roundToInt (100.0f * (float) litSegments / (float) kSegments)) + " %"; break;
-            case State::done:      right = "DONE"; break;
-            case State::failed:    right = "NO SIGNAL"; break;
+            case State::done:      right = undone ? "UNDONE" : "DONE"; break;
+            case State::failed:    right = failure == CharmAudioProcessor::ListenFailure::noSignal ? "NO SIGNAL" : "TOO QUIET"; break;
         }
         g.setFont (Theme::caps (9.0f, 0.06f));
         g.setColour (mode == State::failed ? Theme::warn : Theme::textDim);
         g.drawText (right, textRow, juce::Justification::centredRight, false);
 
-        if (listening)
-        {
-            const auto meter = juce::Rectangle<float> (r.getX() + 12.0f, r.getBottom() - 14.0f, r.getWidth() - 24.0f, 5.0f);
-            Theme::segmentRow (g, meter, kSegments, (float) litSegments, accent);
-        }
+        // progress strip: part of the key in every state, lit only while listening
+        const auto meter = juce::Rectangle<float> (r.getX() + 12.0f, r.getBottom() - 14.0f, r.getWidth() - 24.0f, 5.0f);
+        Theme::segmentRow (g, meter, kSegments, listening ? (float) litSegments : 0.0f, accent);
     }
 
 private:
@@ -132,7 +140,8 @@ private:
     juce::Colour accent { 0xffe9a93b };
     double modeSince = 0.0;
     int litSegments = 0;
-    bool showWaiting = false, doneLedOn = false;
+    bool showWaiting = false, doneLedOn = false, undone = false;
+    CharmAudioProcessor::ListenFailure failure = CharmAudioProcessor::ListenFailure::noSignal;
 };
 
 //======================================================================================================
@@ -172,7 +181,7 @@ ListenPanel::ListenPanel (CharmAudioProcessor& p) : proc (p)
     };
 
     addAndMakeVisible (*listenButton);
-    addChildComponent (*undoButton);
+    addAndMakeVisible (*undoButton);
 
     state = proc.getListenState();
     stateChanged();
@@ -182,11 +191,11 @@ ListenPanel::~ListenPanel() = default;
 
 void ListenPanel::resized()
 {
-    listenButton->setBounds (14, 64, 172, 50);
-    display     = { 14.0f, 124.0f, 172.0f, 250.0f };
+    listenButton->setBounds (14, 34, 172, 50);
+    display     = { 14.0f, 94.0f, 172.0f, 278.0f };
     const auto inner = display.reduced (12.0f, 10.0f);
     sourceArea  = inner.withHeight (44.0f);
-    inputArea   = { inner.getX(), sourceArea.getBottom() + 10.0f, inner.getWidth(), 30.0f };
+    inputArea   = { inner.getX(), sourceArea.getBottom() + 10.0f, inner.getWidth(), 14.0f };
     readoutArea = { inner.getX(), inputArea.getBottom() + 10.0f, inner.getWidth(), 16.0f + (float) kNumRows * 18.0f };
     messageArea = { inner.getX(), readoutArea.getBottom() + 8.0f, inner.getWidth(), inner.getBottom() - readoutArea.getBottom() - 8.0f };
     undoButton->setBounds (14, 382, 172, 26);
@@ -202,15 +211,21 @@ void ListenPanel::setAccent (juce::Colour c)
 }
 
 //======================================================================================================
-void ListenPanel::setInputLevel (float dbfs)
+void ListenPanel::setInputPeak (float peak)
 {
-    // peak meter ballistics: instant rise, ~40 dB/s fall at the 60 Hz UI rate
-    const float db = std::isfinite (dbfs) ? juce::jlimit (-100.0f, 6.0f, dbfs) : -100.0f;
+    // peak readout: instant rise, ~40 dB/s fall at the 60 Hz UI rate. The LED uses Listen's own signal threshold
+    // (a sample above -60 dBFS) and holds for 250 ms after each one.
+    const double now = juce::Time::getMillisecondCounterHiRes() * 0.001;
+    const float p = std::isfinite (peak) ? peak : 0.0f;
+    const float db = p > 1.0e-5f ? juce::jlimit (-100.0f, 12.0f, juce::Decibels::gainToDecibels (p)) : -100.0f;
     inputShown = juce::jmax (db, inputShown - 0.66f);
-    if (std::abs (inputShown - inputDrawn) > 0.4f)
+    if (p > 0.001f) signalUntil = now + 0.25;
+    const bool sig = now < signalUntil;
+    if (juce::roundToInt (inputShown) != juce::roundToInt (inputDrawn) || sig != signalShown)
     {
         inputDrawn = inputShown;
-        repaint (inputArea.expanded (2.0f).getSmallestIntegerContainer());
+        signalShown = sig;
+        repaint (inputArea.expanded (4.0f).getSmallestIntegerContainer());
     }
 }
 
@@ -224,7 +239,7 @@ void ListenPanel::refresh()
         stateChanged();
     }
 
-    listenButton->tick (proc.getListenProgress(), inputShown > -60.0f, juce::Time::getMillisecondCounterHiRes() * 0.001);
+    listenButton->tick (proc.getListenProgress(), signalShown, juce::Time::getMillisecondCounterHiRes() * 0.001);
 
     if (++pollCounter >= 6)   // ~10 Hz: texts and the readout, which can change while a state lasts
     {
@@ -244,8 +259,8 @@ void ListenPanel::stateChanged()
     switch (state)
     {
         case State::idle:
-            undoButton->setVisible (haveResult);
             if (haveResult) updateUndoButton();
+            else { undoButton->setButtonText ("Undo"); undoButton->setEnabled (false); }
             break;
 
         case State::listening:
@@ -255,7 +270,6 @@ void ListenPanel::stateChanged()
             undoButton->setTitle ("Cancel listening");
             undoButton->setTooltip ("Stop listening and keep your current settings.");
             undoButton->setEnabled (true);
-            undoButton->setVisible (true);
             break;
 
         case State::done:
@@ -276,7 +290,6 @@ void ListenPanel::stateChanged()
                           ? juce::String ("Detected: ") + charm::Analyzer::className (report.sourceClass)
                                 + " (" + juce::String (juce::roundToInt (conf * 100.0f)) + " % match)"
                           : juce::String ("No clear source (best match ") + juce::String (juce::roundToInt (conf * 100.0f)) + " %)";
-            undoButton->setVisible (true);
             undoShowsRedo = false;
             message = {};
             pollMessage();
@@ -287,7 +300,10 @@ void ListenPanel::stateChanged()
 
         case State::failed:
             haveResult = false;
-            undoButton->setVisible (false);
+            undoButton->setButtonText ("Undo");
+            undoButton->setTitle ("Undo Listen");
+            undoButton->setEnabled (false);
+            listenButton->setDetails (false, proc.getListenFailure());
             message = {};
             pollMessage();
             break;
@@ -381,6 +397,7 @@ void ListenPanel::updateUndoButton()
                                               : "Go back to the settings you had before Listen.");
     }
     undoButton->setEnabled (canUndo || canRedo);
+    listenButton->setDetails (undoShowsRedo, proc.getListenFailure());
     if (wasRedo != undoShowsRedo)
         repaint (display.getSmallestIntegerContainer());   // the readout dims ("UNDONE") or comes back
 }
@@ -410,11 +427,6 @@ void ListenPanel::paint (juce::Graphics& g)
     g.setColour (Theme::textDim);
     g.drawText ("AUTO SET-UP", juce::Rectangle<float> (16.0f, 14.0f, 168.0f, 14.0f), juce::Justification::centredLeft, false);
 
-    g.setFont (Theme::font (11.0f));
-    g.setColour (Theme::textDim);
-    g.drawFittedText ("Analyses the input, then sets flavour, MAGIC, tone, Mix-Ready and tempo.",
-                      juce::Rectangle<int> (16, 31, 168, 28), juce::Justification::topLeft, 2, 1.0f);
-
     // the display: a recessed window
     g.setColour (Theme::bg0.withAlpha (0.6f));
     g.fillRoundedRectangle (display, 6.0f);
@@ -428,6 +440,13 @@ void ListenPanel::paint (juce::Graphics& g)
     drawReadout (g);
     if (message.isNotEmpty())
         messageLayout.draw (g, messageArea);
+    else if (! haveResult && state != State::listening)
+    {
+        g.setFont (Theme::font (11.0f));
+        g.setColour (Theme::textDim);
+        g.drawFittedText ("Play the part you want to treat, then press LISTEN.", messageArea.toNearestInt(),
+                          juce::Justification::topLeft, 3, 1.0f);
+    }
 }
 
 /** SOURCE: one LED per class. Lit = detected; dim = no sure answer, only the closest guess (never bass or vocal on
@@ -463,24 +482,19 @@ void ListenPanel::drawSource (juce::Graphics& g)
     }
 }
 
-/** INPUT  -18 dBFS / a 24-segment LED meter from -60 to 0 dBFS (the top segments red). Shown in every state: it
-    says at once whether audio reaches CHARM at all. */
+/** INPUT: a signal LED (Listen's own threshold) and the sample peak. One row, so the panel has a single input meter
+    (IN, in the bottom strip); this one answers "does audio reach CHARM", even while it is bypassed. */
 void ListenPanel::drawInputMeter (juce::Graphics& g)
 {
-    const float db = inputShown;
     const auto area = inputArea;
+    Theme::led (g, { area.getX() + 3.0f, area.getCentreY() }, 6.0f, Theme::good, signalShown ? 1.0f : 0.0f);
     g.setFont (Theme::caps (9.0f, 0.08f));
     g.setColour (Theme::textDim);
-    g.drawText ("INPUT", area.withHeight (11.0f), juce::Justification::centredLeft, false);
-    g.setFont (Theme::font (10.5f));
-    g.setColour (db > -90.0f ? Theme::text : Theme::textDim);
-    g.drawText (db > -90.0f ? juce::String (juce::roundToInt (db)) + " dBFS" : juce::String ("no signal"),
-                area.withHeight (11.0f), juce::Justification::centredRight, false);
-
-    constexpr int segments = 24;
-    const auto bar = juce::Rectangle<float> (area.getX(), area.getY() + 18.0f, area.getWidth(), 5.0f);
-    Theme::segmentRow (g, bar, segments, juce::jlimit (0.0f, (float) segments, (db + 60.0f) / 60.0f * (float) segments),
-                       Theme::textDim, 2.0f, segments - 2, Theme::warn);
+    g.drawText ("INPUT", area.withTrimmedLeft (12.0f), juce::Justification::centredLeft, false);
+    g.setFont (Theme::font (11.0f));
+    g.setColour (inputShown > -90.0f ? Theme::text : Theme::textDim);
+    g.drawText (inputShown > -90.0f ? juce::String (juce::roundToInt (inputShown)) + " dBFS peak" : juce::String ("no signal"),
+                area, juce::Justification::centredRight, false);
 }
 
 /** SET BY LISTEN: the rows it set. A row whose control has moved since dims; after the Listen step is undone the

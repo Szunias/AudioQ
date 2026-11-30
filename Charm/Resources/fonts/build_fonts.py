@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds CHARM's embedded legend faces from Inter 4.0 (SIL Open Font License 1.1, see OFL.txt).
 
-The subset keeps Basic Latin, Latin-1 and the few symbols the panel uses, and makes the tabular figures (Inter's
+The subset keeps Basic Latin, Latin-1 Supplement, Latin Extended-A and the few symbols the panel uses, and makes the tabular figures (Inter's
 'tnum' alternates) the default digits, so numeric readouts do not jitter as values change (JUCE cannot switch
 OpenType features on). Usage:  python3 build_fonts.py /path/to/Inter-Regular.otf /path/to/Inter-SemiBold.otf
 Requires fontTools (pip install fonttools).

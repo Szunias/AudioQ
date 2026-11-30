@@ -90,7 +90,7 @@ void CharmAudioProcessorEditor::refreshFromProcessor()
     charm::CharmTelemetry shown = telemetry;
     if (stale)
     {
-        shown.inDb = shown.outDb = shown.wetDb = -100.0f;
+        shown.inDb = shown.outDb = shown.wetDb = shown.inPeakDb = shown.outPeakDb = -100.0f;
         shown.inLufs = shown.outLufs = -70.0f;
         shown.autoGainDb = shown.duckDb = 0.0f;
         shown.drive = shown.echo = shown.space = shown.motion = shown.width = shown.throwAmount = 0.0f;
@@ -100,7 +100,7 @@ void CharmAudioProcessorEditor::refreshFromProcessor()
     magic.syncFlavour();
     controls.setTelemetry (shown);
     bottom.setTelemetry (shown);
-    listen.setInputLevel (shown.inDb);
+    listen.setInputPeak (proc.takeInputPeak());   // the processor's own input peak: live while bypassed too
     listen.refresh();
     header.refresh();
 }

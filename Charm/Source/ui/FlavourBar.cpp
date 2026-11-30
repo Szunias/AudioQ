@@ -6,10 +6,9 @@ namespace
 {
     const char* const kFlavourID = "FLAVOUR";
 
-    constexpr float kChipH = 30.0f;
+    constexpr float kChipH = 38.0f;
     constexpr float kChipGap = 6.0f;
     constexpr float kLedD = 6.0f;      // LED diameter
-    constexpr float kLedGap = 7.0f;    // LED to legend
     constexpr int kRadioGroup = 0x43484d52;
 
     /** Ink width of a line of text (kerning-exact), laid out at the origin. */
@@ -170,44 +169,32 @@ void FlavourBar::timerCallback()
 //==============================================================================
 void FlavourBar::resized()
 {
-    // Size the chips to their labels (TAPE ECHO is much longer than DUB) so every chip gets the same
-    // breathing room, and fill the full width. Shrink the type a touch if the row would not fit.
-    std::array<float, kNumChips> inkW {};
-    juce::Font font = Theme::label();
-    float pad = 0.0f;
-
-    for (float size = 10.5f; size >= 8.5f; size -= 0.25f)
+    // Six identical mode keys across the full width, LED above the legend (a row of hardware switches, not chips
+    // sized to their text). The keys sit at the top of the bar, so their bottom edge lines up with the panels'
+    // bottom keys. The legend shrinks a touch if the longest one would not fit.
+    const float w = ((float) getWidth() - kChipGap * (float) (kNumChips - 1)) / (float) kNumChips;
+    juce::Font font = Theme::caps (10.0f, 0.06f);
+    for (float size = 10.0f; size >= 8.5f; size -= 0.25f)
     {
-        font = Theme::font (size, true).withExtraKerningFactor (0.1f);
-        float total = 0.0f;
+        font = Theme::caps (size, 0.06f);
+        float widest = 0.0f;
         for (int i = 0; i < kNumChips; ++i)
-        {
-            inkW[(size_t) i] = layoutLabel (labels[(size_t) i], font, Theme::flavourShort (i));
-            total += inkW[(size_t) i] + kLedD + kLedGap;
-        }
-        pad = ((float) getWidth() - total - kChipGap * (float) (kNumChips - 1)) / (float) (2 * kNumChips);
-        if (pad >= 8.0f)
+            widest = juce::jmax (widest, layoutLabel (labels[(size_t) i], font, Theme::flavourShort (i)));
+        if (widest <= w - 8.0f)
             break;
     }
-
-    const float y = ((float) getHeight() - kChipH) * 0.5f;
-    float x = 0.0f;
 
     for (int i = 0; i < kNumChips; ++i)
     {
         const auto idx = (size_t) i;
-        const float w = inkW[idx] + kLedD + kLedGap + 2.0f * pad;
-        chipBounds[idx] = { x, y, w, kChipH };
+        const float x = (float) i * (w + kChipGap);
+        chipBounds[idx] = { x, 0.0f, w, kChipH };
+        ledCentres[idx] = { x + w * 0.5f, 12.0f };
 
-        const float contentX = x + pad;
-        const float cy = y + kChipH * 0.5f;
-        ledCentres[idx] = { contentX + kLedD * 0.5f, cy };
-
-        layoutLabel (labels[idx], font, Theme::flavourShort (i));
-        labels[idx].moveRangeOfGlyphs (0, -1, contentX + kLedD + kLedGap, cy);
+        const float inkW = layoutLabel (labels[idx], font, Theme::flavourShort (i));
+        labels[idx].moveRangeOfGlyphs (0, -1, x + (w - inkW) * 0.5f, 27.0f);
 
         chips[idx]->setBounds (chipBounds[idx].getSmallestIntegerContainer());
-        x += w + kChipGap;
     }
 }
 
