@@ -61,6 +61,7 @@ void report (const char* test, const juce::String& what, bool ok, const juce::St
 {
     (ok ? passes : failures)++;
     std::printf ("  [%s] %-4s %-58s %s\n", ok ? "PASS" : "FAIL", test, what.toRawUTF8(), detail.toRawUTF8());
+    std::fflush (stdout);   // a crash must not swallow the lines before it (CI logs)
 }
 
 juce::String dB (double v) { return juce::String (v, 2) + " dB"; }
