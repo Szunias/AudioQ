@@ -356,6 +356,10 @@ inline Vec pluck (double sr, Rng& r, double hz, double seconds, double brightHz,
         w = (w + 1) % (size_t) n;
         v[i] = y;
     }
+    // round 3: a 10 ms fade at the end (the note used to be cut off while still ringing: a broadband click that no
+    // real muted string makes)
+    const size_t fade = std::min (v.size() / 4, (size_t) (0.01 * sr));
+    for (size_t i = 0; i < fade; ++i) v[v.size() - 1 - i] *= (float) (0.5 - 0.5 * std::cos (charm::kPi * (double) i / (double) fade));
     return v;
 }
 
@@ -1189,8 +1193,9 @@ void row (const Result& res)
                      r.brightness, f.flatness, f.lowRatio, r.onsetsPerSecond, f.regularity, f.pitchSalience, f.pitchWobble, f.dynamicRangeDb,
                      f.attackSteepness, r.crestDb, f.upperHarmonicity, f.upperFlatness, f.bandComodulation, f.spectralExtent, f.balanceSwingDb,
                      f.noiseBurstsPerSecond);
-        std::printf ("        layering: coherence %.2f (%.0f %% of frames) sub-bass %.1f dB top %.1f dB -> %.2f\n", f.upperCoherence,
-                     100.0 * f.coherenceFrames, f.subBassDb, f.upperShareDb, r.layering);
+        std::printf ("        layering: coherence %.2f (%.0f %% of frames) sub-bass %.1f dB top %.1f dB -> %.2f | transients %.2f/s\n", f.upperCoherence,
+                     100.0 * f.coherenceFrames, f.subBassDb, f.upperShareDb, r.layering, f.presenceTransientsPerSecond);
+        std::printf ("        new: top-only transients %.2f/s\n", f.topOnlyTransientsPerSecond);
         std::printf ("        p:");
         for (int c = 0; c < Analyzer::kNumClasses; ++c) std::printf (" %.2f", r.classScores[c]);
         std::printf ("  atypicality %.2f\n", r.atypicality);

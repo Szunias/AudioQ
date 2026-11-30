@@ -120,6 +120,8 @@ public:
         float coherenceFrames = 0;       ///< share of pitch frames in which both bands carry energy (where upperCoherence is measured)
         float subBassDb = -60;           ///< 30..60 Hz share of the frame energy (dB) exceeded in 20 % of the frames
         float upperShareDb = -60;        ///< 1.2..4.5 kHz share of the total energy (dB)
+        float presenceTransientsPerSecond = 0;  ///< bursts in the 2.4..5 kHz band re its own recent floor, per second
+        float topOnlyTransientsPerSecond = 0;   ///< those with no rise below 1.2 kHz (hats, shakers, cymbals, sibilants)
     };
 
     struct Report
@@ -246,6 +248,9 @@ public:
         frameUp.assign ((size_t) maxFrames, 0.0f);
         frameSub.assign ((size_t) maxFrames, 0.0f);
         frameUpFlat.assign ((size_t) maxFrames, 0.0f);
+        framePr.assign ((size_t) maxFrames, 0.0f);
+        frameLmFlux.assign ((size_t) maxFrames, 0.0f);
+        framePrFlat.assign ((size_t) maxFrames, 0.0f);
         flux.assign ((size_t) maxFrames, 0.0f);
         novelty.assign ((size_t) maxFrames, 0.0f);
         blockE.assign ((size_t) maxFrames, 0.0f);
@@ -380,6 +385,10 @@ public:
         const int kFlat0 = std::max (1, (int) std::lround (60.0 / binHz));
         const int kFlat1 = std::min (kN / 2, (int) std::lround (std::min (5000.0, 0.45 * fa) / binHz));
         const int kUp0 = (int) std::lround (1200.0 / binHz);   // upper band 1.2 kHz .. kFlat1
+        const int kPr0 = (int) std::lround (2400.0 / binHz);   // presence band 2.4 kHz .. kFlat1
+        const int kLm1 = (int) std::lround (1200.0 / binHz);   // low-mid flux: the bands below 1.2 kHz
+        int numLmBands = 0;
+        for (int bnd = 0; bnd < numBands; ++bnd) numLmBands += bandEdges[(size_t) bnd + 1] <= kLm1 ? 1 : 0;
         double wsum2 = 0;
         for (int i = 0; i < kN; ++i) wsum2 += (double) win[(size_t) i] * win[(size_t) i];
         const double eRef = 0.5 * kN * meanSq * wsum2;                 // expected one-sided frame energy
@@ -423,23 +432,36 @@ public:
                 frameUp[(size_t) t] = (float) ue;
                 upE += ue;
                 frameUpFlat[(size_t) t] = (float) std::min (1.0, std::exp (ul / nu) / (ue / nu + fl));
+                double pe = 0, pl = 0;
+                for (int k = kPr0; k <= kFlat1; ++k) pe += power[(size_t) k];
+                const int np = kFlat1 - kPr0 + 1;
+                const double fp = pe / np * 1.0e-6 + 1e-30;
+                for (int k = kPr0; k <= kFlat1; ++k) pl += std::log (power[(size_t) k] + fp);
+                framePr[(size_t) t] = (float) pe;
+                framePrFlat[(size_t) t] = (float) std::min (1.0, std::exp (pl / np) / (pe / np + fp));
             }
             cNum += num; cDen += e; lowE += lowe;
 
             // banded log-magnitude flux
             float* cur = &bandHist[(size_t) ((t % (kFluxLag + 1)) * numBands)];
             const float* old = &bandHist[(size_t) (((t + 1) % (kFluxLag + 1)) * numBands)];   // t - kFluxLag
-            double fx = 0;
+            double fx = 0, fxLm = 0;
             for (int bnd = 0; bnd < numBands; ++bnd)
             {
                 double be = 0;
                 for (int k = bandEdges[(size_t) bnd]; k < bandEdges[(size_t) bnd + 1]; ++k) be += power[(size_t) k];
                 bandAcc[(size_t) bnd] += be;
                 const float lv = (float) std::log1p (10.0 * std::sqrt (be / bandRef));
-                if (t >= kFluxLag) fx += std::max (0.0f, lv - old[bnd]);
+                if (t >= kFluxLag)
+                {
+                    const float d = std::max (0.0f, lv - old[bnd]);
+                    fx += d;
+                    if (bandEdges[(size_t) bnd + 1] <= kLm1) fxLm += d;
+                }
                 cur[bnd] = lv;
             }
             flux[(size_t) t] = (float) (fx / numBands);
+            frameLmFlux[(size_t) t] = (float) (fxLm / std::max (1, numLmBands));
         }
         if (F > kFluxLag) for (int t = 0; t < kFluxLag; ++t) flux[(size_t) t] = flux[(size_t) kFluxLag];
 
@@ -960,6 +982,33 @@ private:
         }
         ft.noiseBurstsPerSecond = (float) (bursts / std::max (0.25, len / fa));
 
+        // presence transients: bursts in the presence band (2.4 .. 5 kHz) measured against that band's own floor over
+        // the previous 80 ms (not against the total energy, so hats, shakers and snares stay visible under a loud bass
+        // or kick; stationary hiss never rises), >= 6 dB, noise-like enough (flatness >= 0.2), >= 50 ms apart. A burst
+        // with no rise at all below 1.2 kHz (low-mid flux < 0.12, the onset detector's units) is "top only": a hat, a
+        // shaker, a cymbal or a sibilant. A bass, a piano or a guitar cannot make one: their attacks (pick, slap,
+        // hammer) always excite the fundamental region too.
+        {
+            int tr = 0, topOnly = 0, lastT = -1000;
+            for (int t = 1; t + 1 < F; ++t)
+            {
+                const double u = framePr[(size_t) t];
+                if (u < frameE[(size_t) t] * 1.0e-5 || u < framePr[(size_t) (t - 1)] || u <= framePr[(size_t) (t + 1)] || t - lastT < minGap) continue;
+                double lo = u;
+                for (int j = std::max (0, t - back); j < t; ++j) lo = std::min (lo, (double) framePr[(size_t) j]);
+                if (u < lo * 3.98 || framePrFlat[(size_t) t] < 0.2f) continue;   // 6 dB
+                ++tr; lastT = t;
+                float lm = 0;
+                for (int j = std::max (0, t - 1); j <= std::min (F - 1, t + 1); ++j) lm = std::max (lm, frameLmFlux[(size_t) j]);
+#ifdef CHARM_ANALYZER_DEBUG
+                std::printf ("      LM t=%4d lmFlux %.3f prFlat %.2f pr/frame %.1f dB\n", t, lm, framePrFlat[(size_t) t], 10 * std::log10 (u / frameE[(size_t) t]));
+#endif
+                if (lm < 0.12f) ++topOnly;
+            }
+            ft.presenceTransientsPerSecond = (float) (tr / std::max (0.25, len / fa));
+            ft.topOnlyTransientsPerSecond = (float) (topOnly / std::max (0.25, len / fa));
+        }
+
         // balance swing and low / upper comodulation over the frames within 30 dB of the loudest
         int n = 0;
         double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
@@ -1022,7 +1071,7 @@ private:
     std::vector<float> xbuf, fbuf, fbufHi, power, win, winAcf, bandHist;
     std::vector<double> bandAcc;
     std::vector<int> bandEdges, onsets;
-    std::vector<float> frameLow, frameUp, frameUpFlat, frameSub;
+    std::vector<float> frameLow, frameUp, frameUpFlat, frameSub, framePr, framePrFlat, frameLmFlux;
     std::vector<float> frameE, frameFlat, flux, novelty, blockE, scratch, acf, pitchSal, pitchHz;
     std::unique_ptr<RealFFT> fft, fft2;
     float tempoSalience = 0;
