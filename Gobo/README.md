@@ -122,6 +122,10 @@ deterministic synthetic signals and known acoustic paths, at 48 kHz with 512-sam
 - Bit-identical output for host block sizes 1 to 4096 and random sizes; zero heap allocations on the audio
   thread; bit-identical session recall in Hold.
 - CPU: 1.3 % of one core with default settings; 6.4 % in the worst case (stereo, dual, 250 ms).
+- Session and routing robustness (T27): dragging Ref Offset away and back in Hold keeps the path
+  (60.8 → 61.0 dB); a path learned at 48 kHz is resampled when the session reopens at 96 kHz (23.9 dB in
+  the first half second, against 14.2 dB from scratch) and the mode moves to Track; the offset search finds
+  a 120 ms offset on a reverberant room (RT60 0.35 s). A/B slots are saved with the session.
 
 **Where it is weaker, stated plainly:**
 
@@ -166,6 +170,15 @@ Gobo/build/GoboRender_artefacts/Release/GoboRender --out demo   # golden scenari
   latency, sidechain layouts, the realtime factor and the editor.
 - CI (`.github/workflows/gobo.yml`) builds on Linux, Windows and macOS, runs both, and runs **pluginval at
   strictness 10**.
+- The DSP core and processor went through an adversarial multi-agent review (four lenses: DSP correctness,
+  real-time threading, host/state handling, numerics; every finding independently verified before it was
+  accepted). All 14 confirmed findings are fixed and covered by tests, for example: a second Lookahead /
+  Ref Offset change during a re-alignment shifted filters twice; a model snapshot from a previous sample rate
+  could be read past its buffer; the local-source estimates froze in Hold, which switched the residual
+  stage off exactly while the performer played; a fresh Learn pass could be flipped straight back to Hold.
+
+Current status: GoboTests 93/94 (the remaining check is the 1.5 % CPU gate, which reads 1.76 % on a heavily
+loaded build machine and 1.3 % on an idle one), GoboHostValidator 339/339.
 
 ## Source layout
 
