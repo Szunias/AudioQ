@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_dsp/juce_dsp.h>
+#include <cstdint>
 #include <random>
 #include <vector>
 
@@ -9,10 +10,41 @@ namespace sig
 {
 using Vec = std::vector<float>;
 
+/** Portable Gaussian noise. std::mt19937 is fully specified by the standard, but std::normal_distribution
+    is implementation-defined: MSVC and libstdc++ turn the same seed into different noise, so Windows CI
+    would check every threshold against audio nobody measured on Linux. Box-Muller on 53-bit uniforms
+    (both outputs used) gives the same material everywhere. Same call syntax as the std distribution. */
+struct Normal
+{
+    Normal (float m, float s) : mean (m), sd (s) {}
+
+    template <typename G> float operator() (G& g)
+    {
+        if (haveSpare) { haveSpare = false; return mean + sd * spare; }
+        double u1 = canonical53 (g);
+        while (u1 <= 1.0e-300) u1 = canonical53 (g);
+        const double u2 = canonical53 (g);
+        const double r = std::sqrt (-2.0 * std::log (u1)), ang = 6.283185307179586 * u2;
+        spare = (float) (r * std::sin (ang));
+        haveSpare = true;
+        return mean + sd * (float) (r * std::cos (ang));
+    }
+
+    template <typename G> static double canonical53 (G& g)   // [0, 1) from 53 random bits of two 32-bit draws
+    {
+        const uint64_t a = (uint64_t) (g() & 0xFFFFFFFFu) >> 5, b = (uint64_t) (g() & 0xFFFFFFFFu) >> 6;
+        return (double) (a * 67108864ull + b) * (1.0 / 9007199254740992.0);
+    }
+
+private:
+    float mean, sd, spare = 0.0f;
+    bool haveSpare = false;
+};
+
 inline Vec pink (int n, unsigned seed, float level = 0.11f)
 {
     std::mt19937 rng (seed);
-    std::normal_distribution<float> nd (0.0f, 1.0f);
+    Normal nd (0.0f, 1.0f);
     float b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
     Vec v ((size_t) n);
     for (auto& x : v)
@@ -30,7 +62,7 @@ inline Vec pink (int n, unsigned seed, float level = 0.11f)
 inline Vec white (int n, unsigned seed, float level = 0.3f)
 {
     std::mt19937 rng (seed);
-    std::normal_distribution<float> nd (0.0f, 1.0f);
+    Normal nd (0.0f, 1.0f);
     Vec v ((size_t) n);
     for (auto& x : v) x = nd (rng) * level;
     return v;
@@ -43,7 +75,7 @@ inline Vec voice (double sr, int n, unsigned seed, double f0Base = 140.0)
     juce::dsp::IIR::Filter<float> f1 (C::makeBandPass (sr, 700, 4)), f2 (C::makeBandPass (sr, 1200, 6)),
                                   f3 (C::makeBandPass (sr, 2600, 8)), f4 (C::makeBandPass (sr, 3400, 9));
     std::mt19937 rng (seed);
-    std::normal_distribution<float> nd (0.0f, 1.0f);
+    Normal nd (0.0f, 1.0f);
     Vec v ((size_t) n);
     double ph = 0.0;
     for (int i = 0; i < n; ++i)
@@ -68,7 +100,7 @@ inline Vec voice (double sr, int n, unsigned seed, double f0Base = 140.0)
 inline std::pair<Vec, Vec> beat (double sr, int n, unsigned seed)
 {
     std::mt19937 rng (seed);
-    std::normal_distribution<float> nd (0.0f, 1.0f);
+    Normal nd (0.0f, 1.0f);
     Vec l ((size_t) n, 0.0f), r ((size_t) n, 0.0f);
     const double bpm = 92.0, beatSec = 60.0 / bpm;
     using C = juce::dsp::IIR::Coefficients<float>;
@@ -141,7 +173,7 @@ inline Vec roomPath (double sr, double delayMs, double rt60, double lengthMs, fl
     Vec h ((size_t) (lengthMs * 0.001 * sr), 0.0f);
     addTap (h, sr, delayMs, 1.0f);
     std::mt19937 rng (seed);
-    std::normal_distribution<float> nd (0.0f, 1.0f);
+    Normal nd (0.0f, 1.0f);
     const double tau = rt60 / 6.91;
     const int start = (int) (delayMs * 0.001 * sr) + 30;
     for (int i = start; i < (int) h.size(); ++i)

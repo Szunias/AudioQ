@@ -97,6 +97,8 @@ public:
     {
         setTitle (caption.substring (0, 1) + caption.substring (1).toLowerCase());
         setRepaintsOnMouseActivity (true);
+        setWantsKeyboardFocus (true);   // Tab reaches it; arrows / Page / Home / End change it (see keyPressed)
+        setMouseClickGrabsKeyboardFocus (false);   // a click must not take the host's keys (Space, arrows) away
         attachment.sendInitialUpdate();
     }
 
@@ -150,6 +152,12 @@ public:
         {
             g.setColour (Theme::textFaint);
             g.fillEllipse (juce::Rectangle<float> (2.0f, 2.0f).withCentre (onCircle (c, kArcR + 5.5f, 0.0f)));
+        }
+
+        if (showFocusRing)   // reached with Tab: where the arrow keys will act
+        {
+            g.setColour (accent.withAlpha (0.7f));
+            g.drawEllipse (juce::Rectangle<float> (2.0f * (kArcR + 8.0f), 2.0f * (kArcR + 8.0f)).withCentre (c), 1.0f);
         }
 
         // cap
@@ -230,11 +238,28 @@ public:
         if (dragging) return;
         const float amount = wheelAmount (w);
         if (std::abs (amount) < 1.0e-6f) return;
-        if (! wheelGesture) { attachment.beginGesture(); wheelGesture = true; wheelNorm = prm.getValue(); }
-        wheelNorm = juce::jlimit (0.0f, 1.0f, wheelNorm + amount * (isFine (e.mods) ? 0.02f : 0.2f));
-        attachment.setValueAsPartOfGesture (prm.convertFrom0to1 (wheelNorm));
-        startTimer (450);   // the wheel "gesture" ends after a short pause (one undo step per scroll)
+        nudge (amount * (isFine (e.mods) ? 0.02f : 0.2f));
     }
+
+    /** Keyboard (as MagicKnob): arrows 1 % (0.2 % with Shift / Ctrl / Cmd), Page Up / Down 10 %, Home / End the
+        ends of the range, Delete / Backspace the default. A key burst is one gesture and one undo step. */
+    bool keyPressed (const juce::KeyPress& key) override
+    {
+        const int code = key.getKeyCode();
+        const float step = isFine (key.getModifiers()) ? 0.002f : 0.01f;
+        if (code == juce::KeyPress::upKey || code == juce::KeyPress::rightKey)          nudge (step);
+        else if (code == juce::KeyPress::downKey || code == juce::KeyPress::leftKey)    nudge (-step);
+        else if (code == juce::KeyPress::pageUpKey)                                     nudge (0.1f);
+        else if (code == juce::KeyPress::pageDownKey)                                   nudge (-0.1f);
+        else if (code == juce::KeyPress::homeKey)                                       nudge (0.0f, true);
+        else if (code == juce::KeyPress::endKey)                                        nudge (1.0f, true);
+        else if (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) { endWheelGesture(); resetToDefault(); }
+        else return false;
+        return true;
+    }
+
+    void focusGained (FocusChangeType cause) override { showFocusRing = cause == focusChangedByTabKey; repaint(); }
+    void focusLost (FocusChangeType) override         { showFocusRing = false; endWheelGesture(); repaint(); }
 
     std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
     {
@@ -243,6 +268,16 @@ public:
     }
 
 private:
+    /** Wheel and keys: a burst becomes one gesture (one undo step) that ends after a short pause. */
+    void nudge (float amount, bool absolute = false)
+    {
+        if (dragging) return;
+        if (! wheelGesture) { attachment.beginGesture(); wheelGesture = true; wheelNorm = prm.getValue(); }
+        wheelNorm = juce::jlimit (0.0f, 1.0f, absolute ? amount : wheelNorm + amount);
+        attachment.setValueAsPartOfGesture (prm.convertFrom0to1 (wheelNorm));
+        startTimer (450);
+    }
+
     static constexpr float kKnobCentreY = 32.0f, kArcR = 25.0f, kArcW = 3.5f, kCapR = 18.0f;
     static constexpr float kLabelY = 65.0f, kValueY = 78.0f, kMeterY = 95.0f, kMeterW = 39.0f;
     static constexpr int kSegments = 10;
@@ -281,7 +316,7 @@ private:
     juce::String valueText;
     float norm = 0.0f, dragNorm = 0.0f, wheelNorm = 0.0f, meter = 0.0f;
     juce::Point<float> lastPos;
-    bool dragging = false, gestureActive = false, wheelGesture = false, showsMeter = false;
+    bool dragging = false, gestureActive = false, wheelGesture = false, showsMeter = false, showFocusRing = false;
     juce::Path track, fill;
     juce::ParameterAttachment attachment;   // last: its callback touches the members above
 
@@ -352,6 +387,8 @@ public:
     {
         setTitle ("Tempo");
         setRepaintsOnMouseActivity (true);
+        setWantsKeyboardFocus (true);   // arrows / Page / Home / End change it, Return types a value
+        setMouseClickGrabsKeyboardFocus (false);   // (keyboard focus by Tab only, as for the knobs)
 
         addChildComponent (editor);
         editor.setJustification (juce::Justification::centred);
@@ -382,9 +419,11 @@ public:
         host = hostTempo;
         hostTenths = shownTenths;
         hostText = juce::String ((float) shownTenths / 10.0f, 1);
-        if (host) editor.setVisible (false);
+        if (host) { editor.setVisible (false); endWheelGesture(); }
         updateTooltip();
         repaint();
+        if (auto* h = getAccessibilityHandler())   // a screen reader reads (and may not set) the tempo in use
+            h->notifyAccessibilityEvent (juce::AccessibilityEvent::valueChanged);
     }
 
     void resized() override { editor.setBounds (getLocalBounds()); }
@@ -396,7 +435,7 @@ public:
 
         g.setColour (Theme::bg0.withAlpha (0.55f));
         g.fillRoundedRectangle (r, 6.0f);
-        g.setColour (gestureActive || wheelGesture ? accent.withAlpha (0.6f) : Theme::line.brighter (hot ? 0.35f : 0.0f));
+        g.setColour (gestureActive || wheelGesture || showFocusRing ? accent.withAlpha (0.6f) : Theme::line.brighter (hot ? 0.35f : 0.0f));
         g.drawRoundedRectangle (r, 6.0f, 1.0f);
 
         const auto numberFont = Theme::font (host ? 12.5f : 13.0f);
@@ -467,11 +506,7 @@ public:
     {
         if (gestureActive) { attachment.endGesture(); gestureActive = false; }
         dragging = false;
-        if (host) return;
-        editor.setText (valueText, juce::dontSendNotification);
-        editor.setVisible (true);
-        editor.grabKeyboardFocus();
-        editor.selectAll();
+        openEditor();
     }
 
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
@@ -479,22 +514,84 @@ public:
         if (host || dragging) return;
         const float amount = wheelAmount (w);
         if (std::abs (amount) < 1.0e-6f) return;
-        const auto& range = prm.getNormalisableRange();
-        if (! wheelGesture) { attachment.beginGesture(); wheelGesture = true; wheelPlain = prm.convertFrom0to1 (prm.getValue()); }
         const float step = isFine (e.mods) ? 0.1f : 1.0f;
-        const float delta = w.isSmooth ? amount * 40.0f * step : (amount > 0.0f ? step : -step);
-        wheelPlain = juce::jlimit (range.start, range.end, wheelPlain + delta);
-        attachment.setValueAsPartOfGesture (wheelPlain);
-        startTimer (450);
+        nudge (w.isSmooth ? amount * 40.0f * step : (amount > 0.0f ? step : -step));
     }
+
+    /** Keyboard: arrows 1 BPM (0.1 with Shift / Ctrl / Cmd), Page Up / Down 10 BPM, Home / End the range ends,
+        Return types a value. Nothing while the host's tempo is in use (the field is a read-out then). */
+    bool keyPressed (const juce::KeyPress& key) override
+    {
+        if (host) return false;
+        const auto& range = prm.getNormalisableRange();
+        const int code = key.getKeyCode();
+        const float step = isFine (key.getModifiers()) ? 0.1f : 1.0f;
+        if (code == juce::KeyPress::upKey || code == juce::KeyPress::rightKey)          nudge (step);
+        else if (code == juce::KeyPress::downKey || code == juce::KeyPress::leftKey)    nudge (-step);
+        else if (code == juce::KeyPress::pageUpKey)                                     nudge (10.0f);
+        else if (code == juce::KeyPress::pageDownKey)                                   nudge (-10.0f);
+        else if (code == juce::KeyPress::homeKey)                                       nudge (range.start, true);
+        else if (code == juce::KeyPress::endKey)                                        nudge (range.end, true);
+        else if (code == juce::KeyPress::returnKey)                                     openEditor();
+        else return false;
+        return true;
+    }
+
+    void focusGained (FocusChangeType cause) override { showFocusRing = cause == focusChangedByTabKey; repaint(); }
+    void focusLost (FocusChangeType) override         { showFocusRing = false; endWheelGesture(); repaint(); }
 
     std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
     {
         return std::make_unique<juce::AccessibilityHandler> (*this, juce::AccessibilityRole::slider, juce::AccessibilityActions{},
-                                                             juce::AccessibilityHandler::Interfaces { std::make_unique<ParamValueInterface> (prm, attachment) });
+                                                             juce::AccessibilityHandler::Interfaces { std::make_unique<TempoValue> (*this) });
     }
 
 private:
+    /** What a screen reader gets: the tempo in use. Under host sync that is the host's (read-only), not the
+        unused manual BPM parameter the field would otherwise expose. */
+    struct TempoValue : juce::AccessibilityValueInterface
+    {
+        explicit TempoValue (TempoField& f) : field (f) {}
+        bool isReadOnly() const override { return field.host; }
+        double getCurrentValue() const override
+        {
+            return field.host ? (double) field.hostTenths / 10.0 : (double) field.prm.convertFrom0to1 (field.prm.getValue());
+        }
+        void setValue (double v) override { if (! field.host) field.attachment.setValueAsCompleteGesture ((float) v); }
+        juce::String getCurrentValueAsString() const override
+        {
+            return field.host ? "Host " + field.hostText + " BPM" : field.prm.getCurrentValueAsText();
+        }
+        void setValueAsString (const juce::String& s) override { setValue (field.prm.convertFrom0to1 (field.prm.getValueForText (s))); }
+        AccessibleValueRange getRange() const override
+        {
+            const auto& r = field.prm.getNormalisableRange();
+            return { { (double) r.start, (double) r.end }, 0.1 };
+        }
+        TempoField& field;
+    };
+
+    /** Wheel and keys: a burst becomes one gesture (one undo step) that ends after a short pause. */
+    void nudge (float amount, bool absolute = false)
+    {
+        if (host || dragging) return;
+        const auto& range = prm.getNormalisableRange();
+        if (! wheelGesture) { attachment.beginGesture(); wheelGesture = true; wheelPlain = prm.convertFrom0to1 (prm.getValue()); }
+        wheelPlain = juce::jlimit (range.start, range.end, absolute ? amount : wheelPlain + amount);
+        attachment.setValueAsPartOfGesture (wheelPlain);
+        startTimer (450);
+    }
+
+    void openEditor()
+    {
+        if (host) return;
+        endWheelGesture();
+        editor.setText (valueText, juce::dontSendNotification);
+        editor.setVisible (true);
+        editor.grabKeyboardFocus();
+        editor.selectAll();
+    }
+
     void parameterChanged (float plain)
     {
         valueText = juce::String (plain, 1);
@@ -537,7 +634,7 @@ private:
     float dragPlain = 0.0f, wheelPlain = 0.0f;
     juce::Point<float> lastPos;
     int hostTenths = -1;
-    bool host = false, dragging = false, gestureActive = false, wheelGesture = false;
+    bool host = false, dragging = false, gestureActive = false, wheelGesture = false, showFocusRing = false;
     juce::ParameterAttachment attachment;   // last: its callback touches the members above
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TempoField)
@@ -559,6 +656,8 @@ public:
         setTooltip ("Hold to throw the current phrase into the echoes (dub-style). Release and the tail rings out.");
         setRepaintsOnMouseActivity (true);
         setMouseCursor (juce::MouseCursor::PointingHandCursor);
+        setWantsKeyboardFocus (true);   // Space / Return held = THROW held, once reached with Tab
+        setMouseClickGrabsKeyboardFocus (false);   // never by a click: Space after clicking THROW belongs to the host's transport
         attachment.sendInitialUpdate();
     }
 
@@ -604,7 +703,7 @@ public:
             g.fillPath (outline);
         }
 
-        g.setColour (lit > 0.0f ? accent.withAlpha (0.45f + 0.5f * lit) : Theme::line.brighter (over ? 0.45f : 0.15f));
+        g.setColour (lit > 0.0f || showFocusRing ? accent.withAlpha (0.45f + 0.5f * lit) : Theme::line.brighter (over ? 0.45f : 0.15f));
         g.strokePath (outline, juce::PathStrokeType (1.0f));
 
         // label + echo ripples
@@ -648,6 +747,28 @@ public:
 
     void mouseUp (const juce::MouseEvent&) override { release(); }
 
+    /** Momentary from the keyboard too: Space or Return throws while held (key repeats just keep it held). */
+    bool keyPressed (const juce::KeyPress& key) override
+    {
+        if (key != juce::KeyPress::spaceKey && key != juce::KeyPress::returnKey) return false;
+        if (! pressed) { press(); byKey = true; }
+        return true;
+    }
+
+    bool keyStateChanged (bool) override
+    {
+        if (byKey && ! juce::KeyPress::isKeyCurrentlyDown (juce::KeyPress::spaceKey)
+                  && ! juce::KeyPress::isKeyCurrentlyDown (juce::KeyPress::returnKey))
+        {
+            release();
+            return true;
+        }
+        return false;
+    }
+
+    void focusGained (FocusChangeType cause) override { showFocusRing = cause == focusChangedByTabKey; repaint(); }
+    void focusLost (FocusChangeType) override         { showFocusRing = false; if (byKey) release(); else repaint(); }
+
     std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
     {
         // A screen-reader "press" throws for a moment.
@@ -668,6 +789,7 @@ private:
     void release()
     {
         stopTimer();
+        byKey = false;
         if (! pressed) return;
         attachment.setValueAsPartOfGesture (0.0f);
         attachment.endGesture();
@@ -680,7 +802,7 @@ private:
     juce::Colour accent { 0xffffb547 };
     juce::Path outline, ripple;
     float level = 0.0f;
-    bool pressed = false, held = false;
+    bool pressed = false, held = false, byKey = false, showFocusRing = false;
     juce::ParameterAttachment attachment;   // last: its callback touches the members above
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ThrowPad)

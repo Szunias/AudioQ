@@ -37,6 +37,10 @@ public:
 
     bool saveUser (const juce::String& name);
     bool deleteUser (int index);
+    /** Message thread: re-reads the user folder (presets saved by another instance, or copied in through "Open
+        preset folder"). The selection is kept by identity, not by index (a new file may sort before it): a user
+        preset by its file, a factory preset by its slot. A selected file that has disappeared turns the session
+        detached under its name; a detached session whose preset has appeared is attached to it again. */
     void rescanUserPresets();
     static juce::File getUserPresetFolder();
 
@@ -55,6 +59,11 @@ public:
     struct Detached { bool on = false, factory = false; juce::String name; };   // name "" = old session, index only
     Detached getDetached() const;
     bool isDetached() const                         { return getDetached().on; }
+
+    /** What a session state records about the selection, consistent with a rescan on the message thread
+        (getStateInformation may run on any thread). */
+    struct Selection { juce::String name; bool factory = true; int index = 0; bool detached = false; };
+    Selection getSelection() const;
     void setCurrentIndexFromState (int index) noexcept { current = juce::jlimit (0, juce::jmax (0, (int) presets.size() - 1), index); }
     /** True if a user preset file with this (sanitised) name already exists. */
     static bool userPresetExists (const juce::String& name);
@@ -63,8 +72,14 @@ public:
 
 private:
     void addFactoryPresets();
+    /** Index of the preset a session names (kind + name; of two user files with that name, the one named after
+        it, which is what Save writes), or -1. Caller holds listLock. */
+    int findByName (const juce::String& name, bool factory) const;
 
     juce::AudioProcessorValueTreeState& apvts;
+    // `presets` changes only on the message thread (rescans); listLock guards those changes against the
+    // readers that may run elsewhere (restoreCurrent / getSelection from a host thread).
+    juce::CriticalSection listLock;
     std::vector<Preset> presets;
     int numFactory = 0;
     std::atomic<int> current { 0 };   // written by restoreCurrent (possibly a host thread), read by the UI

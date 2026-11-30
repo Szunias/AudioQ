@@ -136,8 +136,12 @@ void BottomStrip::setTelemetry (const charm::CharmTelemetry& t)
         const float units = std::abs (shown - barDrawn[(size_t) i]) * barTrack[(size_t) i].getWidth();
         if (units > 0.35f)
         {
+            // the caption above the bar changes colour when the stage starts / stops working (paint(): 0.02)
+            const bool captionFlips = (shown > 0.02f) != (barDrawn[(size_t) i] > 0.02f);
             barDrawn[(size_t) i] = shown;
-            repaint (barTrack[(size_t) i].expanded (4.0f, 6.0f).getSmallestIntegerContainer());
+            auto dirty = barTrack[(size_t) i].expanded (4.0f, 6.0f);
+            if (captionFlips) dirty = dirty.getUnion (barHead[(size_t) i]);
+            repaint (dirty.getSmallestIntegerContainer());
         }
     }
 

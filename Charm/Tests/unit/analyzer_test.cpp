@@ -50,9 +50,9 @@ struct Rand
 {
     std::mt19937 g;
     explicit Rand (unsigned seed) : g (seed * 2654435761u + 12345u) {}
-    float uni (float a, float b) { return std::uniform_real_distribution<float> (a, b) (g); }
-    float gauss() { return std::normal_distribution<float> (0.0f, 1.0f) (g); }
-    int pick (int n) { return std::uniform_int_distribution<int> (0, n - 1) (g); }
+    float uni (float a, float b) { return testkit::UniformReal<float> (a, b) (g); }
+    float gauss() { return testkit::Normal<float> (0.0f, 1.0f) (g); }
+    int pick (int n) { return testkit::UniformInt<int> (0, n - 1) (g); }
     bool chance (float p) { return uni (0.0f, 1.0f) < p; }
 };
 
@@ -498,7 +498,7 @@ inline Vec make (int cls, double sr, double seconds, unsigned seed)
 inline void addNoise (Vec& v, float relDb, unsigned seed)
 {
     std::mt19937 g (seed);
-    std::normal_distribution<float> nd (0.0f, 1.0f);
+    testkit::Normal<float> nd (0.0f, 1.0f);
     const float a = (float) (testkit::rms (v) * std::pow (10.0, relDb / 20.0));
     for (auto& s : v) s += a * nd (g);
 }
@@ -875,7 +875,7 @@ int main (int argc, char** argv)
         const double sr = 48000.0;
         Vec clicks ((size_t) (sr * 8.0), 0.0f);
         std::mt19937 g (9);
-        std::normal_distribution<float> nd (0.0f, 1.0f);
+        testkit::Normal<float> nd (0.0f, 1.0f);
         for (int k = 0; k < 40; ++k)
             for (int i = 0; i < 960; ++i) clicks[(size_t) (k * 9600 + i)] = 0.3f * nd (g) * std::exp (-(float) i / 150.0f);
         const auto rc = analyseSignal (clicks, sr);

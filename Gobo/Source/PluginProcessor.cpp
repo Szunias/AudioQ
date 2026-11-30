@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "UndoStep.h"
 #include <juce_audio_formats/juce_audio_formats.h>
 
 namespace
@@ -171,6 +172,8 @@ GoboAudioProcessor::GoboAudioProcessor()
     offsetFinder.prepare (48000.0);
     engine.setOffsetFinder (&offsetFinder);
 
+    presets.hasLearnedPath = [this] { return hasLearnedPath(); };
+
     startTimerHz (10);
 }
 
@@ -341,9 +344,24 @@ void GoboAudioProcessor::setParamValue (const juce::String& id, float plainValue
     }
 }
 
+void GoboAudioProcessor::setParamValueOutsideUndo (const juce::String& id, float plainValue)
+{
+    setParamValue (id, plainValue);
+
+    // Write the tree now, without the undo manager. The APVTS timer then finds it up to date and records
+    // nothing, so the change neither joins the user's last undo step nor becomes one of its own.
+    if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (id)))
+    {
+        const juce::ScopedLock sl (stateTreeLock);   // APVTS's own lock is private; hosts may save state on another thread
+        auto child = apvts.state.getChildWithProperty ("id", id);
+        if (child.isValid() && child.hasType ("PARAM"))
+            child.setProperty ("value", p->convertFrom0to1 (p->getValue()), nullptr);
+    }
+}
+
 void GoboAudioProcessor::startLearn()
 {
-    setParamValue (ids::adaptMode, (float) GoboParams::learn);
+    performAsUndoStep (apvts, "Learn", [this] { setParamValue (ids::adaptMode, (float) GoboParams::learn); });
     engine.requestLearn();
 }
 
@@ -356,7 +374,18 @@ void GoboAudioProcessor::resetPath()
 
 void GoboAudioProcessor::setHold (bool shouldHold)
 {
-    setParamValue (ids::adaptMode, (float) (shouldHold ? GoboParams::hold : GoboParams::track));
+    performAsUndoStep (apvts, shouldHold ? "Hold" : "Hold off", [this, shouldHold]
+    {
+        setParamValue (ids::adaptMode, (float) (shouldHold ? GoboParams::hold : GoboParams::track));
+    });
+}
+
+bool GoboAudioProcessor::hasLearnedPath()
+{
+    const juce::ScopedLock sl (modelBlobLock);
+    if (! prepared)
+        return pendingModel.getSize() > 0;   // a restored path, adopted in prepareToPlay
+    return engine.hasPendingModel() || engine.hasTrustedPath();
 }
 
 bool GoboAudioProcessor::getImpulseResponse (int mainChannel, int reference, std::vector<float>& ir)
@@ -456,21 +485,23 @@ void GoboAudioProcessor::applyFoundOffset()
     if (st.stage != OffsetFinder::Stage::found)
         return;
 
-    // Leave 2 ms of the path inside the model window
-    const double lag = st.lagMs;
-    if (lag >= 2.0)
+    performAsUndoStep (apvts, "Apply offset", [this, lag = st.lagMs]
     {
-        setParamValue (ids::refOffset, (float) juce::jlimit (0.0, (double) GoboEngine::kMaxRefOffsetMs, lag - 2.0));
-    }
-    else
-    {
-        setParamValue (ids::refOffset, 0.0f);
-        const double need = 2.0 - lag;
-        int idx = 3;
-        for (int i = 0; i < 4; ++i)
-            if (GoboParams::lookaheadMs (i) >= need) { idx = i; break; }
-        setParamValue (ids::lookahead, (float) idx);
-    }
+        // Leave 2 ms of the path inside the model window
+        if (lag >= 2.0)
+        {
+            setParamValue (ids::refOffset, (float) juce::jlimit (0.0, (double) GoboEngine::kMaxRefOffsetMs, lag - 2.0));
+        }
+        else
+        {
+            setParamValue (ids::refOffset, 0.0f);
+            const double need = 2.0 - lag;
+            int idx = 3;
+            for (int i = 0; i < 4; ++i)
+                if (GoboParams::lookaheadMs (i) >= need) { idx = i; break; }
+            setParamValue (ids::lookahead, (float) idx);
+        }
+    });
 }
 
 //==============================================================================
@@ -481,6 +512,7 @@ void GoboAudioProcessor::selectAbSlot (int slot)
         return;
 
     abStates[(size_t) abSlot] = apvts.copyState();
+    abPresets[(size_t) abSlot] = presets.getSelection();
     abSlot = slot;
     if (abStates[(size_t) slot].isValid())
     {
@@ -493,12 +525,14 @@ void GoboAudioProcessor::selectAbSlot (int slot)
                     if (child.hasType ("PARAM") && child.getProperty ("id").toString() == id)
                         child.setProperty ("value", prm->convertFrom0to1 (prm->getValue()), nullptr);
         apvts.replaceState (incoming);
+        presets.setSelection (abPresets[(size_t) slot]);   // the header names the preset these settings came from
     }
 }
 
 void GoboAudioProcessor::copyAbSlotToOther()
 {
     abStates[(size_t) (1 - abSlot)] = apvts.copyState();
+    abPresets[(size_t) (1 - abSlot)] = presets.getSelection();
 }
 
 //==============================================================================
@@ -513,16 +547,18 @@ void GoboAudioProcessor::housekeepingTick()
     // React to the lock event, not to the completion level: a Learn entered from a preset, A/B,
     // a restored state or the host UI must not be closed by the previous pass's completion.
     // A path converted to (or dropped at) a new sample rate must re-converge: leave Hold / Learn.
+    // These are GOBO's own moves, not the user's: they stay out of the undo history (an Undo after a
+    // lock reverts the user's last action, not the lock merged into it).
     const bool rejected = engine.consumeModelRejected();
     if ((forceTrackPending.exchange (false) || rejected) && juce::roundToInt (raw.adaptMode->load()) != GoboParams::track)
-        setParamValue (ids::adaptMode, (float) GoboParams::track);
+        setParamValueOutsideUndo (ids::adaptMode, (float) GoboParams::track);
 
     const auto locks = engine.getLearnLockCount();
     if (locks != seenLearnLocks)
     {
         seenLearnLocks = locks;
         if (engine.isLearnComplete() && juce::roundToInt (raw.adaptMode->load()) == GoboParams::learn)
-            setParamValue (ids::adaptMode, (float) GoboParams::hold);
+            setParamValueOutsideUndo (ids::adaptMode, (float) GoboParams::hold);
     }
 
     // Misalignment watchdog: the reference plays, yet after several seconds there is still no
@@ -554,14 +590,18 @@ void GoboAudioProcessor::housekeepingTick()
 //==============================================================================
 void GoboAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
-    auto state = apvts.copyState();
+    juce::ValueTree state;
+    {
+        const juce::ScopedLock sl (stateTreeLock);
+        state = apvts.copyState();
+    }
     auto xml = state.createXml();
     if (xml == nullptr)
         return;
 
     xml->setAttribute ("pluginVersion", GOBO_VERSION_STRING);
     xml->setAttribute ("uiScale", (double) uiScale.load());
-    xml->setAttribute ("preset", presets.getCurrentIndex());
+    PresetManager::writeSelection (*xml, presets.getSelection());
 
     // A/B slots (spec 4). Stored as children that are removed again before replaceState.
     {
@@ -573,6 +613,7 @@ void GoboAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
                 {
                     auto* slotEl = ab->createNewChildElement ("SLOT");
                     slotEl->setAttribute ("index", i);
+                    PresetManager::writeSelection (*slotEl, abPresets[(size_t) i]);
                     slotEl->addChildElement (st.release());
                 }
     }
@@ -583,8 +624,9 @@ void GoboAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
         juce::MemoryOutputStream mos;
         if (prepared && ! engine.hasPendingModel() && engine.saveModel (mos))
             model = mos.getMemoryBlock();
-        else
+        else if (pendingModel.getSize() > 0)
             model = pendingModel;   // not adopted / re-published by the audio thread yet
+        // (no copy of an empty block: MemoryBlock's copy assignment would memcpy from a null pointer)
     }
 
     if (model.getSize() > 0)
@@ -611,6 +653,7 @@ void GoboAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
     }
 
     abStates = {};
+    abPresets = {};
     abSlot = 0;
     if (auto* ab = xml->getChildByName ("AB"))
     {
@@ -621,19 +664,27 @@ void GoboAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
                 {
                     const int i = slotEl->getIntAttribute ("index", -1);
                     if (i == 0 || i == 1)
+                    {
                         abStates[(size_t) i] = juce::ValueTree::fromXml (*st);
+                        abPresets[(size_t) i] = presets.readSelection (*slotEl);
+                    }
                 }
         xml->removeChildElement (ab, true);
     }
 
     setUiScale ((float) xml->getDoubleAttribute ("uiScale", 1.0));
-    presets.setCurrentIndexFromState (xml->getIntAttribute ("preset", -1));
+    presets.setSelection (presets.readSelection (*xml));
+    for (auto* attribute : { "preset", "presetName", "presetFactory" })
+        xml->removeAttribute (attribute);   // session data, not parameters
 
-    apvts.replaceState (juce::ValueTree::fromXml (*xml));
+    {
+        const juce::ScopedLock sl (stateTreeLock);
+        apvts.replaceState (juce::ValueTree::fromXml (*xml));
+    }
     undoManager.clearUndoHistory();
 
     const juce::ScopedLock sl (modelBlobLock);
-    pendingModel = model;
+    pendingModel = std::move (model);   // a move: copying an empty block would memcpy from a null pointer
     if (prepared)
     {
         adaptModelToRate (preparedRate);
@@ -656,7 +707,7 @@ void GoboAudioProcessor::adaptModelToRate (double rate)
 
     juce::MemoryBlock converted;
     if (GoboEngine::convertModelBlob (pendingModel, rate, converted))
-        pendingModel = converted;
+        pendingModel = std::move (converted);
     else
         pendingModel.reset();
     forceTrackPending.store (true);   // spec 5.12: re-converge at the new rate in Track

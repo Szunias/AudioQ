@@ -31,7 +31,9 @@
 // * Tape reads split integer/fraction in double precision (a float position at 4e5 samples resolves only
 //   1/32 sample, which would add jitter noise under wow).
 // * Parameters are one-pole smoothed at control rate (every 16 samples) and linearly ramped per sample;
-//   coefficients are only recomputed while something actually moves.
+//   coefficients are only recomputed while something actually moves. That includes the diffusion split
+//   (SumM and the allpass delays), which follows the gliding echo time for short echoes: stepped every
+//   16 samples it would move the feedback tap by whole samples per tick and zipper in the loop.
 // * Real-time safe: all memory is allocated in prepare(); recursive states are flushed against denormals;
 //   non-finite input is sanitised before it can reach the loop.
 
@@ -121,10 +123,10 @@ public:
             for (int a = 0; a < kNumAp; ++a)
             {
                 if (clearAudio) k.ap[a].d.reset(); else k.ap[a].d.write = 0;
-                k.ap[a].delay = (float) k.apBase[a];
+                k.ap[a].delay.reset ((float) k.apBase[a]);
                 k.apPhase[a] = 0.17f * (float) (a + 3 * c);
             }
-            k.apSum = k.apBaseSum;
+            k.apSum.reset (k.apBaseSum);
             k.hp.reset();
             k.lpZ = 0.0f;
             k.dc.reset();
@@ -188,7 +190,7 @@ public:
                     glide (k);
                     const double d = k.delay + (double) k.mod.next();
                     play[c] = readTape (k.line, d);                          // playback head
-                    float v = readTape (k.line, d - (double) k.apSum);       // feedback tap (diffusion-compensated)
+                    float v = readTape (k.line, d - (double) k.apSum.next()); // feedback tap (diffusion-compensated)
                     for (auto& a : k.ap) v = a.process (v, g);
                     fbk[c] = v;
                 }
@@ -283,10 +285,10 @@ private:
     struct Diffuser
     {
         DelayLine d;
-        float delay = 1.0f;
+        Ramp delay;                       // samples, ramped per sample toward the control-rate target
         float process (float x, float g) noexcept
         {
-            const float dl = std::max (1.0f, delay);
+            const float dl = std::max (1.0f, delay.next());
             const int di = (int) dl;
             const float frac = dl - (float) di;
             const float v = frac <= 0.0f ? d.buf[(size_t) ((d.write - di) & d.mask)] : hermite (d, d.write - di - 1, 1.0f - frac);
@@ -301,7 +303,8 @@ private:
         DelayLine line;
         Diffuser ap[kNumAp];
         int apBase[kNumAp] {};
-        float apBaseSum = 0.0f, apSum = 0.0f;
+        float apBaseSum = 0.0f;
+        Ramp apSum;                       // SumM (samples), ramped per sample like the allpass delays
         float apPhase[kNumAp] {}, apInc[kNumAp] {};
         Biquad hp;
         float lpZ = 0.0f;
@@ -390,6 +393,11 @@ private:
         }
         cache = Cache {};   // force every derived coefficient to be recomputed
         control();
+        for (auto& k : ch)  // start the diffusion split at its targets (no ramp from the reset values)
+        {
+            k.apSum.reset (k.apSum.target);
+            for (auto& a : k.ap) a.delay.reset (a.delay.target);
+        }
         ctrlLeft = kCtrl;
         snapPending = false;
     }
@@ -496,9 +504,9 @@ private:
                     if (k.apPhase[a] >= 1.0f) k.apPhase[a] -= 1.0f;
                     m = diffS * kApModSec * sr * shrink * std::sin (kTwoPi * k.apPhase[a]);
                 }
-                k.ap[a].delay = nominal + m;
+                k.ap[a].delay.setTarget (nominal + m, kCtrl);
             }
-            k.apSum = sum;
+            k.apSum.setTarget (sum, kCtrl);
         }
     }
 

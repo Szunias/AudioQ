@@ -266,6 +266,7 @@ public:
         learnComplete.store (false);
         lastMode = -1;
         convergedSec = 0.0f;
+        pathTrustedShared.store (false);
         guardCount = 0;
         clearRealign();
         autoDual = false;
@@ -305,6 +306,10 @@ public:
     /** Coarse health readout for message-thread automation (any thread). */
     float getErleEstimate() const noexcept    { return erleShared.load(); }
     bool  isReferenceActive() const noexcept  { return refActiveShared.load(); }
+
+    /** Any thread: true while the engine holds a path it trusts (a restored model, or one that has
+        converged), i.e. something Hold can freeze. A requested reset counts as no path. */
+    bool hasTrustedPath() const noexcept      { return pathTrustedShared.load() && ! resetRequest.load(); }
 
     /** Single consumer (the editor). */
     TripleBuffer<GoboTelemetry>& getTelemetry() noexcept        { return telemetry; }
@@ -444,7 +449,7 @@ public:
 
     bool hasPendingModel() const noexcept { return pendingReady.load(); }
 
-    /** Any thread: reads a model blob's header. False if it is not a GOBO model. */
+    /** Any thread: reads a model blob's header. False if it is not a complete GOBO model. */
     static bool readModelHeader (const juce::MemoryBlock& blob, int& hop, int& partitions, double& rate)
     {
         juce::MemoryInputStream in (blob.getData(), blob.getSize(), false);
@@ -453,7 +458,37 @@ public:
         hop = in.readInt();
         partitions = in.readInt();
         rate = in.readDouble();
-        return hop >= 16 && partitions >= 1 && rate > 1000.0;
+        return modelLayoutValid (blob, hop, partitions, rate);
+    }
+
+    /** Any thread, allocates nothing: true if `blob` is a complete model of `partitions` x `hop`
+        coefficients at `rate`: no longer than a legal model at that rate (Path length + lookahead),
+        and the coefficient data of every used filter is present. A session's model blob is untrusted
+        input, so this runs before anything is sized from its header: a corrupt or crafted header must
+        be rejected cheaply, not after hundreds of megabytes have been allocated for it. */
+    static bool modelLayoutValid (const juce::MemoryBlock& blob, int hop, int partitions, double rate) noexcept
+    {
+        if (hop < 16 || hop > 8192 || juce::nextPowerOfTwo (hop) != hop || partitions < 1
+            || ! (rate >= 1000.0 && rate <= kMaxModelRate))
+            return false;
+        if (partitions > (int) std::ceil ((kMaxPathMs + kMaxLookaheadMs) * 0.001 * rate / hop))
+            return false;
+
+        const size_t filterBytes = 2 * sizeof (float) * (size_t) partitions * (size_t) (hop + 1);
+        const auto* bytes = static_cast<const juce::uint8*> (blob.getData());
+        size_t pos = kModelHeaderBytes;
+        for (int filt = 0; filt < 4; ++filt)
+        {
+            if (pos >= blob.getSize())
+                return false;
+            if (bytes[pos++] != 0)   // 'used' flag, then re and im
+            {
+                if (blob.getSize() - pos < filterBytes)
+                    return false;
+                pos += filterBytes;
+            }
+        }
+        return true;
     }
 
     /** Message thread (spec 5.12): converts a model learned at another sample rate to `newRate`.
@@ -472,9 +507,9 @@ public:
         const int key = in.readInt();
         const int laIdx = in.readInt();
         const int off1 = in.readInt();
-        if (b1 < 16 || b1 > 8192 || juce::nextPowerOfTwo (b1) != b1 || p1 < 1 || p1 > 4096 || sr1 < 1000.0 || newRate < 1000.0
+        if (! modelLayoutValid (blob, b1, p1, sr1) || newRate < 1000.0 || newRate > kMaxModelRate
             || key < 0 || key > 2 || laIdx < 0 || laIdx > 3)
-            return false;
+            return false;   // checked before the buffers below are sized from the header
 
         const int b2 = hopForRate (newRate);
         const int maxP2 = (int) std::ceil ((kMaxPathMs + kMaxLookaheadMs) * 0.001 * newRate / b2);
@@ -602,6 +637,8 @@ public:
 
 private:
     static constexpr int kModelMagic = 0x474f424f;   // 'GOBO'
+    static constexpr size_t kModelHeaderBytes = 36;    // magic, version, B, P, rate (double), topology, lookahead, offset
+    static constexpr double kMaxModelRate = 768000.0;
 
     struct ModelSnapshot
     {
@@ -766,9 +803,9 @@ private:
         const int laIdx = in.readInt();
         const int off = in.readInt();
         if (b != B || std::abs (sr - sampleRate) > 0.5 || P < 1 || P > maxPartitions || key < 0 || key > 2
-            || laIdx < 0 || laIdx > 3)
+            || laIdx < 0 || laIdx > 3 || ! modelLayoutValid (pendingBlob, b, P, sr))
         {
-            rejectPendingModel();
+            rejectPendingModel();   // a truncated blob too: never a half-loaded path
             return;
         }
 
@@ -806,6 +843,7 @@ private:
         modelStep = 0;
         modelEpoch.fetch_add (1);
         convergedSec = 1.0f;   // a restored path is trusted
+        pathTrustedShared.store (true);   // (adopted inside prepareToPlay, no hop has run yet)
     }
 
     /** A restored model that cannot be used means "no path" (spec 5.12), never "keep the old one". */
@@ -816,6 +854,7 @@ private:
         snapshotValid = false;
         learnComplete.store (false);
         convergedSec = 0.0f;
+        pathTrustedShared.store (false);
         modelStep = 0;
         modelEpoch.fetch_add (1);
         modelRejected.store (true);
@@ -1066,6 +1105,7 @@ private:
         if (refActive && erleEst > 4.0f) convergedSec = juce::jmin (10.0f, convergedSec + hopSec);
         erleShared.store (erleEst);
         refActiveShared.store (refActive);
+        pathTrustedShared.store (convergedSec > 0.0f);
         confidence = smoothstep (erleEst, 4.0f, 14.0f) * (guardLatchHops > 0 ? 0.0f : 1.0f) * juce::jmin (1.0f, convergedSec);
 
         updateLateTail (refActive);
@@ -1706,6 +1746,7 @@ private:
     uint32_t learnGen = 0;   // audio thread: the request generation of the pass in progress
     std::atomic<float> erleShared { 0.0f };
     std::atomic<bool> refActiveShared { false };
+    std::atomic<bool> pathTrustedShared { false };   // convergedSec > 0, for hasTrustedPath()
 
     TripleBuffer<GoboTelemetry> telemetry;
     TripleBuffer<GoboPathSnapshot> pathOut;

@@ -294,6 +294,135 @@ private:
 };
 
 //======================================================================================================
+/** Editor-local dialog: an overlay over the whole editor canvas that dims it and swallows every click on it, with a
+    small panel (title, message, optional name field, buttons). Nothing here enters a modal state: JUCE's modal
+    manager is shared by every instance loaded from the plugin binary, so an app-modal AlertWindow blocked every
+    other CHARM editor in the host (and stayed modal while the host hid this one's window). This blocks only the
+    editor it sits in, and it is deleted with that editor. Return = the first (default) button, Escape = result 0. */
+class HeaderBar::Dialog : public juce::Component
+{
+public:
+    Dialog (const juce::String& titleText, const juce::String& messageText, const std::vector<DialogButton>& specs,
+            bool withTextField, const juce::String& initialText, std::function<void (int)> onFinish)
+        : titleString (titleText), messageString (messageText), finishCallback (std::move (onFinish))
+    {
+        setTitle (titleText);
+        setDescription (messageText);
+        setWantsKeyboardFocus (true);
+        setFocusContainerType (FocusContainerType::keyboardFocusContainer);   // Tab stays inside the dialog
+        setInterceptsMouseClicks (true, true);
+
+        if (withTextField)
+        {
+            field = std::make_unique<juce::TextEditor> ("name");
+            field->setTitle ("Name");
+            field->setFont (Theme::font (13.0f));
+            field->setText (initialText, false);
+            field->setSelectAllWhenFocused (true);
+            field->onReturnKey = [this] { finish (defaultResult); };
+            field->onEscapeKey = [this] { finish (0); };
+            addAndMakeVisible (*field);
+        }
+        for (size_t i = 0; i < specs.size(); ++i)
+        {
+            auto* b = buttons.add (new juce::TextButton (specs[i].text));
+            const int result = specs[i].result;
+            b->onClick = [this, result] { finish (result); };
+            if (i == 0)
+            {
+                defaultResult = result;
+                b->setColour (juce::TextButton::buttonColourId, Theme::bg3);   // the Return button stands out
+            }
+            addAndMakeVisible (b);
+        }
+    }
+
+    juce::String getText() const { return field != nullptr ? field->getText() : juce::String(); }
+
+    /** Puts the keyboard focus where typing belongs (the name field, else the dialog for Return / Escape). */
+    void focusFirst()
+    {
+        if (field != nullptr) { field->grabKeyboardFocus(); field->selectAll(); }
+        else grabKeyboardFocus();
+    }
+
+    bool keyPressed (const juce::KeyPress& key) override
+    {
+        if (key == juce::KeyPress::returnKey) { finish (defaultResult); return true; }
+        if (key == juce::KeyPress::escapeKey) { finish (0); return true; }
+        return false;
+    }
+
+    void mouseDown (const juce::MouseEvent&) override {}   // swallowed: the editor beneath is blocked
+
+    void resized() override
+    {
+        const auto area = getLocalBounds().toFloat();
+        const float w = juce::jmin (340.0f, area.getWidth() - 32.0f), pad = 18.0f;
+        juce::AttributedString text;
+        text.append (messageString, Theme::body(), Theme::textDim);
+        messageLayout.createLayout (text, w - 2.0f * pad);
+        const float h = pad + 20.0f + 8.0f + messageLayout.getHeight() + (field != nullptr ? 14.0f + 26.0f : 0.0f) + 18.0f + 28.0f + pad;
+        panel = juce::Rectangle<float> (w, h).withCentre (area.getCentre());
+
+        float y = panel.getY() + pad + 28.0f + messageLayout.getHeight();
+        if (field != nullptr)
+        {
+            y += 14.0f;
+            field->setBounds (juce::Rectangle<float> (panel.getX() + pad, y, w - 2.0f * pad, 26.0f).toNearestInt());
+            y += 26.0f;
+        }
+        y += 18.0f;
+        float x = panel.getRight() - pad;
+        for (int i = buttons.size(); --i >= 0;)   // right-aligned, in the order given (default first)
+        {
+            auto* b = buttons[i];
+            const float bw = juce::jmax (84.0f, juce::GlyphArrangement::getStringWidth (Theme::font (12.0f, true), b->getButtonText()) + 28.0f);
+            x -= bw;
+            b->setBounds (juce::Rectangle<float> (x, y, bw, 28.0f).toNearestInt());
+            x -= 8.0f;
+        }
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (juce::Colours::black.withAlpha (0.5f));   // the editor beneath is dimmed: it is blocked
+        Theme::panel (g, panel);
+        g.setColour (Theme::text);
+        g.setFont (Theme::title());
+        const float pad = 18.0f;
+        g.drawText (titleString, juce::Rectangle<float> (panel.getX() + pad, panel.getY() + pad, panel.getWidth() - 2.0f * pad, 20.0f),
+                    juce::Justification::centredLeft, true);
+        messageLayout.draw (g, juce::Rectangle<float> (panel.getX() + pad, panel.getY() + pad + 28.0f,
+                                                       panel.getWidth() - 2.0f * pad, messageLayout.getHeight()));
+    }
+
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
+    {
+        return std::make_unique<juce::AccessibilityHandler> (*this, juce::AccessibilityRole::dialogWindow);
+    }
+
+private:
+    void finish (int result)
+    {
+        if (finished) return;   // (a click and a key in the same moment)
+        finished = true;
+        if (finishCallback) finishCallback (result);
+    }
+
+    const juce::String titleString, messageString;
+    std::function<void (int)> finishCallback;
+    std::unique_ptr<juce::TextEditor> field;
+    juce::OwnedArray<juce::TextButton> buttons;
+    juce::TextLayout messageLayout;
+    juce::Rectangle<float> panel;
+    int defaultResult = 0;
+    bool finished = false;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Dialog)
+};
+
+//======================================================================================================
 HeaderBar::HeaderBar (CharmAudioProcessor& p) : proc (p)
 {
     using G = IconButton::Glyph;
@@ -311,8 +440,9 @@ HeaderBar::HeaderBar (CharmAudioProcessor& p) : proc (p)
     if (auto* bp = proc.getAPVTS().getParameter (ParamIDs::bypass))
         bypassAttachment = std::make_unique<juce::ButtonParameterAttachment> (*bp, *bypassButton, nullptr);   // bypass is not an undo step
 
-    prevButton->onClick = [this] { proc.getPresets().previous(); updatePresetDisplay(); };
-    nextButton->onClick = [this] { proc.getPresets().next(); updatePresetDisplay(); };
+    // (rescanned first: stepping must reach presets another instance has saved since)
+    prevButton->onClick = [this] { rescanPresets(); proc.getPresets().previous(); updatePresetDisplay(); };
+    nextButton->onClick = [this] { rescanPresets(); proc.getPresets().next(); updatePresetDisplay(); };
     undoButton->onClick = [this] { proc.undo(); refresh(); };
     redoButton->onClick = [this] { proc.redo(); refresh(); };
     menuButton->onClick = [this] { showMainMenu(); };
@@ -337,8 +467,13 @@ HeaderBar::HeaderBar (CharmAudioProcessor& p) : proc (p)
 
 HeaderBar::~HeaderBar()
 {
+    // A menu still open (the host closing the editor) must not keep using the editor's look and feel, which is
+    // destroyed with the editor: it falls back to the default one until it dismisses itself (its target is gone).
+    if (openMenu != nullptr) openMenu->setLookAndFeel (nullptr);
     bypassAttachment.reset();
-    dialog.reset();
+    dialogResult = nullptr;
+    dialog.reset();    // (removes the overlay from the canvas, which outlives the header)
+    retired.reset();
 }
 
 void HeaderBar::buildWordmark()
@@ -442,8 +577,49 @@ void HeaderBar::refresh()
         const auto rt = canRedo ? "Redo " + um.getRedoDescription() : juce::String ("Nothing to redo");
         if (ut != undoTip) { undoTip = ut; undoButton->setTooltip (ut.trim()); }
         if (rt != redoTip) { redoTip = rt; redoButton->setTooltip (rt.trim()); }
+
+        // A session restored before its user preset existed here (saved since by another instance, or copied
+        // into the folder) is attached once the file appears: looked for about once a second while detached.
+        if (++attachPoll >= 10)
+        {
+            attachPoll = 0;
+            const auto d = proc.getPresets().getDetached();
+            if (! d.on) attachTried = {};
+            else if (! d.factory && d.name.isNotEmpty() && d.name != attachTried
+                     && PresetManager::userPresetFileFor (d.name).existsAsFile())
+            {
+                attachTried = d.name;   // (one try per name: the file's own name inside may differ)
+                proc.getPresets().rescanUserPresets();
+            }
+        }
         updatePresetDisplay();
     }
+}
+
+void HeaderBar::rescanPresets()
+{
+    proc.getPresets().rescanUserPresets();
+    updatePresetDisplay();
+}
+
+juce::Component* HeaderBar::getOpenDialog() const noexcept { return dialog.get(); }
+
+void HeaderBar::showMenu (juce::PopupMenu& menu, juce::Component& target, int minWidth, std::function<void (int)> onResult)
+{
+    // The menu window takes its look and feel from the menu, not from the target component: without this every
+    // menu came up in JUCE's stock blue-grey instead of the CHARM look.
+    menu.setLookAndFeel (&getLookAndFeel());
+    juce::Component::SafePointer<HeaderBar> safe (this);
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&target).withMinimumWidth (minWidth),
+                        [safe, cb = std::move (onResult)] (int result)
+                        {
+                            if (safe == nullptr) return;
+                            safe->openMenu = nullptr;
+                            if (result != 0 && cb) cb (result);
+                        });
+    // the menu window is now the topmost modal component (see ~HeaderBar)
+    if (auto* mcm = juce::ModalComponentManager::getInstanceWithoutCreating())
+        openMenu = mcm->getModalComponent (0);
 }
 
 void HeaderBar::updatePresetDisplay()
@@ -484,6 +660,7 @@ bool HeaderBar::soundDiffersFromPreset() const
 //======================================================================================================
 void HeaderBar::showPresetMenu()
 {
+    rescanPresets();   // other instances may have saved presets since (or files were copied into the folder)
     auto& pm = proc.getPresets();
     const int numFactory = pm.getNumFactoryPresets();
     const int current = pm.isDetached() ? -1 : pm.getCurrentIndex();
@@ -512,25 +689,21 @@ void HeaderBar::showPresetMenu()
     menu.addItem (kSavePreset, "Save preset...");
     menu.addItem (kOpenFolder, "Open preset folder");
 
-    juce::Component::SafePointer<HeaderBar> safe (this);
-    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (presetButton.get())
-                                                  .withMinimumWidth (presetButton->getWidth()),
-                        [safe] (int result)
-                        {
-                            if (safe == nullptr || result == 0) return;
-                            auto& presets = safe->proc.getPresets();
-                            if (result == kSavePreset)       safe->showSaveDialog();
-                            else if (result == kOpenFolder)
-                            {
-                                auto folder = PresetManager::getUserPresetFolder();
-                                if (folder.createDirectory()) folder.startAsProcess();
-                            }
-                            else if (result >= 1 && result <= presets.getNumPresets())
-                            {
-                                presets.load (result - 1);
-                                safe->updatePresetDisplay();
-                            }
-                        });
+    showMenu (menu, *presetButton, presetButton->getWidth(), [this] (int result)
+    {
+        auto& presets = proc.getPresets();
+        if (result == kSavePreset)       showSaveDialog();
+        else if (result == kOpenFolder)
+        {
+            auto folder = PresetManager::getUserPresetFolder();
+            if (folder.createDirectory()) folder.startAsProcess();
+        }
+        else if (result >= 1 && result <= presets.getNumPresets())
+        {
+            presets.load (result - 1);
+            updatePresetDisplay();
+        }
+    });
 }
 
 void HeaderBar::showMainMenu()
@@ -543,44 +716,59 @@ void HeaderBar::showMainMenu()
     menu.addSeparator();
     menu.addItem (kAbout, "About CHARM");
 
-    juce::Component::SafePointer<HeaderBar> safe (this);
-    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (menuButton.get()),
-                        [safe] (int result)
-                        {
-                            if (safe == nullptr || result == 0) return;
-                            if (result == kAbout) safe->showAbout();
-                            else if (result > kScaleBase && safe->onScaleChosen)
-                                safe->onScaleChosen ((float) (result - kScaleBase) / 100.0f);
-                        });
+    showMenu (menu, *menuButton, 0, [this] (int result)
+    {
+        if (result == kAbout) showAbout();
+        else if (result > kScaleBase && onScaleChosen)
+            onScaleChosen ((float) (result - kScaleBase) / 100.0f);
+    });
 }
 
 //======================================================================================================
-void HeaderBar::openDialog (std::unique_ptr<juce::AlertWindow> aw, std::function<void (int)> onResult)
+void HeaderBar::openDialog (const juce::String& title, const juce::String& message, std::vector<DialogButton> buttons,
+                            bool withTextField, const juce::String& initialText,
+                            std::function<void (int, const juce::String&)> onResult)
 {
-    dialog = std::move (aw);
-    dialog->setLookAndFeel (&getLookAndFeel());
-    dialog->setColour (juce::AlertWindow::backgroundColourId, Theme::bg1);
-
-    // Shown inside the editor (scaled with the UI) rather than as a separate desktop window.
-    if (auto* parent = getParentComponent())
+    if (dialog != nullptr)   // one at a time: a newer dialog replaces an open one (which then answers nothing)
     {
-        parent->addAndMakeVisible (*dialog);
-        dialog->setCentrePosition (parent->getLocalBounds().getCentre());
+        dialogResult = nullptr;
+        dialog.reset();
+    }
+    dialogResult = std::move (onResult);
+    dialog = std::make_unique<Dialog> (title, message, buttons, withTextField, initialText, [this] (int r) { closeDialog (r); });
+
+    // On the editor's design canvas (scaled with the UI, above everything on it), covering all of it
+    if (auto* canvas = getParentComponent())
+    {
+        canvas->addAndMakeVisible (*dialog);
+        dialog->setBounds (canvas->getLocalBounds());
     }
     else
     {
+        dialog->setSize (420, 260);
         dialog->addToDesktop (juce::ComponentPeer::windowHasDropShadow);
         dialog->setVisible (true);
     }
+    dialog->focusFirst();
+}
 
+void HeaderBar::closeDialog (int result)
+{
+    if (dialog == nullptr) return;
+    const auto text = dialog->getText();
+    auto callback = std::move (dialogResult);
+    dialogResult = nullptr;
+
+    // Called from one of the dialog's own buttons or key handlers: take it off screen now, delete it after that
+    // call has returned (deleting a component inside its child's click handler would pull it from under JUCE).
+    dialog->setVisible (false);
+    if (dialog->isOnDesktop()) dialog->removeFromDesktop();
+    else if (auto* parent = dialog->getParentComponent()) parent->removeChildComponent (dialog.get());
+    retired = std::move (dialog);
     juce::Component::SafePointer<HeaderBar> safe (this);
-    dialog->enterModalState (true, juce::ModalCallbackFunction::create ([safe, cb = std::move (onResult)] (int result)
-    {
-        if (safe == nullptr) return;
-        if (cb) cb (result);
-        // delete the window after the modal machinery is done with it
-        juce::MessageManager::callAsync ([safe] { if (safe != nullptr && safe->dialog != nullptr && ! safe->dialog->isCurrentlyModal()) safe->dialog.reset(); });
-    }), false);
+    juce::MessageManager::callAsync ([safe] { if (safe != nullptr) safe->retired.reset(); });
+
+    if (callback) callback (result, text);   // may open the next dialog (Replace?, an error)
 }
 
 void HeaderBar::showSaveDialog()
@@ -591,40 +779,23 @@ void HeaderBar::showSaveDialog()
     const auto suggestion = detached.on ? (detached.name.isNotEmpty() ? detached.name : juce::String ("My sound"))
                                         : (current.factory ? current.name + " (mine)" : current.name);
 
-    auto aw = std::make_unique<juce::AlertWindow> ("Save preset", "Name your sound. It will show up under User.",
-                                                   juce::MessageBoxIconType::NoIcon, nullptr);
-    aw->addTextEditor ("name", suggestion, {});
-    aw->addButton ("Save", 1, juce::KeyPress (juce::KeyPress::returnKey));
-    aw->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
-    auto* raw = aw.get();
-
     // only the user preset FILE this instance actually has selected may be overwritten without asking (names
     // inside files can repeat, so compare files)
     const juce::File loadedFile = (detached.on || current.factory) ? juce::File() : current.file;
-    openDialog (std::move (aw), [this, raw, loadedFile] (int result)
+    openDialog ("Save preset", "Name your sound. It will show up under User.", { { "Save", 1 }, { "Cancel", 0 } },
+                true, suggestion, [this, loadedFile] (int result, const juce::String& text)
     {
         if (result != 1) return;
-        const auto name = raw->getTextEditorContents ("name").trim();
+        const auto name = text.trim();
         if (name.isEmpty()) return;
-        juce::Component::SafePointer<HeaderBar> safe (this);
         const auto target = PresetManager::userPresetFileFor (name);
         if (target.existsAsFile() && target != loadedFile)
         {
-            // never overwrite another user preset silently (asked after this dialog has closed)
-            juce::MessageManager::callAsync ([safe, name]
-            {
-                if (safe != nullptr) safe->confirmOverwrite (name);
-            });
+            confirmOverwrite (name);   // never overwrite another user preset silently
             return;
         }
         savePreset (name);
     });
-
-    if (auto* ed = raw->getTextEditor ("name"))
-    {
-        ed->grabKeyboardFocus();
-        ed->selectAll();
-    }
 }
 
 void HeaderBar::savePreset (const juce::String& name)
@@ -632,24 +803,13 @@ void HeaderBar::savePreset (const juce::String& name)
     if (proc.getPresets().saveUser (name))
         updatePresetDisplay();
     else
-    {
-        juce::Component::SafePointer<HeaderBar> safe (this);   // (no init-capture: MSVC rejects it in nested lambdas)
-        juce::MessageManager::callAsync ([safe]
-        {
-            if (safe != nullptr)
-                safe->showMessage ("Could not save", "CHARM could not write the preset file. Check that the preset folder is writable.");
-        });
-    }
+        showMessage ("Could not save", "CHARM could not write the preset file. Check that the preset folder is writable.");
 }
 
 void HeaderBar::confirmOverwrite (const juce::String& name)
 {
-    auto aw = std::make_unique<juce::AlertWindow> ("Replace preset?",
-                                                   "A user preset called \"" + name + "\" already exists. Replace it with the current sound?",
-                                                   juce::MessageBoxIconType::NoIcon, nullptr);
-    aw->addButton ("Replace", 1, juce::KeyPress (juce::KeyPress::returnKey));
-    aw->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
-    openDialog (std::move (aw), [this, name] (int result)
+    openDialog ("Replace preset?", "A user preset called \"" + name + "\" already exists. Replace it with the current sound?",
+                { { "Replace", 1 }, { "Cancel", 0 } }, false, {}, [this, name] (int result, const juce::String&)
     {
         if (result == 1) savePreset (name);
     });
@@ -657,9 +817,7 @@ void HeaderBar::confirmOverwrite (const juce::String& name)
 
 void HeaderBar::showMessage (const juce::String& title, const juce::String& text)
 {
-    auto aw = std::make_unique<juce::AlertWindow> (title, text, juce::MessageBoxIconType::NoIcon, nullptr);
-    aw->addButton ("OK", 0, juce::KeyPress (juce::KeyPress::returnKey), juce::KeyPress (juce::KeyPress::escapeKey));
-    openDialog (std::move (aw), nullptr);
+    openDialog (title, text, { { "OK", 0 } }, false, {}, nullptr);
 }
 
 void HeaderBar::showAbout()

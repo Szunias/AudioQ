@@ -15,6 +15,8 @@
 
     Every control is bound to its parameter through a ParameterAttachment (gestures + undo via the
     APVTS undo manager). Knobs: drag (Shift / Ctrl / Cmd = fine), wheel, double-click = default.
+    Keyboard: Tab reaches every control (focus ring); knobs and tempo take arrows / Page Up / Down /
+    Home / End (Delete = default; Return types a tempo), THROW is held with Space or Return.
 */
 class ControlPanel : public juce::Component
 {

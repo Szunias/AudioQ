@@ -6,6 +6,8 @@
     Base look for stock JUCE widgets used by CHARM (popup menus, tooltips, text editors,
     plain buttons). Custom controls draw themselves; this keeps every stock surface on-brand.
     The accent colour is stored in the ColourIds below so widgets can follow the flavour.
+    (A PopupMenu window takes its look from the menu, not from its target component: menus
+    must be given this one with PopupMenu::setLookAndFeel, see HeaderBar::showMenu.)
 */
 class CharmLookAndFeel : public juce::LookAndFeel_V4
 {
@@ -46,6 +48,50 @@ public:
         g.drawRect (0, 0, width, height, 1);
     }
 
+    void drawPopupMenuSectionHeader (juce::Graphics& g, const juce::Rectangle<int>& area, const juce::String& sectionName) override
+    {
+        g.setFont (Theme::label());   // the panels' CAPS label style
+        g.setColour (findColour (juce::PopupMenu::headerTextColourId));
+        g.drawText (sectionName, area.withTrimmedLeft (14).withTrimmedRight (8).withTrimmedTop (3), juce::Justification::centredLeft, true);
+    }
+
+    void drawPopupMenuItem (juce::Graphics& g, const juce::Rectangle<int>& area, bool isSeparator, bool isActive,
+                            bool isHighlighted, bool isTicked, bool hasSubMenu, const juce::String& text,
+                            const juce::String& shortcutKeyText, const juce::Drawable* icon, const juce::Colour* textColour) override
+    {
+        if (isSeparator || hasSubMenu || icon != nullptr || shortcutKeyText.isNotEmpty())   // (not used by CHARM's menus)
+        {
+            LookAndFeel_V4::drawPopupMenuItem (g, area, isSeparator, isActive, isHighlighted, isTicked, hasSubMenu, text,
+                                               shortcutKeyText, icon, textColour);
+            return;
+        }
+        const auto r = area.toFloat().reduced (4.0f, 1.0f);
+        const bool hot = isHighlighted && isActive;
+        if (hot)
+        {
+            g.setColour (findColour (juce::PopupMenu::highlightedBackgroundColourId));
+            g.fillRoundedRectangle (r, 5.0f);
+        }
+        const auto ink = hot ? findColour (juce::PopupMenu::highlightedTextColourId)
+                             : (textColour != nullptr ? *textColour : findColour (juce::PopupMenu::textColourId)).withMultipliedAlpha (isActive ? 1.0f : 0.5f);
+        g.setColour (ink);
+        if (isTicked)   // the current choice: a small lit dot (the LED of the pills and chips), not a tick glyph
+            g.fillEllipse (juce::Rectangle<float> (5.0f, 5.0f).withCentre ({ r.getX() + 10.0f, r.getCentreY() }));
+        g.setFont (getPopupMenuFont());
+        g.drawText (text, r.withTrimmedLeft (21.0f).withTrimmedRight (8.0f), juce::Justification::centredLeft, true);
+    }
+
+    /** One layout sizes the tooltip box and draws its text. (drawFittedText inside a box sized by a balanced
+        TextLayout put some tips on one squashed line in a two-line box.) */
+    static juce::TextLayout tooltipLayout (const juce::String& tipText)
+    {
+        juce::AttributedString s;
+        s.append (tipText, Theme::font (12.5f), Theme::text);
+        juce::TextLayout tl;
+        tl.createLayoutWithBalancedLineLengths (s, 260.0f);
+        return tl;
+    }
+
     void drawTooltip (juce::Graphics& g, const juce::String& textToShow, int width, int height) override
     {
         const auto r = juce::Rectangle<float> (0, 0, (float) width, (float) height);
@@ -53,18 +99,13 @@ public:
         g.fillRoundedRectangle (r, 6.0f);
         g.setColour (Theme::line);
         g.drawRoundedRectangle (r.reduced (0.5f), 6.0f, 1.0f);
-        g.setColour (Theme::text);
-        g.setFont (Theme::font (12.5f));
-        g.drawFittedText (textToShow, juce::Rectangle<int> (width, height).reduced (10, 6), juce::Justification::centredLeft, 6);
+        tooltipLayout (textToShow).draw (g, r.reduced (11.0f, 7.0f));
     }
 
     juce::Rectangle<int> getTooltipBounds (const juce::String& tipText, juce::Point<int> screenPos, juce::Rectangle<int> parentArea) override
     {
-        juce::AttributedString s;
-        s.append (tipText, Theme::font (12.5f));
-        juce::TextLayout tl;
-        tl.createLayoutWithBalancedLineLengths (s, 260.0f);
-        const int w = (int) tl.getWidth() + 22, h = (int) tl.getHeight() + 14;
+        const auto tl = tooltipLayout (tipText);
+        const int w = (int) std::ceil (tl.getWidth()) + 22, h = (int) std::ceil (tl.getHeight()) + 14;
         return juce::Rectangle<int> (screenPos.x > parentArea.getCentreX() ? screenPos.x - (w + 12) : screenPos.x + 24,
                                      screenPos.y > parentArea.getCentreY() ? screenPos.y - (h + 6) : screenPos.y + 6, w, h)
             .constrainedWithin (parentArea);

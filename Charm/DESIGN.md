@@ -108,7 +108,8 @@ void process (float* wetL, float* wetR, const float* dryL, const float* dryR, in
 6-band Linkwitz-Riley (LR4) split of the wet bus at 150, 400, 1k, 2.5k, 6k Hz; per-band envelopes of
 wet and dry (same crossover on the dry reference); wet band gain reduced where the dry band dominates
 (up to ~-12 dB at amount 1), fast attack (~5 ms), musical release. Zero latency. With amount 0 and
-envelope 0 the bands must sum back flat (magnitude within ±0.1 dB, allpass phase is fine).
+envelope 0 the bands must sum back flat (magnitude within ±0.1 dB, allpass phase is fine). Crossovers (and
+their compensating allpasses, alike) are clamped to 0.45 fs, so 8 and 11.025 kHz stay stable and flat.
 
 ### 6. `Analyzer.h` — class `Analyzer` (the Listen assistant) and `Loudness.h` — classes `LoudnessMeter`, `AutoGain`
 Analyzer: `push (const float* mono, int n)` on the audio thread (wait-free ring, decimated to ~12 kHz),
@@ -142,12 +143,15 @@ Engine rules (each one is covered by a regression test in `CharmTests` P16):
   of the dry sample (knee at max(-1 dBFS, |dry|)), so MAGIC 0 is an identity at any level, including hot
   float signals above 0 dBFS.
 - **Fixed-time smoothing.** Every engine gain, width and send moves over 20 ms (or the block, if longer),
-  whatever the host buffer size. Tone glides (τ = 20 ms, shelf coefficients every 16 samples).
+  whatever the host buffer size. Tone glides (τ = 20 ms, shelf coefficients every 16 samples). The first block
+  after prepare / reset starts the Output trim, auto gain and dry width at their targets (no glide from unity).
+- **Finite output.** The output stage maps a non-finite sample to 0 (last line of defence downstream).
 - **Echo folding.** Beat-synced echoes longer than 2 s fold down by octaves, both sides by the same factor
   (the L/R rhythm is kept), with hysteresis (unfold below 1.8 s).
 - **THROW.** The send is pushed while held; the return and extra feedback stay open so the phrase rings out,
   and new input is normalised by that open return, so the next phrase is not thrown too. Free-time flavours
-  (Wide's Haas line) throw into the Space instead, with a longer decay while it rings.
+  (Wide's Haas line) throw into the Space instead, with a longer decay while it rings. It is momentary:
+  session state stores it released (as presets do).
 - **Variation is a seed.** It is quantised to the displayed index (#1..#999): one number is one sound.
 - **Untrusted values.** Session state, presets and automation are sanitised (NaN/inf replaced, ranges
   clamped) before they reach the DSP.
@@ -155,4 +159,7 @@ Engine rules (each one is covered by a regression test in `CharmTests` P16):
   ~6 MB at 192 kHz) is zeroed in bounded slices over the following bypassed blocks. Host `reset()` clears
   all tails.
 - **Undo** records the user's own edits only (UI gestures, Listen, Surprise, preset loads), never host
-  automation, THROW or bypass.
+  automation, THROW or bypass. A restored session clears it (posted to the message thread when the host
+  restores on another thread).
+- **Listen** adopts the tempo it detected only when the host delivered none in the last block (no playhead,
+  no BPM, Sync off, standalone); a Cancel (or a new Listen) during an analysis drops that analysis' result.

@@ -1,4 +1,6 @@
 #include "Presets.h"
+#include "PluginProcessor.h"
+#include "UndoStep.h"
 
 namespace
 {
@@ -26,10 +28,33 @@ namespace
         { "Hat out of Snare (Acoustic, partial)", -12.0f, 0.30f, -12.0f, 0, 8.0f,  0.55f,  20.0f, 2, 1, 1, -3.0f, 2000.0f, 20000.0f, "Acoustic cross-bleed: expect partial reduction." },
         { "Analyze Only (Path Meter)",             0.0f, 0.00f, -20.0f, 0, 8.0f,  0.50f, 120.0f, 3, 0, 0,  0.0f,   20.0f, 20000.0f, "Output = input. Shows path, delay, polarity and RT60." },
     };
+
+    // Not part of a sound: Bypass, and Ref offset, a measured calibration of this session's routing.
+    // A preset neither stores nor moves them (moving Ref offset would erase the learned path).
+    bool isSessionOnly (const juce::String& id) { return id == ids::bypass || id == ids::refOffset; }
+
+    juce::File& userFolderOverride()
+    {
+        static juce::File folder;   // message thread only (tests)
+        return folder;
+    }
+
+    juce::String sanitisedName (const juce::String& raw) { return raw.trim().replaceCharacters ("/\\:*?\"<>|", "_________"); }
+
+    // macOS and Windows file systems ignore case: "bravo" and "Bravo" are one file there
+    bool sameFile (const juce::File& a, const juce::File& b)
+    {
+        return a != juce::File() && b != juce::File()
+            && a.getParentDirectory() == b.getParentDirectory() && a.getFileName().equalsIgnoreCase (b.getFileName());
+    }
 }
 
 PresetManager::PresetManager (juce::AudioProcessorValueTreeState& state) : apvts (state)
 {
+    for (auto* p : apvts.processor.getParameters())
+        if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*> (p))
+            params.push_back (ranged);
+
     addFactoryPresets();
     rescanUserPresets();
 }
@@ -55,12 +80,29 @@ void PresetManager::addFactoryPresets()
 
 juce::File PresetManager::getUserPresetFolder()
 {
+    if (userFolderOverride() != juce::File())
+        return userFolderOverride();
+
     return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
                .getChildFile ("Szunio").getChildFile ("GOBO").getChildFile ("Presets");
 }
 
+juce::File PresetManager::getUserPresetFile (const juce::String& name)
+{
+    const auto clean = sanitisedName (name);
+    return clean.isEmpty() ? juce::File() : getUserPresetFolder().getChildFile (clean + ".goboPreset");
+}
+
+void PresetManager::setUserPresetFolderForTesting (const juce::File& folder)
+{
+    userFolderOverride() = folder;
+}
+
 void PresetManager::rescanUserPresets()
 {
+    // The list is rebuilt (and re-sorted), so the current preset is found again by identity
+    const auto selected = getSelection();
+
     presets.resize ((size_t) numFactory);
     const auto folder = getUserPresetFolder();
     if (folder.isDirectory())
@@ -81,7 +123,7 @@ void PresetManager::rescanUserPresets()
             presets.push_back (std::move (p));
         }
     }
-    current = juce::jlimit (-1, (int) presets.size() - 1, current);
+    current = indexOf (selected);
     if (onChange) onChange();
 }
 
@@ -92,37 +134,137 @@ juce::String PresetManager::getCurrentName() const
     return presets[(size_t) juce::jlimit (0, (int) presets.size() - 1, current)].name;
 }
 
+//==============================================================================
+PresetManager::Selection PresetManager::getSelection() const
+{
+    if (current < 0 || current >= (int) presets.size())
+        return {};
+    const auto& p = presets[(size_t) current];
+    return { p.name, p.factory, p.file };
+}
+
+int PresetManager::indexOf (const Selection& s) const
+{
+    if (s.name.isEmpty())
+        return -1;
+
+    if (s.factory)
+    {
+        for (int i = 0; i < numFactory; ++i)
+            if (presets[(size_t) i].name == s.name)
+                return i;
+        return -1;
+    }
+
+    // A user preset: by its file while this instance knows it (two files may carry the same name),
+    // by name when it comes from a session
+    for (int i = numFactory; i < (int) presets.size(); ++i)
+        if (s.file != juce::File() ? sameFile (presets[(size_t) i].file, s.file) : presets[(size_t) i].name == s.name)
+            return i;
+    return -1;
+}
+
+void PresetManager::setSelection (const Selection& selection)
+{
+    current = indexOf (selection);
+    if (onChange) onChange();
+}
+
+void PresetManager::writeSelection (juce::XmlElement& xml, const Selection& s)
+{
+    xml.setAttribute ("presetName", s.name);
+    xml.setAttribute ("presetFactory", s.factory);
+}
+
+PresetManager::Selection PresetManager::readSelection (const juce::XmlElement& xml) const
+{
+    Selection s;
+    if (xml.hasAttribute ("presetName"))
+    {
+        s.name = xml.getStringAttribute ("presetName");
+        s.factory = xml.getBoolAttribute ("presetFactory", true);
+    }
+    else
+    {
+        // Sessions saved before identities stored a position in [factory..., user presets sorted by file].
+        // The factory part is fixed; a position among user presets may name a different preset by now.
+        const int legacy = xml.getIntAttribute ("preset", -1);
+        if (legacy >= 0 && legacy < numFactory)
+            s.name = presets[(size_t) legacy].name;
+    }
+    return s;
+}
+
+//==============================================================================
+float PresetManager::targetFor (const Preset& preset, const juce::RangedAudioParameter& param) const
+{
+    // Everything a preset does not list sits at its default
+    for (const auto& [id, value] : preset.values)
+        if (id == param.getParameterID())
+            return param.convertTo0to1 (value);
+    return param.getDefaultValue();
+}
+
+bool PresetManager::isCurrentModified() const
+{
+    if (presets.empty())
+        return false;
+
+    static const Preset defaults;   // "Default": no preset chosen, every parameter compared with its default
+    const auto& preset = current < 0 ? defaults : presets[(size_t) juce::jlimit (0, (int) presets.size() - 1, current)];
+    for (auto* param : params)
+    {
+        const auto& id = param->getParameterID();
+        // Adapt mode is not compared: Learn locks into Hold on its own, and a Hold preset starts in
+        // Track when there is no learned path
+        if (isSessionOnly (id) || id == ids::adaptMode)
+            continue;
+
+        const float target = targetFor (preset, *param), value = param->getValue();
+        // Lookahead: the preset sets a minimum (load() never shortens a measured alignment)
+        if (id == ids::lookahead ? value < target - 1.0e-3f : std::abs (value - target) > 1.0e-3f)
+            return true;
+    }
+    return false;
+}
+
 void PresetManager::load (int index)
 {
     if (presets.empty()) return;
     index = juce::jlimit (0, (int) presets.size() - 1, index);
     const auto& p = presets[(size_t) index];
 
-    if (auto* um = apvts.undoManager)
-        um->beginNewTransaction ("Load preset " + p.name);
+    // Hold freezes this session's learned path. With none (a new song, a fresh instance) it would freeze
+    // an empty path and remove nothing until someone noticed, so such a preset starts in Track.
+    const bool canHold = hasLearnedPath != nullptr && hasLearnedPath();
 
-    // Everything not listed goes back to its default
-    for (auto* param : apvts.processor.getParameters())
+    performAsUndoStep (apvts, "Load preset " + p.name, [&]
     {
-        auto* ranged = dynamic_cast<juce::RangedAudioParameter*> (param);
-        // REF_OFFSET is a measured calibration of this session's routing, not part of a sound:
-        // a preset must not move (and so erase) the learned path.
-        if (ranged == nullptr || ranged->getParameterID() == "BYPASS" || ranged->getParameterID() == "REF_OFFSET")
-            continue;
+        for (auto* param : params)
+        {
+            const auto& id = param->getParameterID();
+            if (isSessionOnly (id))
+                continue;
 
-        float target = ranged->getDefaultValue();
-        for (const auto& [id, value] : p.values)
-            if (id == ranged->getParameterID())
-                target = ranged->convertTo0to1 (value);
+            float target = targetFor (p, *param);
+            if (id == ids::lookahead)
+            {
+                // Apply offset puts a measured alignment here when the bleed arrives before the reference.
+                // A preset may lengthen the lookahead but never shorten it: the direct path would start
+                // before the model window and cancellation would collapse.
+                target = juce::jmax (target, param->getValue());
+            }
+            else if (id == ids::adaptMode && ! canHold
+                     && juce::roundToInt (param->convertFrom0to1 (target)) == GoboParams::hold)
+            {
+                target = param->convertTo0to1 ((float) GoboParams::track);
+            }
 
-        ranged->beginChangeGesture();
-        ranged->setValueNotifyingHost (target);
-        ranged->endChangeGesture();
-    }
-
-    // APVTS writes parameter changes into its (undoable) tree from a timer; flush now so the
-    // whole preset load lands in the transaction opened above and undoes as one step.
-    juce::ignoreUnused (apvts.copyState());
+            param->beginChangeGesture();
+            param->setValueNotifyingHost (target);
+            param->endChangeGesture();
+        }
+    });
 
     current = index;
     if (onChange) onChange();
@@ -133,36 +275,62 @@ void PresetManager::previous() { load (current < 0 ? (int) presets.size() - 1 : 
 
 bool PresetManager::saveUser (const juce::String& rawName)
 {
-    const auto name = rawName.trim().replaceCharacters ("/\\:*?\"<>|", "_________");
-    if (name.isEmpty()) return false;
+    const auto name = sanitisedName (rawName);
+    const auto file = getUserPresetFile (name);
+    if (name.isEmpty() || file == juce::File()) return false;
 
     juce::XmlElement xml ("GOBO_PRESET");
     xml.setAttribute ("name", name);
-    for (auto* param : apvts.processor.getParameters())
-        if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*> (param))
-            if (ranged->getParameterID() != "BYPASS" && ranged->getParameterID() != "REF_OFFSET")
-            {
-                auto* e = xml.createNewChildElement ("PARAM");
-                e->setAttribute ("id", ranged->getParameterID());
-                e->setAttribute ("value", ranged->convertFrom0to1 (ranged->getValue()));
-            }
+    for (auto* param : params)
+    {
+        const auto& id = param->getParameterID();
+        if (isSessionOnly (id))
+            continue;
 
-    const auto folder = getUserPresetFolder();
-    if (! folder.createDirectory()) return false;
-    const auto file = folder.getChildFile (name + ".goboPreset");
+        float value = param->convertFrom0to1 (param->getValue());
+        // Hold acts on this session's learned path, it is not part of a sound: a preset saved after Learn
+        // locked would freeze an empty path in the next session. (A preset that should learn stores Learn.)
+        if (id == ids::adaptMode && juce::roundToInt (value) == GoboParams::hold)
+            value = (float) GoboParams::track;
+
+        auto* e = xml.createNewChildElement ("PARAM");
+        e->setAttribute ("id", id);
+        e->setAttribute ("value", value);
+    }
+
+    if (! getUserPresetFolder().createDirectory()) return false;
     if (! xml.writeTo (file)) return false;
 
     rescanUserPresets();
     for (int i = numFactory; i < (int) presets.size(); ++i)
-        if (presets[(size_t) i].name == name) current = i;
+        if (sameFile (presets[(size_t) i].file, file))
+            current = i;
     if (onChange) onChange();
     return true;
+}
+
+juce::String PresetManager::getPresetReplacedBySaving (const juce::String& name) const
+{
+    const auto target = getUserPresetFile (name);
+    if (target == juce::File())
+        return {};
+
+    // Re-saving the preset that is loaded updates it; any other file of that name is somebody's preset
+    if (current >= numFactory && current < (int) presets.size() && sameFile (presets[(size_t) current].file, target))
+        return {};
+
+    for (int i = numFactory; i < (int) presets.size(); ++i)
+        if (sameFile (presets[(size_t) i].file, target))
+            return presets[(size_t) i].name;
+
+    // Saved by another instance after this list was read
+    return target.existsAsFile() ? target.getFileNameWithoutExtension() : juce::String();
 }
 
 bool PresetManager::deleteUser (int index)
 {
     if (index < numFactory || index >= (int) presets.size()) return false;
     const bool ok = presets[(size_t) index].file.deleteFile();
-    rescanUserPresets();
+    rescanUserPresets();   // a deleted current preset leaves "Default" selected, not its neighbour
     return ok;
 }

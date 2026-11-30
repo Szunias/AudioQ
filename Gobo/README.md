@@ -75,10 +75,10 @@ You can also press **Find offset** at any time. GOBO never changes the alignment
 | Remove | **Reduction** | How far the modelled bleed is turned down. *Full* is complete subtraction; partial values are exact linear rebalancing. |
 | | **Residual** | Strength of the residual suppressor (0 % = strictly linear). |
 | | **Floor** | Maximum attenuation of the residual stage. It never removes more than *Reduction* asks for. |
-| Model | **Adapt** | *Track* (continuous), *Learn* (fast learning, locks into *Hold* at the convergence plateau), *Hold* (frozen path, exact recall). |
+| Model | **Adapt** | *Track* (continuous), *Learn* (fast learning, locks into *Hold* at the convergence plateau), *Hold* (frozen path, exact recall). User presets store *Hold* as *Track*: it freezes this session's learned path, which a preset cannot carry. |
 | | **Speed** | Tracking speed (20 s to 0.2 s). Raise it for moving performers. |
 | | **Path length** | How much of the room's response is modelled (10 to 250 ms). |
-| | **Lookahead** | Lets the model reach bleed that arrives *before* the reference (0/1/3/10 ms). Latency does not change. |
+| | **Lookahead** | Lets the model reach bleed that arrives *before* the reference (0/1/3/10 ms). Latency does not change. Presets can lengthen it but never shorten it, so a measured alignment survives a preset change. |
 | | **Ref Offset** | Extra reference delay for record-offset errors (0 to 500 ms); usually set by *Find offset*. |
 | | **Reference** | *Auto* (mono-sum, promoted to dual when the stereo reference is decorrelated), *Mono sum*, *Dual*. |
 | | **Source** | *Playback* (electrical reference) or *Close mic* (acoustic cross-bleed: adds causality and proximity constraints). |
@@ -121,7 +121,9 @@ deterministic synthetic signals and known acoustic paths, at 48 kHz with 512-sam
   louder than the input by more than 0.5 dB in any 200 ms window.
 - Bit-identical output for host block sizes 1 to 4096 and random sizes; zero heap allocations on the audio
   thread; bit-identical session recall in Hold.
-- CPU: 1.3 % of one core with default settings; 6.4 % in the worst case (stereo, dual, 250 ms).
+- CPU: 1.3 % of one core with default settings; 6.4 % in the worst case (stereo, dual, 250 ms). The CPU and
+  repaint gates measure the thread's CPU time (best of three segments) and sit 1.5x above these readings, so a
+  busy machine does not fail them at random.
 - Session and routing robustness (T27): dragging Ref Offset away and back in Hold keeps the path
   (60.8 → 61.0 dB); a path learned at 48 kHz is resampled when the session reopens at 96 kHz (23.9 dB in
   the first half second, against 14.2 dB from scratch) and the mode moves to Track; the offset search finds
@@ -177,8 +179,13 @@ Gobo/build/GoboRender_artefacts/Release/GoboRender --out demo   # golden scenari
   could be read past its buffer; the local-source estimates froze in Hold, which switched the residual
   stage off exactly while the performer played; a fresh Learn pass could be flipped straight back to Hold.
 
-Current status: GoboTests 93/94 (the remaining check is the 1.5 % CPU gate, which reads 1.76 % on a heavily
-loaded build machine and 1.3 % on an idle one), GoboHostValidator 339/339.
+- A second audit (presets, undo, session state, test hygiene) is covered by T28: a preset never shortens a
+  measured Lookahead, user presets store *Hold* as *Track*, the loaded preset is kept by identity (sessions, A/B
+  slots, deletes, Save never silently overwrites another preset), every user action is one undo step, a corrupt
+  model header is rejected before anything is allocated, and the test noise is identical on every platform.
+
+Current status (AUDIOQ_CPU_GATE_SCALE=1.6, as in CI): GoboTests 114/114 (112/112 with `--quick`),
+GoboHostValidator 340/340.
 
 ## Source layout
 

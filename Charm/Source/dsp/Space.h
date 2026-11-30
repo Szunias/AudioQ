@@ -204,6 +204,7 @@ public:
         static float hann (double p) noexcept
         {
             const float q = (float) (p * (1.0 - p));
+            if (q < 1.0e-9f) return 0.0f;   // (s^2 would underflow into a denormal just after a grain wraps)
             const float s = 16.0f * q / (5.0f - 4.0f * q);
             return s * s;
         }
@@ -380,6 +381,10 @@ private:
     /** Cheaper sanitize for recursive states fed by already-sanitised input: flushes |v| < 1e-25 (denormal
         guard) and NaN (comparison is false) to 0 with a branch-free compare. */
     static float flush (float v) noexcept { return std::abs (v) > 1.0e-25f ? v : 0.0f; }
+    /** Coarser flush (|v| < 1e-15, i.e. -300 dBFS) for the shimmer path. A fading tail reaches it at 1e-20 ..
+        1e-27, and the grain windows, the interpolators and the limiter's tanh multiply such values by small
+        weights or by themselves: products below FLT_MIN (denormals, ~100x slower on x86) on every sample. */
+    static float flushTiny (float v) noexcept { return std::abs (v) > 1.0e-15f ? v : 0.0f; }
 
     static float safe (float v, float lo, float hi, float def) noexcept
     {
@@ -648,7 +653,7 @@ private:
             wr *= og;
 
             // ---- shimmer: pitch-shift the wet output and feed it back into the tank input
-            const float sl = shLpL.process (wl), sr2 = shLpR.process (wr);
+            const float sl = flushTiny (shLpL.process (wl)), sr2 = flushTiny (shLpR.process (wr));
             if (shimOn)
             {
                 ratioCur += ratioInc;
@@ -664,8 +669,8 @@ private:
                 const float over = outEnv * (1.0f / kShimmerCeiling) - 1.0f;
                 if (over > 0.0f) guard = std::max (0.0f, guard - guard * std::min (1.0f, over * guardDown));
                 else             guard += (1.0f - guard) * guardUp;
-                const float zl = shHpL.process (shiftL.process (sl, ratioCur)) * (shgCur * guard);
-                const float zr = shHpR.process (shiftR.process (sr2, ratioCur)) * (shgCur * guard);
+                const float zl = flushTiny (shHpL.process (shiftL.process (sl, ratioCur)) * (shgCur * guard));
+                const float zr = flushTiny (shHpR.process (shiftR.process (sr2, ratioCur)) * (shgCur * guard));
                 // Soft limiter on the return: peak envelope (2 ms attack, 300 ms release) holds the return
                 // under kShimmerThreshold, a tanh-shaped clip catches attack overshoots.
                 const float pk = std::max (std::abs (zl), std::abs (zr));

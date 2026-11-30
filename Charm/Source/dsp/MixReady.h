@@ -23,6 +23,10 @@
 //      L -> AP2.5k -> AP6k -> split 400 -> LL, LH;   LL -> split 150 -> b0, b1;   b2 = AP150 (LH)
 //      H -> AP150  -> AP400 -> split 2.5k -> HL, HH;  b3 = AP6k (HL);              HH -> split 6k -> b4, b5
 //   => b0 + .. + b5 = AP150 AP400 AP1k AP2.5k AP6k (x): |H| = 1 exactly; 16 SVFs per lane in total.
+// Low sample rates: every crossover (and the allpass that compensates it, which goes through the same
+// Svf4::set) is clamped to 0.45 fs, so at 8 / 11.025 kHz the 6 kHz split sits at 3.6 / 4.96 kHz instead of
+// at or above Nyquist (where tan() turns negative and the SVFs diverge). The split and its allpasses always
+// share one fc, so the LR4 identity, and with it the flat allpass sum, holds at every rate.
 // The four lanes (wetL, wetR, dryL, dryR) run through identical filters in lock step as one 4-wide
 // vector (GCC/Clang vector extensions -> SSE/NEON; a plain struct fallback elsewhere), so the dry
 // reference analysis costs nothing extra over the stereo wet split.
@@ -192,7 +196,10 @@ private:
 
         void set (float hz, float sampleRate) noexcept
         {
-            const double g = std::tan (3.14159265358979323846 * (double) hz / (double) sampleRate);
+            // below Nyquist with margin (see the header): a split and its compensating allpasses both pass
+            // through here with the same hz, so they stay matched when the clamp engages
+            const double fc = std::min ((double) hz, 0.45 * (double) sampleRate);
+            const double g = std::tan (3.14159265358979323846 * fc / (double) sampleRate);
             const double k = 1.41421356237309505;
             const double d1 = 1.0 / (1.0 + g * (g + k));
             a1 = mixready_detail::splat ((float) d1);

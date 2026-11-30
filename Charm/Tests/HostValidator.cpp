@@ -347,8 +347,10 @@ int main (int argc, char** argv)
         {
             subject->setRateAndBufferSizeDetails (48000.0, 512);
             subject->prepareToPlay (48000.0, 512);
+            // (THROW is a momentary performance control: a session restores it released, so it is not part of
+            // the state a restored instance has to reproduce)
             for (auto* p : params)
-                if (p != subject->getBypassParameter())
+                if (p != subject->getBypassParameter() && p->getName (32) != "Throw")
                     p->setValueNotifyingHost (r.nextFloat());
             juce::AudioBuffer<float> io (totalChannels (*subject), 512);
             juce::MidiBuffer midi;
@@ -414,8 +416,8 @@ int main (int argc, char** argv)
                 for (int i = 0; i < a.getNumSamples(); ++i)
                 {
                     const double d = std::abs (a.getSample (ch, i) - b.getSample (ch, i));
-                    if (d > 1.0e-6 && (firstDiff < 0 || i < firstDiff)) firstDiff = i;
-                    maxDiff = juce::jmax (maxDiff, d);
+                    if (! (d <= 1.0e-6) && (firstDiff < 0 || i < firstDiff)) firstDiff = i;
+                    maxDiff = std::isfinite (d) ? juce::jmax (maxDiff, d) : HUGE_VAL;   // (jmax keeps maxDiff over a NaN)
                 }
             std::printf ("  restored instance max sample difference %.3g\n", maxDiff);
             if (maxDiff >= 1.0e-6)
@@ -454,7 +456,10 @@ int main (int argc, char** argv)
             double maxDiff = 0.0;
             for (int ch = 0; ch < ra.getNumChannels(); ++ch)
                 for (int i = 0; i < ra.getNumSamples(); ++i)
-                    maxDiff = juce::jmax (maxDiff, (double) std::abs (ra.getSample (ch, i) - rb.getSample (ch, i)));
+                {
+                    const double d = std::abs ((double) ra.getSample (ch, i) - (double) rb.getSample (ch, i));
+                    maxDiff = std::isfinite (d) ? juce::jmax (maxDiff, d) : HUGE_VAL;   // (jmax keeps maxDiff over a NaN)
+                }
             std::printf ("  fresh-instance render max difference %.3g\n", maxDiff);
             expect (maxDiff < 1.0e-6, "two fresh instances render identically");
             a->reset();

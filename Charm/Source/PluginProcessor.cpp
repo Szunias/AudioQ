@@ -49,6 +49,15 @@ namespace
             }
     }
 
+    /** THROW is a momentary performance control: a session saved (or autosaved) while it is held must not reopen
+        with every phrase thrown, so the state never carries it pressed (presets skip it for the same reason). */
+    void releaseThrow (juce::XmlElement& xml)
+    {
+        for (auto* e : xml.getChildWithTagNameIterator ("PARAM"))
+            if (e->getStringAttribute ("id") == ParamIDs::throwFx)
+                e->setAttribute ("value", 0.0);
+    }
+
     juce::String describeResult (const charm::Analyzer::Report& r, const charm::Analyzer::Suggestion& s)
     {
         juce::String msg;
@@ -73,6 +82,7 @@ public:
             wait (owner.listenState.load() == ListenState::listening ? 250 : -1);   // sleep until Listen is pressed
             if (threadShouldExit()) return;
             if (owner.listenState.load() != ListenState::listening) continue;
+            const uint32_t request = owner.listenRequest.load();   // the press this attempt answers
 
             // 1) Try the history first: if the last seconds already held music, answer at once.
             // 2) Otherwise wait for fresh audio and retry every 250 ms.
@@ -91,26 +101,17 @@ public:
             {
                 const auto s = charm::Analyzer::suggest (r);
                 const auto msg = describeResult (r, s);   // built here: published together with the report
-                {
-                    const juce::SpinLock::ScopedLockType sl (owner.resultLock);
-                    owner.lastReport = r;
-                    owner.pendingSuggestion = s;
-                    owner.suggestionPending = true;
-                    owner.listenMessage = msg;
-                }
-                owner.listenProgress.store (1.0f);
-                owner.listenState.store (ListenState::done);
-                owner.triggerAsyncUpdate();
+                // The analysis can take a while (a loaded machine preempts this low-priority thread): if the user
+                // cancelled (or pressed Listen again) meanwhile, this result answers nothing and is dropped.
+                if (publish (request, ListenState::done, msg, &r, &s))
+                    owner.triggerAsyncUpdate();
                 attemptsOnHistory = 0;
             }
             else if (have >= needed * 2.0)
             {
-                {
-                    const juce::SpinLock::ScopedLockType sl (owner.resultLock);
-                    owner.listenMessage = "I could not hear anything yet. Play the part you want to treat, then press Listen again.";
-                }
-                owner.listenState.store (ListenState::failed);
-                owner.triggerAsyncUpdate();
+                if (publish (request, ListenState::failed,
+                             "I could not hear anything yet. Play the part you want to treat, then press Listen again.", nullptr, nullptr))
+                    owner.triggerAsyncUpdate();
                 attemptsOnHistory = 0;
             }
         }
@@ -119,6 +120,27 @@ public:
     void resetAttempts() noexcept { attemptsOnHistory = 0; }
 
 private:
+    /** Publishes an outcome only if `request` is still the current, listening one (atomically with the state
+        change, under resultLock, so a Cancel cannot slip in between the check and the publish). */
+    bool publish (uint32_t request, ListenState outcome, const juce::String& msg,
+                  const charm::Analyzer::Report* r, const charm::Analyzer::Suggestion* s)
+    {
+        const juce::SpinLock::ScopedLockType sl (owner.resultLock);
+        if (owner.listenRequest.load() != request || owner.listenState.load() != ListenState::listening)
+            return false;
+        if (r != nullptr && s != nullptr)
+        {
+            owner.lastReport = *r;
+            owner.pendingSuggestion = *s;
+            owner.suggestionPending = true;
+            owner.pendingRequest = request;
+            owner.listenProgress.store (1.0f);
+        }
+        owner.listenMessage = msg;
+        owner.listenState.store (outcome);
+        return true;
+    }
+
     CharmAudioProcessor& owner;
     int attemptsOnHistory = 0;
 };
@@ -276,6 +298,7 @@ void CharmAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
                 s.playing = pos->getIsPlaying();
                 if (auto ppq = pos->getPpqPosition()) s.ppq = *ppq; else s.playing = false;
             }
+    hostTempoSeen.store (s.hostTempo, std::memory_order_relaxed);
 
     s.flavour   = juce::jlimit (0, (int) charm::numFlavours - 1, (int) std::lround (pFlavour->load()));
     s.magic     = pMagic->load();
@@ -357,14 +380,22 @@ void CharmAudioProcessor::startListening()
     samplesSinceListen.store (0.0);
     listenProgress.store (0.0f);
     listenThread->resetAttempts();
-    listenState.store (ListenState::listening);
+    {
+        const juce::SpinLock::ScopedLockType sl (resultLock);
+        ++listenRequest;                        // an analysis still running for an earlier press is dropped
+        listenState.store (ListenState::listening);
+    }
     listenThread->notify();
 }
 
 void CharmAudioProcessor::cancelListening()
 {
+    const juce::SpinLock::ScopedLockType sl (resultLock);
     if (listenState.load() == ListenState::listening)
+    {
+        ++listenRequest;                        // an analysis in flight must not publish when it returns
         listenState.store (ListenState::idle);
+    }
 }
 
 juce::String CharmAudioProcessor::getListenMessage() const
@@ -381,12 +412,16 @@ charm::Analyzer::Report CharmAudioProcessor::getLastReport() const
 
 void CharmAudioProcessor::handleAsyncUpdate()
 {
+    if (clearUndoPending.exchange (false)) undoManager.clearUndoHistory();   // a session restored off this thread
+
     charm::Analyzer::Report r {};
     charm::Analyzer::Suggestion s {};
     bool apply = false;
     {
         const juce::SpinLock::ScopedLockType sl (resultLock);
-        if (suggestionPending) { r = lastReport; s = pendingSuggestion; apply = true; suggestionPending = false; }
+        // (a Listen pressed again since this result was published supersedes it)
+        if (suggestionPending && pendingRequest == listenRequest.load()) { r = lastReport; s = pendingSuggestion; apply = true; }
+        suggestionPending = false;
     }
     if (apply) applySuggestion (r, s);
 }
@@ -410,8 +445,10 @@ void CharmAudioProcessor::applySuggestion (const charm::Analyzer::Report& r, con
     setParam (ParamIDs::duck, s.duck);
     setParam (ParamIDs::variation, 0.0f);
 
-    // Without a host tempo (standalone, or tempo sync off) adopt the detected tempo when it is reliable
-    const bool hostTempoInUse = pSync->load() > 0.5f && wrapperType != wrapperType_Standalone;
+    // Without a host tempo adopt the detected tempo when it is reliable. "No host tempo" is what the audio thread
+    // saw (standalone, SYNC off, no playhead, or a host that sends no BPM: video editors, some VST3 hosts without
+    // kTempoValid), not just the SYNC switch: with SYNC on and no host clock the echoes run at the manual BPM.
+    const bool hostTempoInUse = pSync->load() > 0.5f && hostTempoSeen.load (std::memory_order_relaxed);
     if (! hostTempoInUse && r.bpmConfidence >= 0.35f && r.bpm >= 40.0f && r.bpm <= 240.0f)
         setParam (ParamIDs::bpm, r.bpm);
 }
@@ -438,14 +475,14 @@ void CharmAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     auto state = apvts.copyState();
     std::unique_ptr<juce::XmlElement> xml (state.createXml());
+    releaseThrow (*xml);
     xml->setAttribute ("uiScale", (double) uiScale);
-    const auto& current = presets->getPreset (presets->getCurrentIndex());
-    const auto detached = presets->getDetached();
     // by identity (the list order can change); a detached session keeps the name it came with, and its legacy
     // index is -1 so a later restore can never mistake the placeholder selection for a real one
-    xml->setAttribute ("presetName", detached.on ? detached.name : current.name);
-    xml->setAttribute ("presetFactory", detached.on ? detached.factory : current.factory);
-    xml->setAttribute ("preset", detached.on ? -1 : presets->getCurrentIndex());   // legacy
+    const auto selection = presets->getSelection();
+    xml->setAttribute ("presetName", selection.name);
+    xml->setAttribute ("presetFactory", selection.factory);
+    xml->setAttribute ("preset", selection.detached ? -1 : selection.index);   // legacy
     xml->setAttribute ("version", CHARM_VERSION_STRING);
     copyXmlToBinary (*xml, dest);
 }
@@ -459,8 +496,13 @@ void CharmAudioProcessor::setStateInformation (const void* data, int sizeInBytes
     presets->restoreCurrent (xml->getStringAttribute ("presetName"), xml->getBoolAttribute ("presetFactory", true),
                              xml->getIntAttribute ("preset", 0));
     sanitiseParamValues (*xml, apvts);
+    releaseThrow (*xml);   // (sessions saved before THROW was kept out of the state)
     apvts.replaceState (juce::ValueTree::fromXml (*xml));
-    if (juce::MessageManager::existsAndIsCurrentThread()) undoManager.clearUndoHistory();   // a new session
+
+    // A new session: the old one's undo steps would write its values into this one. Hosts may restore on
+    // another thread; the UndoManager belongs to the message thread, so the clear is posted there.
+    if (juce::MessageManager::existsAndIsCurrentThread()) undoManager.clearUndoHistory();
+    else { clearUndoPending.store (true); triggerAsyncUpdate(); }
 }
 
 juce::AudioProcessorEditor* CharmAudioProcessor::createEditor() { return new CharmAudioProcessorEditor (*this); }

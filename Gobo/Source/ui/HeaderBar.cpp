@@ -635,13 +635,6 @@ HeaderBar::HeaderBar (GoboAudioProcessor& p)
                                                             copyButton.get(), undoButton.get(), redoButton.get(), bypassButton.get() })
         c->setExplicitFocusOrder (order++);
 
-    for (auto* param : processor.getParameters())
-        if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*> (param))
-        {
-            const auto& id = ranged->getParameterID();
-            if (id != ids::bypass && id != ids::adaptMode && id != ids::refOffset)
-                presetParams.push_back (ranged);
-        }
     refGateParam = dynamic_cast<juce::RangedAudioParameter*> (processor.getAPVTS().getParameter (ids::refGate));
 
     setTitle ("GOBO header");
@@ -768,39 +761,13 @@ void HeaderBar::refreshUndoState()
     if (redoButton->getTooltip() != redoTip) redoButton->setTooltip (redoTip);
 }
 
-bool HeaderBar::isCurrentPresetModified() const
-{
-    auto& pm = processor.getPresets();
-    if (pm.getNumPresets() == 0)
-        return false;
-
-    // A preset lists plain values; anything it does not list sits at its default. With no preset chosen
-    // ("Default") every parameter is compared with its default.
-    static const PresetManager::Preset defaults;
-    const auto& preset = pm.getCurrentIndex() < 0 ? defaults : pm.getPreset (pm.getCurrentIndex());
-    for (auto* param : presetParams)
-    {
-        float target = param->getDefaultValue();
-        for (const auto& [id, value] : preset.values)
-            if (id == param->getParameterID())
-            {
-                target = param->convertTo0to1 (value);
-                break;
-            }
-
-        if (std::abs (param->getValue() - target) > 1.0e-3f)
-            return true;
-    }
-    return false;
-}
-
 void HeaderBar::refreshPresetDisplay()
 {
     auto& pm = processor.getPresets();
     const int count = pm.getNumPresets();
     const int index = pm.getCurrentIndex();
     const auto name = count == 0 ? juce::String ("No presets") : (index < 0 ? juce::String ("Default") : pm.getPreset (index).name);
-    const bool modified = isCurrentPresetModified();
+    const bool modified = pm.isCurrentModified();   // the same rules as loading a preset
 
     if (index == shownPresetIndex && count == shownPresetCount && modified == shownPresetModified && name == shownPresetName)
         return;
@@ -951,21 +918,21 @@ void HeaderBar::savePreset (const juce::String& rawName)
     if (name.isEmpty())
         return;
 
-    // Re-saving the current user preset updates it; overwriting a different one asks first.
-    auto& pm = processor.getPresets();
-    for (int i = pm.getNumFactoryPresets(); i < pm.getNumPresets(); ++i)
-        if (pm.getPreset (i).name.equalsIgnoreCase (name) && i != pm.getCurrentIndex())
+    // Re-saving the loaded user preset updates it; overwriting any other preset file asks first.
+    // (Decided by file, not by position in the list: the list changes when presets are saved elsewhere.)
+    const auto replaced = processor.getPresets().getPresetReplacedBySaving (name);
+    if (replaced.isNotEmpty())
+    {
+        auto w = makeDialog ("Replace preset?", "A user preset named \"" + replaced + "\" already exists.");
+        w->addButton ("Replace", 1, juce::KeyPress (juce::KeyPress::returnKey));
+        w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+        openDialog (std::move (w), [this, name] (int result, juce::AlertWindow&)
         {
-            auto w = makeDialog ("Replace preset?", "A user preset named \"" + pm.getPreset (i).name + "\" already exists.");
-            w->addButton ("Replace", 1, juce::KeyPress (juce::KeyPress::returnKey));
-            w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
-            openDialog (std::move (w), [this, name] (int result, juce::AlertWindow&)
-            {
-                if (result == 1)
-                    writePreset (name);
-            });
-            return;
-        }
+            if (result == 1)
+                writePreset (name);
+        });
+        return;
+    }
 
     writePreset (name);
 }

@@ -1,9 +1,10 @@
 #include "Controls.h"
+#include "../UndoStep.h"
 
 //==============================================================================
 ArcKnob::ArcKnob (juce::AudioProcessorValueTreeState& state, const juce::String& paramId,
                   const juce::String& captionText, const juce::String& description, juce::Colour valueColour)
-    : caption (captionText)
+    : apvts (state), caption (captionText)
 {
     param = dynamic_cast<juce::RangedAudioParameter*> (state.getParameter (paramId));
     jassert (param != nullptr);
@@ -34,10 +35,14 @@ ArcKnob::ArcKnob (juce::AudioProcessorValueTreeState& state, const juce::String&
     value.onTextChange = [this]
     {
         if (param == nullptr) return;
-        const float v = param->getValueForText (value.getText());
-        param->beginChangeGesture();
-        param->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, v));
-        param->endChangeGesture();
+        const float v = juce::jlimit (0.0f, 1.0f, param->getValueForText (value.getText()));
+        // A typed value is a user action of its own: one undo step, never merged into the last drag
+        performAsUndoStep (apvts, "Set " + caption, [this, v]
+        {
+            param->beginChangeGesture();
+            param->setValueNotifyingHost (v);
+            param->endChangeGesture();
+        });
         updateValueText();
     };
     addAndMakeVisible (value);

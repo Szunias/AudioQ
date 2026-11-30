@@ -57,7 +57,8 @@ juce::File PresetManager::getUserPresetFolder()
 
 void PresetManager::rescanUserPresets()
 {
-    presets.resize ((size_t) numFactory);
+    // read the folder first (file IO, no lock held)
+    std::vector<Preset> user;
     const auto folder = getUserPresetFolder();
     if (folder.isDirectory())
     {
@@ -80,11 +81,51 @@ void PresetManager::rescanUserPresets()
                 if (std::isfinite (v))
                     p.values.push_back ({ e->getStringAttribute ("id"), (float) v });
             }
-            presets.push_back (std::move (p));
+            user.push_back (std::move (p));
         }
     }
-    current = juce::jlimit (0, juce::jmax (0, (int) presets.size() - 1), current.load());
+
+    {
+        const juce::ScopedLock sl (listLock);
+        const int cur = current.load();
+        const bool userSelected = cur >= numFactory && cur < (int) presets.size();
+        const juce::File selectedFile = userSelected ? presets[(size_t) cur].file : juce::File();
+        const juce::String selectedName = userSelected ? presets[(size_t) cur].name : juce::String();
+
+        presets.resize ((size_t) numFactory);
+        for (auto& p : user) presets.push_back (std::move (p));
+
+        const auto d = getDetached();
+        if (d.on)
+        {
+            // the session's preset is here now (saved by another instance, or copied in): attach to it
+            const int match = d.name.isNotEmpty() ? findByName (d.name, d.factory) : -1;
+            if (match >= 0) { current = match; setDetached ({}); }
+        }
+        else if (userSelected)
+        {
+            int match = -1;
+            for (int i = numFactory; i < (int) presets.size() && match < 0; ++i)
+                if (presets[(size_t) i].file == selectedFile) match = i;
+            if (match >= 0) current = match;
+            else { setDetached ({ true, false, selectedName }); current = 0; }   // its file was deleted or renamed
+        }
+        current = juce::jlimit (0, juce::jmax (0, (int) presets.size() - 1), current.load());
+    }
     if (onChange) onChange();
+}
+
+int PresetManager::findByName (const juce::String& name, bool factory) const
+{
+    int match = -1;
+    for (int i = 0; i < (int) presets.size(); ++i)
+    {
+        const auto& p = presets[(size_t) i];
+        if (p.factory != factory || p.name != name) continue;
+        // two user files can carry the same name: prefer the one whose file is named after it (what Save writes)
+        if (match < 0 || (! p.factory && p.file.getFileNameWithoutExtension() == name)) match = i;
+    }
+    return match;
 }
 
 juce::String PresetManager::getCurrentName() const
@@ -93,8 +134,19 @@ juce::String PresetManager::getCurrentName() const
         const auto d = getDetached();
         if (d.on) return d.name.isNotEmpty() ? d.name : juce::String ("Unsaved");
     }
+    const juce::ScopedLock sl (listLock);
     if (presets.empty()) return {};
     return presets[(size_t) juce::jlimit (0, (int) presets.size() - 1, current.load())].name;
+}
+
+PresetManager::Selection PresetManager::getSelection() const
+{
+    const juce::ScopedLock sl (listLock);
+    const auto d = getDetached();
+    if (d.on) return { d.name, d.factory, -1, true };
+    if (presets.empty()) return {};
+    const int i = juce::jlimit (0, (int) presets.size() - 1, current.load());
+    return { presets[(size_t) i].name, presets[(size_t) i].factory, i, false };
 }
 
 void PresetManager::load (int index)
@@ -143,17 +195,11 @@ void PresetManager::setDetached (Detached d)
 
 void PresetManager::restoreCurrent (const juce::String& name, bool factory, int legacyIndex)
 {
+    const juce::ScopedLock sl (listLock);   // (may run on a host thread while the UI rescans)
     setDetached ({});
     if (name.isNotEmpty())
     {
-        int match = -1;
-        for (int i = 0; i < (int) presets.size(); ++i)
-        {
-            const auto& p = presets[(size_t) i];
-            if (p.factory != factory || p.name != name) continue;
-            // two user files can carry the same name: prefer the one whose file is named after it (what Save writes)
-            if (match < 0 || (! p.factory && p.file.getFileNameWithoutExtension() == name)) match = i;
-        }
+        const int match = findByName (name, factory);
         if (match >= 0) { current = match; return; }
         setDetached ({ true, factory, name });
         current = 0;

@@ -174,6 +174,11 @@ private:
     {
         // ---------------------------------------------------------------- parameters (block rate)
         const float targetMagic = clampf (s.magic, 0.0f, 1.0f);
+        // The first chunk after prepare() / reset() starts every level at its target instead of gliding
+        // there from the reset values: an Output trim (or the dry width) would otherwise play the first
+        // 20 ms of a bounce or a transport restart at unity, up to 24 dB too loud. Only the echo and space
+        // returns still fade in from 0, which is right: their tails were just cleared.
+        const bool firstChunk = first;
         if (first) { magicSmooth.reset (targetMagic); first = false; }
         float m = targetMagic;
         for (int i = 0; i < n; ++i) m = magicSmooth.process (targetMagic);
@@ -258,7 +263,8 @@ private:
 
         // gains, width and sends move over a fixed 20 ms (or the block, if longer), independent of the host buffer
         const int ramp = std::max (n, rampLen);
-        widthRamp.glideTo (lerp (1.0f, p.bodyWidth, mix), ramp);
+        const float bodyWidth = lerp (1.0f, p.bodyWidth, mix);
+        if (firstChunk) widthRamp.reset (bodyWidth); else widthRamp.glideTo (bodyWidth, ramp);
         echoGain.glideTo (echoRet * mix, ramp);
         throwSend.glideTo (echoSend, ramp);
         spaceGain.glideTo (spaceRet * mix, ramp);
@@ -356,11 +362,11 @@ private:
         const float inLufs = meterIn.shortTermLufs(), outLufs = meterOut.shortTermLufs();
         if (s.autoGain) autoGain.update (inLufs, outLufs, n);
         const float ag = s.autoGain ? autoGain.gain() : 1.0f;
-        outGain.glideTo (ag * dbToGain (s.outputDb), ramp);
-
+        const float trim = dbToGain (s.outputDb);
         // The knee's dry reference follows the user's Output gain (gliding in step with the output ramp), and auto
         // gain may only lower it: an automatic boost never raises the ceiling.
-        userGain.glideTo (dbToGain (s.outputDb), ramp);
+        if (firstChunk) { outGain.reset (ag * trim); userGain.reset (trim); }
+        else            { outGain.glideTo (ag * trim, ramp); userGain.glideTo (trim, ramp); }
         double inE = 0, outE = 0;
         for (int i = 0; i < n; ++i)
         {
@@ -401,9 +407,12 @@ private:
     /** Safety soft knee against runaway feedback, relative to the dry level at the same sample (scaled by the
         user's Output gain, never raised by auto gain): the dry programme itself is never shaped (MAGIC 0 is an
         identity at any level, hot float signals pass), only what the effect adds on top of it is limited.
-        With the (Output-scaled) dry below -1 dBFS the result stays <= 0 dBFS. */
+        With the (Output-scaled) dry below -1 dBFS the result stays <= 0 dBFS.
+        Last line of defence: a non-finite sample (from a module fault or a NaN/inf the host fed in) leaves as
+        silence, never as NaN/inf, which would poison every plugin and bus downstream. */
     static float safety (float x, float dryAbs) noexcept
     {
+        if (! std::isfinite (x)) return 0.0f;
         const float knee = std::max (0.891f, dryAbs);           // -1 dBFS, or the dry sample itself if hotter
         const float ceil = std::max (1.0f, dryAbs + 0.109f);
         const float a = std::abs (x);

@@ -95,6 +95,9 @@ public:
     float getUiScale() const noexcept { return uiScale; }
     void setUiScale (float s) noexcept { uiScale = s; }
 
+    /** Test hook: the lock Listen's analysis runs under (holding it stands in for an analysis in flight). */
+    juce::CriticalSection& getAnalysisLockForTests() noexcept { return analyzerLock; }
+
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
 
 private:
@@ -134,16 +137,24 @@ private:
     float bypassMix = 0.0f;      // 0 = processed, 1 = bypassed
     float throwEnv = 0.0f;
     bool wasFullyBypassed = false;
+    /** The host delivered a tempo in the last processed block (SYNC on, a playhead and a BPM). Listen adopts
+        the tempo it detected only when this is false: "SYNC on" alone does not mean a host clock exists. */
+    std::atomic<bool> hostTempoSeen { false };
 
-    // Listen
+    // Listen. Every Listen press and every Cancel starts a new request; a result is published (and later
+    // applied) only for the request that is still current, so a Cancel during an analysis wins.
     std::atomic<ListenState> listenState { ListenState::idle };
     std::atomic<float> listenProgress { 0.0f };
     std::atomic<double> samplesSinceListen { 0.0 };
+    std::atomic<uint32_t> listenRequest { 0 };
     mutable juce::SpinLock resultLock;
     charm::Analyzer::Report lastReport {};
     charm::Analyzer::Suggestion pendingSuggestion {};
     juce::String listenMessage;
     bool suggestionPending = false;
+    uint32_t pendingRequest = 0;            // the request pendingSuggestion answers (under resultLock)
+
+    std::atomic<bool> clearUndoPending { false };   // a state restored off the message thread: clear there
 
     float uiScale = 1.0f;
 

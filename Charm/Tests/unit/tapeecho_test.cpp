@@ -520,6 +520,34 @@ void testSmoothing()
         check (hf < 0.003 * pk, "no HF clicks/zipper (> 8 kHz residual < -50 dB re peak)", "sr %6.0f: %.1f dB", sr, db (hf / pk));
     }
     {
+        // Short echoes glide with the diffusion split shrunk to 45 % of the echo time (SumM follows the gliding
+        // delay): it must move per sample, not in 16-sample steps that jump the feedback tap through the loop.
+        // 20 <-> 55 ms every 0.3 s with feedback 0.8 (the random walk above rarely goes below 61 ms).
+        const double sr = 48000.0, f0 = 220.0;
+        double worst = -300.0;
+        for (float diff : { 0.0f, 0.5f, 1.0f })
+        {
+            TapeEcho fx;
+            fx.prepare (sr, 128);
+            const Vec in = sine (sr, f0, 6.0, 0.1f);
+            Out o { Vec (in.size()), Vec (in.size()) };
+            for (size_t i = 0; i < in.size(); i += 128)
+            {
+                P p = clean();
+                p.highCut = 16000.0f;
+                p.feedback = 0.8f; p.diffusion = diff;
+                p.timeL = p.timeR = ((i / (size_t) (0.3 * sr)) & 1) ? 0.055f : 0.020f;
+                fx.setParams (p);
+                const int n = (int) std::min ((size_t) 128, in.size() - i);
+                fx.process (in.data() + i, in.data() + i, o.L.data() + i, o.R.data() + i, n);
+            }
+            const size_t a = (size_t) sr;
+            const Vec r = hpResidual (o.L, (float) sr, 8000.0f);
+            worst = std::max (worst, db (maxAbs (r, a, r.size()) / maxAbs (o.L, a, o.L.size())));
+        }
+        check (worst < -50.0, "short echoes (20 <-> 55 ms, feedback 0.8) glide without zipper", "> 8 kHz residual %.1f dB re peak (diffusion 0 / 0.5 / 1)", worst);
+    }
+    {
         // the detector works: a 1 % step in a clean sine is flagged
         const double sr = 48000.0;
         Vec s = sine (sr, 220.0, 1.0, 0.1f);

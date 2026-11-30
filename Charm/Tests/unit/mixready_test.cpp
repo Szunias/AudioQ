@@ -65,7 +65,8 @@ int main()
     std::printf ("MixReady tests\n");
 
     // ------------------------------------------------------------------ 1. off == flat allpass sum
-    for (double rate : { 44100.0, 48000.0, 96000.0, 192000.0 })
+    // (8 and 11.025 kHz put the 6 kHz crossover at or above Nyquist: it is clamped together with its allpasses)
+    for (double rate : { 8000.0, 11025.0, 44100.0, 48000.0, 96000.0, 192000.0 })
     {
         MixReady m; m.setParams (prm (0, 0)); m.prepare (rate, 512);
         const int order = 16;   // 65536-point impulse response
@@ -86,8 +87,9 @@ int main()
             worst = std::max (worst, std::abs (db (mag)));
         }
         char what[96];
-        std::snprintf (what, sizeof (what), "amount 0, envelope 0: |H| flat @ %.1f kHz (impulse FFT)", rate / 1000.0);
-        CHECK (worst < 0.1 && std::abs (o.L[0]) > 0.01 && bitExact (o.L, o.R), what, "max dev %.5f dB (10 Hz..0.45 fs), h[0] %.3f (zero latency)", worst, o.L[0]);
+        std::snprintf (what, sizeof (what), "amount 0, envelope 0: |H| flat @ %g kHz (impulse FFT)", rate / 1000.0);
+        CHECK (worst < 0.1 && finite (o.L) && std::abs (o.L[0]) > 0.01 && bitExact (o.L, o.R), what,
+               "max dev %.5f dB (10 Hz..0.45 fs), h[0] %.3f (zero latency)", worst, o.L[0]);
     }
     {
         // sine sweep and noise at 48 kHz, with a LOUD dry signal present: off must really be off
@@ -264,7 +266,7 @@ int main()
     }
 
     // ------------------------------------------------------------------ 6. random automation, all sample rates
-    for (double rate : { 44100.0, 48000.0, 96000.0, 192000.0 })
+    for (double rate : { 8000.0, 11025.0, 44100.0, 48000.0, 96000.0, 192000.0 })
     {
         MixReady m; m.prepare (rate, 1024);
         std::mt19937 rng ((unsigned) rate + 1);
@@ -299,7 +301,7 @@ int main()
         m.process (a.data(), b.data(), c.data(), c.data(), (int) a.size());
         ok = ok && finite (a) && finite (b);
         char what[96];
-        std::snprintf (what, sizeof (what), "random automation @ %.1f kHz: finite, bounded", rate / 1000.0);
+        std::snprintf (what, sizeof (what), "random automation @ %g kHz: finite, bounded", rate / 1000.0);
         CHECK (ok && pk < 2.0 * inPeak, what, "out peak %.3f (in peak %.2f)", pk, inPeak);
     }
 

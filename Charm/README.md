@@ -28,7 +28,8 @@ Zero latency. All six flavours are transparent at MAGIC 0.
 | **Wide** | Width, depth and polish: ensemble, Haas taps and a short room, low end kept mono |
 | **Dub** | Deep ping-pong echoes with filter throws and a dark spring of space |
 
-Echo times follow the host tempo (or the tempo Listen detected when there is no host clock).
+Echo times follow the host tempo (or the tempo Listen detected when there is no host clock: standalone, Sync off, or a
+host that sends no tempo).
 
 ## Controls
 
@@ -40,11 +41,16 @@ Echo times follow the host tempo (or the tempo Listen detected when there is no 
 - **Output** and **Auto Gain**.
 - **Tempo**: host tempo when available, otherwise a manual BPM.
 - **THROW**: hold to throw the current phrase into the echoes (dub style); release and the tail rings out, while
-  the next phrase stays at the flavour's normal level. In Wide (Haas delays) the throw goes into the space.
+  the next phrase stays at the flavour's normal level. In Wide (Haas delays) the throw goes into the space. A
+  performance control: sessions and presets never store it held.
 - **Surprise**: a new, reproducible variation of the current flavour (echo divisions, shimmer interval, motion rate);
   Shift-click also picks a different flavour.
-- Presets (12 factory, user presets as `.charmPreset` files), undo/redo of your own edits (host automation,
-  THROW and bypass never land in the history), resizable UI (75–200 %).
+- Presets (12 factory, user presets as `.charmPreset` files; presets saved in another CHARM instance, or copied into
+  the folder, show up the next time the menu opens), undo/redo of your own edits (host automation, THROW and bypass
+  never land in the history), resizable UI (75–200 %).
+- Keyboard: Tab reaches every control; knobs and tempo take the arrow keys (Shift = fine), Page Up / Down and
+  Home / End, THROW is held with Space or Return. Dialogs (Save, About) sit inside the plugin window and answer
+  Return / Escape; they never block the host or other CHARM windows.
 
 ## Signal flow
 
@@ -76,7 +82,8 @@ Pass `-DJUCE_DIR=/path/to/JUCE` to use a local JUCE checkout. Targets: `Charm_VS
   classification, engine transparency, loudness match and CPU).
 - `CharmTests` runs the processor suite: transparency at MAGIC 0, every flavour x MAGIC x TONE bounded, auto-gain
   loudness match, tempo lock to the host, THROW, bit-exact bypass, layouts, Mix-Ready, CPU, no allocation on the audio
-  thread, state/presets/undo, Listen end to end, 44.1–192 kHz, automation torture and editor snapshots.
+  thread, state/presets/undo, Listen end to end, 8–192 kHz, automation torture, editor snapshots and editor
+  behaviour (dialogs, presets across instances, menus, keyboard access, repaint areas, tooltips).
 - `CharmHostValidator <CHARM.vst3>` loads the built plugin the way a DAW does and hammers it (pluginval-style checks).
 - `CharmRender --out charm-demo --magic-sweep` renders every factory preset over matching material, plus a MAGIC sweep
   per flavour, to WAV.
@@ -88,8 +95,9 @@ From the test suites (48 kHz stereo unless noted; Linux, Release build):
 | What | Result |
 |---|---|
 | Transparency at MAGIC 0, every flavour (incl. 0 dBFS and +3 dBFS sines) | bit exact |
-| Auto gain: loudness change while MAGIC is up, every flavour | within 0.1 dB |
+| Auto gain at MAGIC 1, every flavour (dry vocal, Mix-Ready off: the effect alone adds up to +4 LU) | within 0.25 LU |
 | Echo on the host beat (dotted 1/8 at 90 / 120 / 140 BPM; 44.1-192 kHz) | within 0.3 ms |
+| Sample rates 8 / 11.025 / 22.05-192 kHz, every flavour at MAGIC 0.4 and 1 | finite, <= 0 dBFS |
 | Bypass after the 20 ms crossfade | bit exact |
 | CPU at MAGIC 1, every flavour | 2.1-2.8 % of one core |
 | Heap allocations on the audio thread (flavour changes, bypass, THROW) | 0 |

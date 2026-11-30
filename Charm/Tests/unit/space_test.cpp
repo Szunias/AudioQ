@@ -6,6 +6,7 @@
 #include "TestKit.h"
 
 #include <algorithm>
+#include <cfenv>
 #include <cstdio>
 #include <ctime>
 #include <random>
@@ -489,16 +490,46 @@ int main()
         const Vec n = noise (sr, 0.5, 0.3f, 61);
         run (s, n, n);
         const Vec z (size_t (6.0 * sr), 0.0f);
-        Stereo o;
-        const double tSilent = timeIt ([&] { o = run (s, z, z); });
+        const Stereo o = run (s, z, z);
         bool zero = true;
         for (size_t i = (size_t) (5.0 * sr); i < o.l.size(); ++i) zero = zero && o.l[i] == 0.0f && o.r[i] == 0.0f;
         check (zero, "tail decays to exact zero (denormal-safe state flushing)", "");
-        Space s2;
-        setup (s2, sr, p);
-        const Vec n2 = noise (sr, 6.0, 0.3f, 62);
-        const double tBusy = timeIt ([&] { run (s2, n2, n2); });
-        check (tSilent < 1.5 * tBusy, "no slowdown while the tail fades out (no denormals)", "silent %.1f ms vs busy %.1f ms", 1e3 * tSilent, 1e3 * tBusy);
+    }
+    {
+        // No denormals while a tail fades. Counted, not timed: a result below FLT_MIN raises the FP underflow
+        // flag, so the blocks of a fading tail in which any operation underflowed are counted directly. (A
+        // CPU-time ratio was decided by machine load: the denormal penalty spread over a whole tail is only
+        // ~1.1-2x.) Unflushed, the shimmer path underflows in 13-41 % of the tail's blocks at every rate.
+        double worst = 0;
+        char detail[160] = "";
+        for (double rate : { 8000.0, 44100.0, 192000.0 })
+            for (float shimmer : { 0.0f, 0.5f, 1.0f })
+                for (float decay : { 0.2f, 1.0f })
+                {
+                    Space::Params p = defaults();
+                    p.decay = decay; p.shimmer = shimmer;
+                    Space s;
+                    setup (s, rate, p);
+                    const Vec n = noise (rate, 0.5, 0.3f, 61);
+                    run (s, n, n);
+                    const int blocks = (int) (8.0 * rate / 256.0);
+                    Vec z (256, 0.0f), oL (256), oR (256);
+                    int underflows = 0;
+                    for (int b = 0; b < blocks; ++b)
+                    {
+                        std::feclearexcept (FE_ALL_EXCEPT);
+                        s.process (z.data(), z.data(), oL.data(), oR.data(), 256);
+                        underflows += std::fetestexcept (FE_UNDERFLOW) != 0 ? 1 : 0;
+                    }
+                    const double share = (double) underflows / (double) blocks;
+                    if (share >= worst)
+                    {
+                        worst = share;
+                        std::snprintf (detail, sizeof detail, "worst %.2f %% of tail blocks (%g kHz, shimmer %.1f, decay %.1f s)",
+                                       100.0 * share, rate / 1000.0, (double) shimmer, (double) decay);
+                    }
+                }
+        check (worst < 0.005, "no denormals while the tail fades (FP underflow in < 0.5 % of blocks)", "%s", detail);
     }
 
     //================================================================================================

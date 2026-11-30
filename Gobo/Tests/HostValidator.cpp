@@ -18,6 +18,7 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
+#include "PerfGate.h"
 #include <atomic>
 #include <cstdio>
 #include <thread>
@@ -508,18 +509,24 @@ int main (int argc, char** argv)
         juce::AudioBuffer<float> io (totalChannels (*plugin), bs);
         juce::MidiBuffer midi;
         juce::Random r (1);
-        const int blocks = (int) (sr * 10.0 / bs);
-        const auto t0 = juce::Time::getMillisecondCounterHiRes();
-        for (int b = 0; b < blocks; ++b)
+        // 10 s in three segments; the cheapest one counts, in CPU time of this thread (PerfGate.h), so a
+        // loaded machine cannot fail the gate. Shared runners get AUDIOQ_CPU_GATE_SCALE headroom like the suite.
+        constexpr int segments = 3;
+        const int blocks = (int) (sr * 10.0 / bs) / segments;
+        const double segMs = blocks * bs * 1000.0 / sr;
+        const double ms = perf::bestSegmentMs (segments, [&] (int)
         {
-            fillNoise (io, r, 0.5f, bs);
-            plugin->processBlock (io, midi);
-        }
-        const double ms = juce::Time::getMillisecondCounterHiRes() - t0;
+            for (int b = 0; b < blocks; ++b)
+            {
+                fillNoise (io, r, 0.5f, bs);
+                plugin->processBlock (io, midi);
+            }
+        });
         plugin->releaseResources();
-        std::printf ("  10 s of stereo audio (+sidechain) in %.1f ms -> %.0fx realtime, %.2f%% of one core\n",
-                     ms, 10000.0 / ms, ms / 100.0);
-        expect (10000.0 / ms > 20.0, "at least 20x realtime on one core");
+        const double factor = segMs / juce::jmax (1.0e-3, ms), gate = 20.0 / perf::gateScale();
+        std::printf ("  stereo audio (+sidechain), best of %d x %.2f s: %.1f ms -> %.0fx realtime, %.2f%% of one core%s\n",
+                     segments, segMs / 1000.0, ms, factor, 100.0 / factor, perf::gateNote().toRawUTF8());
+        expect (factor > gate, "at least " + juce::String (gate, 1) + "x realtime on one core");
     }
 
     if (withGui)

@@ -58,7 +58,6 @@ private:
     void refreshPresetDisplay();
     void refreshAbState();
     void refreshUndoState();
-    bool isCurrentPresetModified() const;
 
     GoboAudioProcessor& processor;
 
@@ -76,10 +75,6 @@ private:
 
     std::unique_ptr<juce::AlertWindow> dialog;   // the open save / confirm dialog, if any
 
-    // Parameters that define a preset's sound. Not Bypass, not Adapt mode (Learn locks into
-    // Hold on its own) and not Ref offset (a measured calibration of the session's routing,
-    // which presets leave alone).
-    std::vector<juce::RangedAudioParameter*> presetParams;
     juce::RangedAudioParameter* refGateParam = nullptr;
 
     int shownPresetIndex = -1, shownPresetCount = -1;

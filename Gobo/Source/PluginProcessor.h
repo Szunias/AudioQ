@@ -88,12 +88,14 @@ public:
     TripleBuffer<GoboTelemetry>& getTelemetry() noexcept      { return engine.getTelemetry(); }
     TripleBuffer<GoboPathSnapshot>& getPathSnapshot() noexcept { return engine.getPathSnapshot(); }
 
-    /** Start a Learn pass (sets ADAPT_MODE to Learn). */
+    /** Start a Learn pass (sets ADAPT_MODE to Learn; one undo step). */
     void startLearn();
     /** Forget the learned path. */
     void resetPath();
-    /** Hold on/off (sets ADAPT_MODE to Hold or back to Track). */
+    /** Hold on/off (sets ADAPT_MODE to Hold or back to Track; one undo step). */
     void setHold (bool shouldHold);
+    /** True while there is a path Hold can freeze: a restored model, or one that has converged. */
+    bool hasLearnedPath();
 
     /** Full-resolution learned IR of filter (mainChannel, reference). */
     bool getImpulseResponse (int mainChannel, int reference, std::vector<float>& ir) ;
@@ -108,7 +110,7 @@ public:
     void startOffsetSearch();
     void cancelOffsetSearch();
     OffsetFinder::Status getOffsetStatus() const;
-    /** Applies the found lag to REF_OFFSET / LOOKAHEAD. */
+    /** Applies the found lag to REF_OFFSET / LOOKAHEAD (one undo step). */
     void applyFoundOffset();
     /** One 100 ms tick of the message-thread housekeeping (Learn lock, misalignment watchdog). */
     void housekeepingTick();
@@ -135,6 +137,8 @@ private:
     void readParams (GoboParams& p) const noexcept;
     void runEngine (juce::AudioBuffer<float>& buffer, bool forceBypass);
     void setParamValue (const juce::String& id, float plainValue);
+    /** For changes GOBO makes on its own (Learn locking into Hold, a forced Track): kept out of the undo history. */
+    void setParamValueOutsideUndo (const juce::String& id, float plainValue);
 
     juce::UndoManager undoManager;
     juce::AudioProcessorValueTreeState apvts;
@@ -155,6 +159,7 @@ private:
     } raw;
 
     juce::CriticalSection modelBlobLock;   // message thread only
+    juce::CriticalSection stateTreeLock;   // direct writes to apvts.state vs getState / setState on a host's thread
     uint32_t seenLearnLocks = 0;           // housekeepingTick: last Learn lock event acted on
     std::atomic<bool> forceTrackPending { false };   // set when a model was converted to a new rate
     void adaptModelToRate (double rate);
@@ -165,6 +170,7 @@ private:
     std::atomic<float> uiScale { 1.0f };
 
     std::array<juce::ValueTree, 2> abStates;
+    std::array<PresetManager::Selection, 2> abPresets;   // the preset each slot's settings came from
     int abSlot = 0;
 
     // automatic misalignment check (message thread)

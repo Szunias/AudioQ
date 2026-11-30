@@ -5,10 +5,12 @@
       P2  every flavour x MAGIC x TONE: finite, bounded, no DC    P10 no heap allocation in processBlock
       P3  loudness match (auto gain) per flavour                  P11 state round trip, presets, undo
       P4  tempo sync: echo lands on the beat division             P12 Listen assistant end to end (+ undo)
-      P5  THROW sends a phrase and the tail rings out             P13 sample rates 44.1 .. 192 kHz
+      P5  THROW sends a phrase and the tail rings out             P13 sample rates 8 .. 192 kHz (all finite, echo on time)
       P6  bypass: exact when bypassed, click-free crossfade       P14 automation torture (sweeps + flavour hops)
       P7  mono -> mono, mono -> stereo layouts                    P15 editor renders + paint time (snapshots)
-      P8  Mix-Ready ducking reduces wet under the dry signal
+      P8  Mix-Ready ducking reduces wet under the dry signal      P16 regressions of the review rounds
+                                                                  P17 editor: local dialogs, preset rescans, menus,
+                                                                      keyboard access, repaint areas, tooltips
 
     Usage: CharmTests [--quick] [filter]
 */
@@ -22,6 +24,9 @@
 #include <thread>
 #include <new>
 #include <typeinfo>
+#if JUCE_LINUX
+ #include <dlfcn.h>
+#endif
 
 //==============================================================================
 namespace alloc
@@ -70,7 +75,25 @@ double rms (const Vec& v, size_t a = 0, size_t b = (size_t) -1)
     double e = 0; for (size_t i = a; i < b; ++i) e += (double) v[i] * v[i];
     return b > a ? std::sqrt (e / (double) (b - a)) : 0.0;
 }
-double peak (const Vec& v) { double p = 0; for (auto x : v) p = std::max (p, (double) std::abs (x)); return p; }
+// Metrics a NaN cannot hide behind: std::max (m, NaN) keeps m, so an all-NaN output would otherwise read as
+// silent (peak 0) or identical (max difference 0, i.e. -600 dBFS) and pass every identity / silence check.
+double peak (const Vec& v)
+{
+    double p = 0;
+    for (auto x : v) p = std::isfinite (x) ? std::max (p, (double) std::abs (x)) : INFINITY;
+    return p;
+}
+/** max |a[i] - b[i]| over the first n samples (inf if either side is not finite). */
+double maxAbsDiff (const Vec& a, const Vec& b, size_t n, size_t offsetB = 0)
+{
+    double m = 0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const double d = std::abs ((double) a[i] - (double) b[i + offsetB]);
+        m = std::isfinite (d) ? std::max (m, d) : INFINITY;
+    }
+    return m;
+}
 bool finite (const Vec& v) { for (auto x : v) if (! std::isfinite (x)) return false; return true; }
 
 struct PlayHead : juce::AudioPlayHead
@@ -149,8 +172,7 @@ void p1Transparency()
         rig.set (ParamIDs::flavour, (float) f);
         rig.set (ParamIDs::magic, 0.0f);
         auto out = rig.run (in, in);
-        double err = 0;
-        for (size_t i = 0; i < in.size(); ++i) err = std::max (err, (double) std::abs (out[0][i] - in[i]));
+        const double err = std::max (maxAbsDiff (out[0], in, in.size()), maxAbsDiff (out[1], in, in.size()));
         report ("P1", juce::String ("MAGIC 0 is transparent: ") + charm::flavourName (f), dbOf (err) < -90.0,
                 "max deviation " + juce::String (dbOf (err), 1) + " dBFS");
     }
@@ -182,21 +204,45 @@ void p2Grid()
             juce::String (runs) + " runs, worst peak " + juce::String (dbOf (worstPeak), 1) + " dBFS, worst DC " + juce::String (worstDc, 4));
 }
 
+/** BS.1770 loudness (LUFS) of L/R over [from, end): one meter window spanning exactly that part. */
+double lufsFrom (const Vec& L, const Vec& R, size_t from, double sr)
+{
+    charm::LoudnessMeter m;
+    m.prepare (sr, (double) (L.size() - from) / sr);
+    m.process (L.data(), R.data(), (int) L.size());
+    return m.shortTermLufs();
+}
+
 void p3Loudness()
 {
+    // On a full mix the effect barely moves the level (auto gain off changes it by < 0.2 dB), so a broken auto
+    // gain would pass there. A dry vocal with Mix-Ready off gets several LU louder at MAGIC 1 in the reverb
+    // flavours: auto gain off must miss by >= 3 LU (the case is valid), on must land within 1 LU.
     const double sr = 48000.0;
-    const auto in = sig::fullMix (sr, 8.0);
+    const auto in = sig::vocal (sr, 8.0, 3);
+    const size_t a = (size_t) (4.0 * sr);
+    const double inLufs = lufsFrom (in, in, a, sr);
+    int exercised = 0;
     for (int f = 0; f < charm::numFlavours; ++f)
     {
-        Rig rig (sr);
-        rig.set (ParamIDs::flavour, (float) f);
-        rig.set (ParamIDs::magic, 0.75f);
-        auto out = rig.run (in, in);
-        const size_t a = (size_t) (5.0 * sr);
-        const double gain = dbOf (rms (out[0], a) / rms (in, a));
-        report ("P3", juce::String ("auto gain matches loudness: ") + charm::flavourName (f), std::abs (gain) < 1.5,
-                "out - in " + juce::String (gain, 2) + " dB (RMS, after 5 s)");
+        double d[2] {};
+        for (int ag = 0; ag < 2; ++ag)
+        {
+            Rig rig (sr);
+            rig.set (ParamIDs::flavour, (float) f);
+            rig.set (ParamIDs::magic, 1.0f);
+            rig.set (ParamIDs::duck, 0.0f);
+            rig.set (ParamIDs::autoGain, (float) ag);
+            auto out = rig.run (in, in);
+            d[ag] = finite (out[0]) && finite (out[1]) ? lufsFrom (out[0], out[1], a, sr) - inLufs : 999.0;
+        }
+        const bool works = std::abs (d[0]) >= 3.0;
+        exercised += works ? 1 : 0;
+        report ("P3", juce::String ("auto gain holds the loudness (vocal, MAGIC 1): ") + charm::flavourName (f),
+                std::abs (d[1]) <= 1.0 && (! works || std::abs (d[1]) < std::abs (d[0]) - 2.0),
+                "out - in " + juce::String (d[1], 2) + " LU (auto gain off: " + juce::String (d[0], 2) + " LU)");
     }
+    report ("P3", "the case is valid: >= 2 flavours change the loudness by >= 3 LU on their own", exercised >= 2, juce::String (exercised));
 }
 
 /** First-echo arrival time (ms) of the wet response to a click, any channel. */
@@ -291,8 +337,8 @@ void p6Bypass()
     for (size_t i = (size_t) (0.05 * sr); i < b[0].size(); ++i)
     {
         const double d = std::abs (b[0][i] - in[(size_t) sr + i]);
-        if (d > 0.0 && firstBad == 0) firstBad = i;
-        err = std::max (err, d);
+        if (! (d <= 0.0) && firstBad == 0) firstBad = i;
+        err = std::isfinite (d) ? std::max (err, d) : INFINITY;
     }
     if (firstBad > 0) std::printf ("    first deviating sample %d\n", (int) firstBad);
     report ("P6", "bypassed output == input (bit exact after the fade)", err <= 0.0, "max deviation " + juce::String (err, 9));
@@ -460,7 +506,7 @@ void p12Listen()
     struct Case { const char* name; Vec audio; };
     std::vector<Case> cases;
     cases.push_back ({ "vocal", sig::vocal (sr, 9.0, 11) });
-    cases.push_back ({ "drums 120 BPM", sig::drums (sr, 9.0, 120.0, 4) });
+    cases.push_back ({ "drums 95 BPM", sig::drums (sr, 9.0, 95.0, 4) });   // (not the BPM default of 120)
     cases.push_back ({ "pad", sig::pad (sr, 9.0) });
     for (auto& c : cases)
     {
@@ -478,12 +524,61 @@ void p12Listen()
                 juce::String (charm::Analyzer::className (rep.sourceClass)) + ", " + juce::String (rep.bpm, 1) + " BPM -> "
                     + charm::flavourName ((int) std::lround (rig.p->getAPVTS().getRawParameterValue (ParamIDs::flavour)->load())) + " "
                     + juce::String (rig.p->getAPVTS().getRawParameterValue (ParamIDs::magic)->load(), 2) + " | " + msg);
-        if (juce::String (c.name) == "drums 120 BPM")
-            report ("P12", "standalone: detected tempo adopted (drums)", std::abs (rig.p->getAPVTS().getRawParameterValue (ParamIDs::bpm)->load() - 120.0f) < 1.5f,
+        if (juce::String (c.name) == "drums 95 BPM")
+            report ("P12", "no host clock (no playhead): detected tempo adopted", std::abs (rig.p->getAPVTS().getRawParameterValue (ParamIDs::bpm)->load() - 95.0f) < 1.5f,
                     juce::String (rig.p->getAPVTS().getRawParameterValue (ParamIDs::bpm)->load(), 1) + " BPM");
         rig.p->getUndoManager().undo();
         report ("P12", "Listen undoes in one step", std::abs (rig.p->getAPVTS().getRawParameterValue (ParamIDs::magic)->load() - 0.9f) < 1e-3f
                                                          && (int) rig.p->getAPVTS().getRawParameterValue (ParamIDs::flavour)->load() == charm::grit);
+    }
+    {
+        // Tempo adoption follows what the host actually delivers, not the SYNC switch alone (SYNC is on in all
+        // three): a playhead without a BPM (VST3 hosts without kTempoValid, video editors) adopts like no
+        // playhead at all; a host that sends a tempo keeps the BPM parameter where it is.
+        const auto drums = sig::drums (sr, 9.0, 95.0, 4);
+        for (int hostSendsTempo = 0; hostSendsTempo < 2; ++hostSendsTempo)
+        {
+            Rig rig (sr);
+            rig.head.hasTempo = hostSendsTempo != 0;
+            rig.head.bpm = 120.0;
+            rig.run (drums, drums);
+            rig.p->startListening();
+            const bool done = waitFor ([&] { return rig.p->getListenState() == CharmAudioProcessor::ListenState::done; }, 5.0);
+            waitFor ([] { return false; }, 0.1);
+            const auto rep = rig.p->getLastReport();
+            const float bpm = rig.p->getAPVTS().getRawParameterValue (ParamIDs::bpm)->load();
+            const bool heard = done && rep.bpmConfidence >= 0.35f && std::abs (rep.bpm - 95.0f) < 1.5f;   // adoption was on offer
+            const juce::String detail = "heard " + juce::String (rep.bpm, 1) + " BPM (confidence " + juce::String (rep.bpmConfidence, 2)
+                                        + "), BPM parameter " + juce::String (bpm, 1);
+            if (hostSendsTempo)
+                report ("P12", "host sends a tempo (SYNC on): the BPM parameter is left alone", heard && std::abs (bpm - 120.0f) < 1.0e-3f, detail);
+            else
+                report ("P12", "playhead without a tempo (SYNC on): detected tempo adopted", heard && std::abs (bpm - 95.0f) < 1.5f, detail);
+        }
+    }
+    {
+        // Cancel while an analysis is in flight: the result must not be applied when the analysis returns
+        // (holding the analysis lock stands in for a slow analysis on a loaded machine)
+        Rig rig (sr, 512, 2, 2, false);
+        rig.set (ParamIDs::flavour, (float) charm::grit);
+        rig.set (ParamIDs::magic, 0.9f);
+        const auto drums = sig::drums (sr, 9.0, 120.0, 4);
+        rig.run (drums, drums);
+        rig.p->getUndoManager().clearUndoHistory();
+        {
+            const juce::ScopedLock sl (rig.p->getAnalysisLockForTests());
+            rig.p->startListening();
+            juce::Thread::sleep (300);   // the Listen thread wakes and blocks in its analysis
+            rig.p->cancelListening();
+        }
+        waitFor ([] { return false; }, 0.8);   // the analysis returns; any async update runs
+        const auto state = rig.p->getListenState();
+        const float magic = rig.p->getAPVTS().getRawParameterValue (ParamIDs::magic)->load();
+        const int flavour = (int) std::lround (rig.p->getAPVTS().getRawParameterValue (ParamIDs::flavour)->load());
+        report ("P12", "Cancel during an analysis: nothing is applied", state == CharmAudioProcessor::ListenState::idle
+                    && std::abs (magic - 0.9f) < 1e-4f && flavour == charm::grit && ! rig.p->getUndoManager().canUndo(),
+                "state " + juce::String ((int) state) + ", MAGIC " + juce::String (magic, 2) + ", flavour " + juce::String (flavour)
+                    + ", undo '" + rig.p->getUndoManager().getUndoDescription() + "'");
     }
     {
         Rig rig (sr, 512, 2, 2, false);
@@ -500,8 +595,26 @@ void p12Listen()
 
 void p13Rates()
 {
-    for (double sr : { 44100.0, 88200.0, 96000.0, 192000.0 })
+    // 8 and 11.025 kHz (voice, telephony, game audio projects) put Mix-Ready's 6 kHz crossover above Nyquist
+    for (double sr : { 8000.0, 11025.0, 44100.0, 88200.0, 96000.0, 192000.0 })
     {
+        {
+            // every flavour at the default MAGIC and at 1: all output finite and bounded
+            const auto in = sig::fullMix (sr, 1.5);
+            int bad = 0, runs = 0;
+            for (int f = 0; f < charm::numFlavours; ++f)
+                for (float m : { 0.4f, 1.0f })
+                {
+                    Rig rig (sr, 256);
+                    rig.set (ParamIDs::flavour, (float) f);
+                    rig.set (ParamIDs::magic, m);
+                    auto out = rig.run (in, in);
+                    ++runs;
+                    if (! finite (out[0]) || ! finite (out[1]) || peak (out[0]) > 1.0 || peak (out[1]) > 1.0) ++bad;
+                }
+            report ("P13", "sample rate " + juce::String (sr / 1000.0, 3) + " kHz: every flavour finite and <= 0 dBFS", bad == 0,
+                    juce::String (runs - bad) + " of " + juce::String (runs) + " runs");
+        }
         Rig rig (sr, 256);
         rig.head.bpm = 120.0;
         rig.set (ParamIDs::flavour, (float) charm::crystal);
@@ -515,7 +628,7 @@ void p13Rates()
         rig2.set (ParamIDs::autoGain, 0.0f);
         rig2.set (ParamIDs::duck, 0.0f);
         const double ms = firstEchoMs (rig2, sr);
-        report ("P13", "sample rate " + juce::String (sr / 1000.0, 1) + " kHz: bounded, echo on time", ok && std::abs (ms - 375.0) < 3.0,
+        report ("P13", "sample rate " + juce::String (sr / 1000.0, 3) + " kHz: bounded, echo on time", ok && std::abs (ms - 375.0) < 3.0,
                 juce::String (ms, 1) + " ms");
     }
 }
@@ -715,9 +828,8 @@ void p16Review()
                 rig.set (ParamIDs::magic, 0.0f);
                 const auto in = sine (sr, 1.0, 440.0, amp);
                 auto out = rig.run (in, in);
-                double err = 0;
-                for (size_t i = 0; i < in.size(); ++i) err = std::max (err, (double) std::abs (out[0][i] - in[i]));
-                worst = std::max (worst, dbOf (err));
+                const double err = std::max (maxAbsDiff (out[0], in, in.size()), maxAbsDiff (out[1], in, in.size()));
+                worst = std::max (worst, std::isfinite (err) ? dbOf (err) : INFINITY);
             }
         report ("P16", "MAGIC 0 transparent for 0 dBFS and +3 dBFS sines", worst < -90.0, "max deviation " + juce::String (worst, 1) + " dBFS");
     }
@@ -1024,9 +1136,8 @@ void p16Review()
             const auto in = sig::fullMix (sr, 2.0);
             outs.push_back (rig.run (in, in, block)[0]);
         }
-        double err = 0;
-        for (size_t i = 0; i < outs[0].size(); ++i) err = std::max (err, (double) std::abs (outs[0][i] - outs[1][i]));
-        report ("P16", "2048-sample host blocks == 4 x 512 (prepared for 512)", dbOf (err) < -100.0, juce::String (dbOf (err), 1) + " dB");
+        const double err = maxAbsDiff (outs[0], outs[1], outs[0].size());
+        report ("P16", "2048-sample host blocks == 4 x 512 (prepared for 512)", dbOf (err) < -100.0 && finite (outs[0]), juce::String (dbOf (err), 1) + " dB");
     }
 
     // ---- one displayed variation number is one sound
@@ -1065,8 +1176,9 @@ void p16Review()
             juce::Random r (5);
             a.setRateAndBufferSizeDetails (48000.0, 512);
             a.prepareToPlay (48000.0, 512);
-            for (auto* prm : a.getParameters())
-                if (prm != a.getBypassParameter()) prm->setValueNotifyingHost (r.nextFloat());
+            for (auto* prm : a.getParameters())   // (THROW is momentary: a session restores it released)
+                if (prm != a.getBypassParameter() && prm != a.getAPVTS().getParameter (ParamIDs::throwFx))
+                    prm->setValueNotifyingHost (r.nextFloat());
             juce::AudioBuffer<float> io (2, 512);
             juce::MidiBuffer midi;
             for (int b = 0; b < 8; ++b) { io.clear(); a.processBlock (io, midi); }
@@ -1083,8 +1195,8 @@ void p16Review()
         for (size_t i = 0; i < ra.size(); ++i)
         {
             const double d = std::abs (ra[i] - rb[i]);
-            if (d > 1e-7 && first < 0) first = (int) i;
-            err = std::max (err, d);
+            if (! (d <= 1e-7) && first < 0) first = (int) i;
+            err = std::isfinite (d) ? std::max (err, d) : INFINITY;
         }
         report ("P16", "a restored instance renders identically to the original", err < 1e-6,
                 "max difference " + juce::String (err, 7) + (first >= 0 ? ", first at sample " + juce::String (first) : juce::String()));
@@ -1199,7 +1311,10 @@ void p16Review()
                 outs.push_back (all);
             }
             for (size_t i = 0; i < outs[0].size(); ++i)
-                worst = std::max (worst, dbOf (std::abs (outs[0][i] - outs[1][i] * 100.0f)));
+            {
+                const double d = std::abs (outs[0][i] - outs[1][i] * 100.0f);
+                worst = std::isfinite (d) ? std::max (worst, dbOf (d)) : INFINITY;
+            }
         }
         report ("P16", "MAGIC 0 stays linear while Output glides (+3 dBFS sine)", worst < -90.0, juce::String (worst, 1) + " dBFS");
     }
@@ -1286,12 +1401,472 @@ void p16Review()
     }
 
     report ("P16", "reported tail covers the worst case (>= 60 s)", Rig().p->getTailLengthSeconds() >= 60.0);
+
+    // ---- fourth review round
+    {
+        // the metrics above see a NaN: an all-NaN "output" is neither silent nor identical to its input
+        const Vec in (64, 0.5f), nanOut (64, std::numeric_limits<float>::quiet_NaN());
+        report ("P16", "peak / max-difference metrics flag NaN output (no -600 dBFS pass)",
+                ! (dbOf (peak (nanOut)) < -120.0) && ! (dbOf (maxAbsDiff (nanOut, in, in.size())) < -90.0));
+    }
+    {
+        // the Output trim applies from the first sample after prepareToPlay() and after reset() (it used to
+        // glide from unity over 20 ms: the first block of a bounce or a transport restart up to 24 dB too loud)
+        const auto tone = sine (sr, 0.2, 1000.0, 0.5f);   // -6 dBFS
+        double worst = 0;
+        juce::String at;
+        for (float outDb : { -24.0f, 12.0f })
+            for (int ag = 0; ag < 2; ++ag)
+                for (int viaReset = 0; viaReset < 2; ++viaReset)
+                {
+                    Rig rig (sr);
+                    rig.set (ParamIDs::magic, 0.0f);
+                    rig.set (ParamIDs::autoGain, (float) ag);
+                    if (viaReset)
+                    {
+                        rig.run (tone, tone);   // playing at 0 dB, then a new trim and the host's reset (stop / locate)
+                        rig.set (ParamIDs::output, outDb);
+                        rig.p->reset();
+                    }
+                    else
+                    {
+                        rig.set (ParamIDs::output, outDb);
+                        rig.p->prepareToPlay (sr, 512);
+                    }
+                    auto out = rig.run (slice (tone, 0, 512), slice (tone, 0, 512));
+                    const double g = dbOf (rms (out[0], 0, 48) / rms (tone, 0, 48));   // the first 1 ms
+                    const double e = std::isfinite (g) ? std::abs (g - (double) outDb) : INFINITY;
+                    if (e >= worst) { worst = e; at = juce::String (outDb, 0) + " dB " + (viaReset ? "after reset()" : "after prepareToPlay()") + ", first ms at " + juce::String (g, 2) + " dB"; }
+                }
+        report ("P16", "Output trim applies from the first sample (prepare / reset, auto gain on / off)", worst < 0.1, "worst: " + at);
+    }
+    {
+        // a host restoring a session on another thread: the old session's undo steps must not survive into it
+        Rig src;
+        src.set (ParamIDs::magic, 0.1f);
+        juce::MemoryBlock st;
+        src.p->getStateInformation (st);
+        Rig rig;
+        auto& um = rig.p->getUndoManager();
+        um.clearUndoHistory();
+        auto* magicP = rig.p->getAPVTS().getParameter (ParamIDs::magic);
+        magicP->beginChangeGesture(); magicP->setValueNotifyingHost (0.9f); magicP->endChangeGesture();
+        const bool hadStep = um.canUndo();
+        std::thread host ([&] { rig.p->setStateInformation (st.getData(), (int) st.getSize()); });
+        host.join();
+        waitFor ([&] { return ! um.canUndo(); }, 1.0);
+        report ("P16", "a state restored off the message thread clears the undo history", hadStep && ! um.canUndo(),
+                "MAGIC " + juce::String (rig.p->getAPVTS().getRawParameterValue (ParamIDs::magic)->load(), 2)
+                    + ", undo '" + um.getUndoDescription() + "'");
+    }
+    {
+        // THROW is momentary: a session saved while it is held reopens with it released (new and old sessions)
+        Rig a;
+        a.set (ParamIDs::throwFx, 1.0f);
+        juce::MemoryBlock st;
+        a.p->getStateInformation (st);
+        Rig b;
+        b.p->setStateInformation (st.getData(), (int) st.getSize());
+        const float fromNew = b.p->getAPVTS().getRawParameterValue (ParamIDs::throwFx)->load();
+        auto xml = juce::AudioProcessor::getXmlFromBinary (st.getData(), (int) st.getSize());
+        for (auto* e : xml->getChildWithTagNameIterator ("PARAM"))
+            if (e->getStringAttribute ("id") == ParamIDs::throwFx) e->setAttribute ("value", 1.0);   // as older versions saved it
+        juce::MemoryBlock old;
+        juce::AudioProcessor::copyXmlToBinary (*xml, old);
+        Rig c;
+        c.p->setStateInformation (old.getData(), (int) old.getSize());
+        const float fromOld = c.p->getAPVTS().getRawParameterValue (ParamIDs::throwFx)->load();
+        report ("P16", "THROW is not restored latched from a session", fromNew < 0.5f && fromOld < 0.5f,
+                "new session " + juce::String (fromNew, 0) + ", old session " + juce::String (fromOld, 0));
+    }
+}
+
+//==============================================================================
+// P17: editor regressions (dialogs, presets across instances, menus, keyboard, repaint areas, tooltips)
+juce::Component* findByTitle (juce::Component& root, const juce::String& title)
+{
+    if (root.getTitle() == title) return &root;
+    for (auto* c : root.getChildren())
+        if (auto* f = findByTitle (*c, title)) return f;
+    return nullptr;
+}
+juce::Component* findByName (juce::Component& root, const juce::String& name)
+{
+    if (root.getName() == name) return &root;
+    for (auto* c : root.getChildren())
+        if (auto* f = findByName (*c, name)) return f;
+    return nullptr;
+}
+template <typename T> T* findOfType (juce::Component& root)
+{
+    if (auto* t = dynamic_cast<T*> (&root)) return t;
+    for (auto* c : root.getChildren())
+        if (auto* f = findOfType<T> (*c)) return f;
+    return nullptr;
+}
+void click (juce::Component* c)
+{
+    if (auto* b = dynamic_cast<juce::Button*> (c))
+        if (b->onClick) b->onClick();
+}
+bool hasPreset (PresetManager& pm, const juce::String& name)
+{
+    for (int i = pm.getNumFactoryPresets(); i < pm.getNumPresets(); ++i)
+        if (pm.getPreset (i).name == name) return true;
+    return false;
+}
+/** Collects the rectangles a component asks to have repainted (JUCE hands every repaint to the cached image). */
+struct DirtyRecorder : juce::CachedComponentImage
+{
+    juce::RectangleList<int> dirty;
+    bool all = false;
+    void paint (juce::Graphics&) override {}
+    bool invalidateAll() override { all = true; return true; }
+    bool invalidate (const juce::Rectangle<int>& r) override { dirty.add (r); return true; }
+    void releaseResources() override {}
+};
+
+void p17Editor()
+{
+    const double sr = 48000.0;
+    auto pump = [] (double seconds) { waitFor ([] { return false; }, seconds); };
+
+    // ---- dialogs are local to their editor (app-modal ones froze every other CHARM instance in the host)
+    {
+        Rig a (sr), b (sr);
+        std::unique_ptr<juce::AudioProcessorEditor> ea (a.p->createEditor()), eb (b.p->createEditor());
+        ea->setVisible (true);   // (as a host shows it; hit-testing starts at a visible editor)
+        eb->setVisible (true);
+        auto* ha = findOfType<HeaderBar> (*ea);
+        ha->showSaveDialog();
+        auto* dlg = ha->getOpenDialog();
+        auto* magic = findOfType<MagicKnob> (*ea);
+        const auto atKnob = ea->getComponentAt (ea->getLocalPoint (magic, magic->getLocalBounds().getCentre()));
+        report ("P17", "Save dialog blocks only its own editor (not another instance, nothing app-modal)",
+                dlg != nullptr && ! eb->isCurrentlyBlockedByAnotherModalComponent() && ! ea->isCurrentlyBlockedByAnotherModalComponent()
+                    && ! dlg->isCurrentlyModal() && ea->isParentOf (dlg) && (atKnob == dlg || dlg->isParentOf (atKnob)),
+                juce::String ("other editor blocked: ") + (eb->isCurrentlyBlockedByAnotherModalComponent() ? "yes" : "no"));
+
+        // keyboard: Return in the name field saves, Escape cancels (nothing written)
+        const auto tag = "CharmTests " + juce::String::toHexString (juce::Random::getSystemRandom().nextInt());
+        const auto saved = PresetManager::userPresetFileFor (tag + " Return"), cancelled = PresetManager::userPresetFileFor (tag + " Escape");
+        auto* field = dlg != nullptr ? findOfType<juce::TextEditor> (*dlg) : nullptr;
+        if (field != nullptr)
+        {
+            field->setText (tag + " Return");
+            field->keyPressed (juce::KeyPress (juce::KeyPress::returnKey));
+            waitFor ([&] { return ha->getOpenDialog() == nullptr; }, 1.0);
+        }
+        const bool returnSaved = field != nullptr && ha->getOpenDialog() == nullptr && saved.existsAsFile()
+                                 && a.p->getPresets().getCurrentName() == tag + " Return";
+        ha->showSaveDialog();
+        if (auto* f2 = ha->getOpenDialog() != nullptr ? findOfType<juce::TextEditor> (*ha->getOpenDialog()) : nullptr)
+        {
+            f2->setText (tag + " Escape");
+            f2->keyPressed (juce::KeyPress (juce::KeyPress::escapeKey));
+            waitFor ([&] { return ha->getOpenDialog() == nullptr; }, 1.0);
+        }
+        const bool escapeCancelled = ha->getOpenDialog() == nullptr && ! cancelled.existsAsFile();
+        ha->showAbout();
+        const bool aboutOpen = ha->getOpenDialog() != nullptr;
+        if (aboutOpen) ha->getOpenDialog()->keyPressed (juce::KeyPress (juce::KeyPress::escapeKey));
+        report ("P17", "dialog keys: Return saves, Escape cancels (Save and About)", returnSaved && escapeCancelled && aboutOpen && ha->getOpenDialog() == nullptr);
+        saved.deleteFile();
+        cancelled.deleteFile();
+
+        // the editor is deleted (host closes the window) with a dialog open: nothing dangles, nothing stays blocked
+        ha->showSaveDialog();
+        ea.reset();
+        pump (0.1);
+        std::unique_ptr<juce::AudioProcessorEditor> ea2 (a.p->createEditor());
+        auto* ha2 = findOfType<HeaderBar> (*ea2);
+        ha2->showAbout();
+        const bool again = ha2->getOpenDialog() != nullptr;
+        ea2.reset();   // ... and closed while its dialog's own close is still pending
+        pump (0.1);
+        report ("P17", "editor deleted with a dialog open: clean, other instances unaffected",
+                again && ! eb->isCurrentlyBlockedByAnotherModalComponent());
+    }
+
+    // ---- popup menus use the CHARM look (the menu window takes the menu's look and feel, not the target's)
+    {
+        Rig a (sr);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (a.p->createEditor());
+        bool themed = true;
+        juce::String detail;
+        for (const char* button : { "Preset", "Menu" })
+        {
+            click (findByName (*ed, button));
+            auto* mcm = juce::ModalComponentManager::getInstance();
+            auto* menu = mcm->getNumModalComponents() > 0 ? mcm->getModalComponent (0) : nullptr;
+            const bool ok = menu != nullptr && dynamic_cast<CharmLookAndFeel*> (&menu->getLookAndFeel()) != nullptr
+                         && menu->findColour (juce::PopupMenu::backgroundColourId) == Theme::bg2;
+            themed = themed && ok;
+            detail << button << ": " << (menu == nullptr ? juce::String ("no menu")
+                                                         : menu->findColour (juce::PopupMenu::backgroundColourId).toDisplayString (true)) << "  ";
+            juce::PopupMenu::dismissAllActiveMenus();
+            pump (0.05);
+        }
+        report ("P17", "preset and main menus are drawn with the CHARM look and feel", themed, detail);
+    }
+
+    // ---- presets saved by another instance appear (menu, next / previous), selection kept by identity,
+    //      a detached session attaches once its file appears
+    {
+        const auto tag = "CharmTests " + juce::String::toHexString (juce::Random::getSystemRandom().nextInt());
+        auto file = [&] (const char* suffix) { return PresetManager::userPresetFileFor (tag + suffix); };
+        auto cleanup = [&] { for (auto* sfx : { " A", " B", " C", " D" }) file (sfx).deleteFile(); };
+        cleanup();
+        Rig a (sr), b (sr), c (sr), d (sr);
+        std::unique_ptr<juce::AudioProcessorEditor> eb (b.p->createEditor()), ec (c.p->createEditor()), ed (d.p->createEditor());
+        auto& pa = a.p->getPresets();
+        auto& pb = b.p->getPresets();
+
+        pa.saveUser (tag + " B");
+        const bool unknownBefore = ! hasPreset (pb, tag + " B");
+        click (findByName (*eb, "Preset"));   // opening the menu rescans
+        juce::PopupMenu::dismissAllActiveMenus();
+        pump (0.05);
+        const bool listed = hasPreset (pb, tag + " B");
+        report ("P17", "a preset saved in another instance is in the menu", unknownBefore && listed);
+
+        for (int i = 0; i < pb.getNumPresets(); ++i)
+            if (pb.getPreset (i).name == tag + " B") pb.load (i);
+        pa.saveUser (tag + " A");   // sorts before B: B's index moves
+        click (findByName (*eb, "Preset"));
+        juce::PopupMenu::dismissAllActiveMenus();
+        pump (0.05);
+        const auto& sel = pb.getPreset (pb.getCurrentIndex());
+        report ("P17", "a rescan keeps the selected preset (by file, not by index)",
+                hasPreset (pb, tag + " A") && ! pb.isDetached() && sel.file == file (" B"), pb.getCurrentName());
+
+        auto& pc = c.p->getPresets();
+        pa.saveUser (tag + " C");
+        const bool cUnknown = ! hasPreset (pc, tag + " C");
+        click (findByName (*ec, "Next preset"));
+        report ("P17", "Next / Previous reach presets saved elsewhere", cUnknown && hasPreset (pc, tag + " C"));
+
+        juce::MemoryBlock st;
+        a.p->getStateInformation (st);
+        auto xml = juce::AudioProcessor::getXmlFromBinary (st.getData(), (int) st.getSize());
+        xml->setAttribute ("presetName", tag + " D");
+        xml->setAttribute ("presetFactory", false);
+        juce::AudioProcessor::copyXmlToBinary (*xml, st);
+        d.p->setStateInformation (st.getData(), (int) st.getSize());
+        auto& pd = d.p->getPresets();
+        const bool detachedFirst = pd.isDetached();
+        pa.saveUser (tag + " D");
+        auto* ced = dynamic_cast<CharmAudioProcessorEditor*> (ed.get());
+        for (int k = 0; k < 70 && ced != nullptr; ++k) ced->refreshFromProcessor();   // ~1 s of the header's poll
+        report ("P17", "a detached session attaches when its preset file appears", detachedFirst && ! pd.isDetached()
+                    && pd.getPreset (pd.getCurrentIndex()).file == file (" D"), pd.getCurrentName());
+        cleanup();
+    }
+
+    // ---- keyboard: every fine-tune control is reachable with Tab and operable with keys
+    {
+        Rig rig (sr);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (rig.p->createEditor());
+        auto traverser = ed->createKeyboardFocusTraverser();
+        const auto order = traverser->getAllComponents (ed.get());
+        juce::StringArray missing;
+        for (const char* title : { "Tone", "Mix", "Mix-Ready", "Output", "Tempo", "Throw" })
+        {
+            auto* c = findByTitle (*ed, title);
+            if (c == nullptr || std::find (order.begin(), order.end(), c) == order.end()) missing.add (title);
+        }
+        report ("P17", "Tab reaches Tone, Mix, Mix-Ready, Output, Tempo and Throw", missing.isEmpty(),
+                missing.isEmpty() ? juce::String (order.size()) + " focusable controls" : "missing: " + missing.joinIntoString (", "));
+
+        auto& ap = rig.p->getAPVTS();
+        auto& um = rig.p->getUndoManager();
+        um.clearUndoHistory();
+        auto plain = [&] (const char* id) { return ap.getRawParameterValue (id)->load(); };
+        auto key = [] (juce::Component* c, int code) { return c != nullptr && c->keyPressed (juce::KeyPress (code)); };
+        auto* tone = findByTitle (*ed, "Tone");
+        const float tone0 = plain (ParamIDs::tone);
+        for (int i = 0; i < 3; ++i) key (tone, juce::KeyPress::rightKey);
+        const float tone1 = plain (ParamIDs::tone);
+        pump (0.6);   // the key burst ends: one gesture
+        const bool oneStep = um.canUndo() && um.getUndoDescription() == "Change Tone";
+        um.undo();
+        const bool toneOk = std::abs (tone1 - tone0 - 0.06f) < 1.0e-3f && oneStep && std::abs (plain (ParamIDs::tone) - tone0) < 1.0e-6f;
+
+        auto* out = findByTitle (*ed, "Output");
+        key (out, juce::KeyPress::homeKey);
+        const float outMin = plain (ParamIDs::output);
+        key (out, juce::KeyPress::endKey);
+        const float outMax = plain (ParamIDs::output);
+        key (out, juce::KeyPress::deleteKey);
+        const bool outOk = outMin < -23.9f && outMax > 23.9f && std::abs (plain (ParamIDs::output)) < 1.0e-3f;
+
+        auto* tempo = findByTitle (*ed, "Tempo");
+        rig.set (ParamIDs::sync, 0.0f);
+        const float bpm0 = plain (ParamIDs::bpm);
+        key (tempo, juce::KeyPress::pageUpKey);
+        const bool bpmUp = std::abs (plain (ParamIDs::bpm) - bpm0 - 10.0f) < 1.0e-3f;
+        key (tempo, juce::KeyPress::returnKey);
+        auto* typed = tempo != nullptr ? findOfType<juce::TextEditor> (*tempo) : nullptr;
+        const bool editorOpens = typed != nullptr && typed->isVisible();
+
+        auto* pad = findByTitle (*ed, "Throw");
+        key (pad, juce::KeyPress::spaceKey);
+        const float held = plain (ParamIDs::throwFx);
+        if (pad != nullptr) pad->keyStateChanged (false);   // the key went up
+        const bool throwOk = held > 0.5f && plain (ParamIDs::throwFx) < 0.5f;
+        pump (0.6);
+        report ("P17", "keys: arrows (one undo step), Home / End / Delete, Page Up, Return types, Space throws",
+                toneOk && outOk && bpmUp && editorOpens && throwOk,
+                "tone +" + juce::String (tone1 - tone0, 3) + (oneStep ? " (1 step)" : " (not 1 step)") + ", output " + juce::String (outMin, 1) + " / "
+                    + juce::String (outMax, 1) + ", tempo +" + juce::String (plain (ParamIDs::bpm) - bpm0, 1) + ", throw " + juce::String (held, 0));
+
+        // under host sync the tempo field reads the host's tempo to a screen reader, read-only
+        charm::CharmTelemetry t;
+        t.hostTempo = true; t.bpm = 124.0f;
+        if (auto* panel = findOfType<ControlPanel> (*ed)) panel->setTelemetry (t);
+        auto handler = tempo != nullptr ? tempo->createAccessibilityHandler() : nullptr;
+        auto* value = handler != nullptr ? handler->getValueInterface() : nullptr;
+        report ("P17", "tempo field under host sync: screen reader gets the host tempo, read-only",
+                value != nullptr && value->isReadOnly() && value->getCurrentValueAsString().contains ("124.0"),
+                value != nullptr ? "'" + value->getCurrentValueAsString() + "'" : juce::String ("no value interface"));
+    }
+
+    // ---- bottom strip: what it asks to repaint covers everything that changes (the bar captions change colour)
+    {
+        BottomStrip strip;
+        strip.setBounds (0, 0, 852, 54);
+        strip.setVisible (true);
+        auto* rec = new DirtyRecorder();
+        strip.setCachedComponentImage (rec);   // (owned by the strip)
+        charm::CharmTelemetry idle, busy;
+        idle.inDb = idle.outDb = -100.0f; idle.inLufs = idle.outLufs = -70.0f;
+        busy = idle;
+        busy.drive = 0.8f; busy.echo = 0.6f; busy.space = 0.7f; busy.motion = 0.5f; busy.width = 0.6f;
+        for (int k = 0; k < 10; ++k) strip.setTelemetry (idle);
+        auto screen = strip.createComponentSnapshot (strip.getLocalBounds());
+        int worstDiff = 0;
+        for (const auto* phase : { &busy, &idle })
+        {
+            for (int frame = 0; frame < 25; ++frame)
+            {
+                rec->dirty.clear(); rec->all = false;
+                juce::Thread::sleep (40);
+                strip.setTelemetry (*phase);
+                if (! rec->all && rec->dirty.isEmpty()) continue;
+                const auto full = strip.createComponentSnapshot (strip.getLocalBounds());
+                juce::Graphics g (screen);   // what a host repaints: only the invalidated areas
+                if (! rec->all) g.reduceClipRegion (rec->dirty);
+                g.drawImageAt (full, 0, 0);
+            }
+            const auto truth = strip.createComponentSnapshot (strip.getLocalBounds());
+            int differing = 0;
+            for (int y = 0; y < truth.getHeight(); ++y)
+                for (int x = 0; x < truth.getWidth(); ++x)
+                {
+                    const auto p = screen.getPixelAt (x, y), q = truth.getPixelAt (x, y);
+                    if (std::abs ((int) p.getRed() - (int) q.getRed()) + std::abs ((int) p.getGreen() - (int) q.getGreen())
+                        + std::abs ((int) p.getBlue() - (int) q.getBlue()) > 6) ++differing;
+                }
+            worstDiff = std::max (worstDiff, differing);
+        }
+        report ("P17", "bottom strip: incremental repaints match a full repaint (MAGIC up, then back to 0)", worstDiff == 0,
+                juce::String (worstDiff) + " stale pixels");
+    }
+
+    // ---- tooltips are drawn with the layout their box was sized for (no squashed single line in a 2-line box)
+    {
+        Rig rig (sr);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (rig.p->createEditor());
+        juce::StringArray tips;
+        std::function<void (juce::Component&)> collect = [&] (juce::Component& c)
+        {
+            if (auto* tc = dynamic_cast<juce::TooltipClient*> (&c))
+                if (tc->getTooltip().isNotEmpty()) tips.addIfNotAlreadyThere (tc->getTooltip());
+            for (auto* ch : c.getChildren()) collect (*ch);
+        };
+        collect (*ed);
+        CharmLookAndFeel lnf;
+        auto inkRows = [] (const juce::Image& img)   // rows holding the (bright) text ink
+        {
+            int top = img.getHeight(), bottom = -1;
+            for (int y = 0; y < img.getHeight(); ++y)
+                for (int x = 0; x < img.getWidth(); ++x)
+                    if (img.getPixelAt (x, y).getBrightness() > 0.55f) { top = std::min (top, y); bottom = std::max (bottom, y); break; }
+            return juce::Range<int> (top, bottom + 1);
+        };
+        auto render = [&] (const juce::String& tip, juce::Rectangle<int>& box)
+        {
+            box = lnf.getTooltipBounds (tip, { 0, 0 }, { 0, 0, 4000, 4000 });
+            juce::Image img (juce::Image::ARGB, box.getWidth(), box.getHeight(), true);
+            juce::Graphics g (img);
+            lnf.drawTooltip (g, tip, box.getWidth(), box.getHeight());
+            return img;
+        };
+        juce::Rectangle<int> box;
+        const int oneLineInk = inkRows (render ("Hg", box)).getLength();
+        int bad = 0, multi = 0;
+        juce::String worst;
+        for (const auto& tip : tips)
+        {
+            juce::AttributedString s;   // the box's own sizing layout (balanced, 260 units)
+            s.append (tip, Theme::font (12.5f));
+            juce::TextLayout tl;
+            tl.createLayoutWithBalancedLineLengths (s, 260.0f);
+            const auto img = render (tip, box);
+            const auto ink = inkRows (img);
+            const bool fits = ink.getStart() >= 2 && ink.getEnd() <= box.getHeight() - 2;
+            const bool usesLines = tl.getNumLines() < 2 || ink.getLength() > oneLineInk * 3 / 2;
+            if (tl.getNumLines() >= 2) ++multi;
+            if (! fits || ! usesLines)
+            {
+                ++bad;
+                worst = tip.substring (0, 40) + "... (" + juce::String (tl.getNumLines()) + " lines, ink " + juce::String (ink.getLength()) + " px)";
+            }
+        }
+        report ("P17", "every UI tooltip is drawn on the lines its box was sized for", bad == 0 && multi > 0 && tips.size() > 10,
+                juce::String (tips.size()) + " tips, " + juce::String (multi) + " multi-line" + (bad > 0 ? ", bad: " + worst : juce::String()));
+    }
 }
 } // namespace
 
 //==============================================================================
+#if JUCE_LINUX
+/** Bare Xvfb (xvfb-run, CI) runs no window manager, so the EWMH atoms JUCE looks up "only if they exist" are missing:
+    JUCE then sets window properties with atom 0 and the X server aborts the process (BadAtom) as soon as a popup
+    menu opens (P17). Interning them first, as any window manager does at start-up, lets windows open as on a
+    desktop. libX11 is loaded at run time (JUCE does the same), and the connection stays open: Xvfb resets, dropping
+    the atoms, when its last client disconnects. */
+void internWindowManagerAtoms()
+{
+    if (juce::SystemStats::getEnvironmentVariable ("DISPLAY", {}).isEmpty()) return;
+    void* x11 = dlopen ("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
+    if (x11 == nullptr) return;
+    using OpenFn = void* (*) (const char*);
+    using InternFn = unsigned long (*) (void*, const char*, int);
+    using SyncFn = int (*) (void*, int);
+    auto openDisplay = reinterpret_cast<OpenFn> (dlsym (x11, "XOpenDisplay"));
+    auto intern = reinterpret_cast<InternFn> (dlsym (x11, "XInternAtom"));
+    auto sync = reinterpret_cast<SyncFn> (dlsym (x11, "XSync"));
+    if (openDisplay == nullptr || intern == nullptr || sync == nullptr) return;
+    void* display = openDisplay (nullptr);
+    if (display == nullptr) return;
+    for (const char* n : { "WM_PROTOCOLS", "WM_TAKE_FOCUS", "WM_DELETE_WINDOW", "_NET_WM_PING", "WM_CHANGE_STATE", "WM_STATE",
+                           "_NET_WM_WINDOW_TYPE", "_NET_WM_STATE", "_NET_WM_STATE_HIDDEN", "_NET_WM_WINDOW_TYPE_NORMAL",
+                           "_NET_WM_WINDOW_TYPE_COMBO", "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_WINDOW_TYPE_DIALOG", "_MOTIF_WM_HINTS",
+                           "_NET_WM_NAME", "_NET_WM_ICON", "_NET_FRAME_EXTENTS", "_NET_WM_STATE_ABOVE", "_NET_WM_STATE_FULLSCREEN",
+                           "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
+                           "_NET_WM_WINDOW_TYPE_POPUP_MENU", "_NET_WM_WINDOW_TYPE_TOOLTIP", "_NET_WM_WINDOW_TYPE_NOTIFICATION",
+                           "_NET_WM_WINDOW_OPACITY", "_NET_WM_STATE_MODAL", "_NET_SUPPORTED" })
+        intern (display, n, 0);
+    sync (display, 0);
+}
+#endif
+
 int main (int argc, char** argv)
 {
+   #if JUCE_LINUX
+    internWindowManagerAtoms();
+   #endif
     juce::ScopedJuceInitialiser_GUI juceInit;
     juce::String filter;
     for (int i = 1; i < argc; ++i)
@@ -1304,7 +1879,7 @@ int main (int argc, char** argv)
         { "P1", p1Transparency }, { "P2", p2Grid }, { "P3", p3Loudness }, { "P4", p4Tempo }, { "P5", p5Throw },
         { "P6", p6Bypass }, { "P7", p7Layouts }, { "P8", p8Duck }, { "P9", p9Cpu }, { "P10", p10Alloc },
         { "P11", p11State }, { "P12", p12Listen }, { "P13", p13Rates }, { "P14", p14Torture }, { "P15", p15Editor },
-        { "P16", p16Review },
+        { "P16", p16Review }, { "P17", p17Editor },
     };
     for (const auto& t : tests)
     {

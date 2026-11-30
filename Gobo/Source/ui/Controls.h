@@ -36,6 +36,7 @@ private:
     void sliderValueChanged (juce::Slider*) override;
     void updateValueText();
 
+    juce::AudioProcessorValueTreeState& apvts;
     juce::RangedAudioParameter* param = nullptr;
     juce::Slider slider;
     juce::Label value;
