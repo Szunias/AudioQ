@@ -35,7 +35,7 @@ jobs:
         run: cmake -S Charm -B Charm/build -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
-        run: cmake --build Charm/build --config Release --parallel
+        run: cmake --build Charm/build --config Release --parallel 4   # bounded: unbounded make -j ran the runner out of memory
 
       - name: DSP unit tests
         run: ctest --test-dir Charm/build -C Release -R unit_ --output-on-failure

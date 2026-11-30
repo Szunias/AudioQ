@@ -35,7 +35,7 @@ jobs:
         run: cmake -S Gobo -B Gobo/build -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
-        run: cmake --build Gobo/build --config Release --parallel --target Gobo_VST3 Gobo_Standalone GoboTests GoboHostValidator GoboRender
+        run: cmake --build Gobo/build --config Release --parallel 4 --target Gobo_VST3 Gobo_Standalone GoboTests GoboHostValidator GoboRender
 
       - name: Measured test suite (Linux)
         if: runner.os == 'Linux'
