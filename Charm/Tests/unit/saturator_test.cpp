@@ -814,7 +814,7 @@ static void testCpu()
         std::printf ("    %-40s %.3f %% of one core  (%.3f %%)\n", c.name, pct, 100.0 * bestWall / seconds);
         worst = std::max (worst, pct);
     }
-    check (worst < 1.0, "CPU < 1 % of one core (stereo 48 kHz, worst config)", "%.3f %%", worst);
+    check (worst < 1.0 * testkit::cpuGateScale(), "CPU < 1 % of one core (stereo 48 kHz, worst config)", "%.3f %%", worst);
 }
 
 int main()

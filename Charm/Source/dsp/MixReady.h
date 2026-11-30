@@ -50,9 +50,25 @@ namespace charm
 {
 namespace mixready_detail
 {
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && ! defined (CHARM_MIXREADY_SSE_STRUCT)
 typedef float F4 __attribute__ ((vector_size (16)));
 inline F4 make4 (float a, float b, float c, float d) noexcept { F4 v = { a, b, c, d }; return v; }
+#elif defined(__SSE__) || defined(_M_X64) || defined(_M_AMD64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
+}} // (namespaces reopened below: the intrinsics header must be included at global scope)
+#include <xmmintrin.h>
+namespace charm { namespace mixready_detail {
+// MSVC (no vector extensions): the same four lanes in one SSE register.
+struct alignas (16) F4
+{
+    union { __m128 m; float v[4]; };   // lane access (supported by MSVC, GCC and Clang)
+    float& operator[] (int i) noexcept { return v[i]; }
+    float operator[] (int i) const noexcept { return v[i]; }
+};
+inline F4 make4 (float a, float b, float c, float d) noexcept { return { _mm_setr_ps (a, b, c, d) }; }
+inline F4 operator+ (F4 a, F4 b) noexcept { return { _mm_add_ps (a.m, b.m) }; }
+inline F4 operator- (F4 a, F4 b) noexcept { return { _mm_sub_ps (a.m, b.m) }; }
+inline F4 operator* (F4 a, F4 b) noexcept { return { _mm_mul_ps (a.m, b.m) }; }
+inline F4& operator+= (F4& a, F4 b) noexcept { a.m = _mm_add_ps (a.m, b.m); return a; }
 #else
 struct alignas (16) F4
 {

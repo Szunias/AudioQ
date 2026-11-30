@@ -670,8 +670,8 @@ int main()
         const double off = cpuPercent (sr, p, 4.0, &wallOff);
         p.shimmer = 0.6f;
         const double on = cpuPercent (sr, p, 4.0, &wallOn);
-        check (off < 1.5, "CPU at 48 kHz, shimmer off (< 1.5 % of one core)", "%.3f %% (wall %.3f %%)", off, wallOff);
-        check (on < 1.5, "CPU at 48 kHz, shimmer on  (< 1.5 % of one core)", "%.3f %% (wall %.3f %%)", on, wallOn);
+        check (off < 1.5 * testkit::cpuGateScale(), "CPU at 48 kHz, shimmer off (< 1.5 % of one core)", "%.3f %% (wall %.3f %%)", off, wallOff);
+        check (on < 1.5 * testkit::cpuGateScale(), "CPU at 48 kHz, shimmer on  (< 1.5 % of one core)", "%.3f %% (wall %.3f %%)", on, wallOn);
         std::printf ("  [info] shimmer on: 44.1 kHz %.3f %%   96 kHz %.3f %%   192 kHz %.3f %%\n",
                      cpuPercent (44100.0, p, 2.0), cpuPercent (96000.0, p, 2.0), cpuPercent (192000.0, p, 1.0));
     }

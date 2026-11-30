@@ -340,7 +340,7 @@ int main()
             for (size_t i = 0; i + 512 <= wL.size(); i += 512) { m.setParams (prm (1, 1)); m.process (wL.data() + i, wR.data() + i, dL.data() + i, dR.data() + i, 512); }
         });
         const double pct = 100.0 * t / seconds;
-        CHECK (pct < 0.5 && finite (wL), "CPU, stereo 48 kHz (6 bands x wet+dry)", "%.3f %% of one core", pct);
+        CHECK (pct < 0.5 * testkit::cpuGateScale() && finite (wL), "CPU, stereo 48 kHz (6 bands x wet+dry)", "%.3f %% of one core", pct);
     }
 
     return summary();

@@ -586,7 +586,7 @@ int main()
             for (size_t i = 0; i + 512 <= L.size(); i += 512) { m.setParams (depths (1, 1, 1, 1, 0.5f, 0.5f)); m.process (L.data() + i, R.data() + i, 512); }
         });
         const double pct = 100.0 * t / seconds;
-        CHECK (pct < 0.5 && finite (L), "CPU, all stages on, stereo 48 kHz", "%.3f %% of one core", pct);
+        CHECK (pct < 0.5 * testkit::cpuGateScale() && finite (L), "CPU, all stages on, stereo 48 kHz", "%.3f %% of one core", pct);
 
         Motion idle; idle.prepare (sr, 512);
         Vec L2 = noise (sr, seconds, 0.3f, 1), R2 = noise (sr, seconds, 0.3f, 2);

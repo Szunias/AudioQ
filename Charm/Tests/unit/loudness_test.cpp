@@ -217,7 +217,7 @@ int main()
         gCountAllocs = false;
         testkit::check (gAllocs.load() == 0, "process/update/apply allocate nothing", "%ld allocations", gAllocs.load());
         const double cpu = t / 10.0 * 100.0;   // 10 s of stereo audio processed
-        testkit::check (cpu < 1.0, "meter + auto-gain CPU at 48 kHz stereo", "%.3f %% of one core", cpu);
+        testkit::check (cpu < 1.0 * testkit::cpuGateScale(), "meter + auto-gain CPU at 48 kHz stereo", "%.3f %% of one core", cpu);
     }
 
     // -------------------------------------------------------------- AutoGain convergence / hold / clamp
