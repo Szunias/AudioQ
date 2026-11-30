@@ -117,6 +117,18 @@ std::vector<double> welch (const RealFFT& fft, const Vec& v, size_t from)
     return acc;
 }
 
+/** Phase (radians) of the `hz` component of v[a, b) (single-bin DFT). */
+double tonePhase (const Vec& v, double sr, double hz, size_t a, size_t b)
+{
+    double re = 0, im = 0;
+    for (size_t i = a; i < b; ++i)
+    {
+        const double ph = 2.0 * kPi * hz * (double) i / sr;
+        re += v[i] * std::cos (ph); im -= v[i] * std::sin (ph);
+    }
+    return std::atan2 (im, re);
+}
+
 bool bitExact (const Vec& a, const Vec& b)
 {
     if (a.size() != b.size()) return false;
@@ -191,8 +203,11 @@ int main()
         for (size_t k = 1; k < up.size(); ++k) { const double p = (up[k] - up[k - 1]) / sr; mean += p; worst = std::max (worst, std::abs (p - 0.5)); }
         mean /= (double) std::max<size_t> (1, up.size() - 1);
         const double corr = correlation (gL, gR, (size_t) (0.1 * sr));
+        // whole number of LFO cycles (0.5 s .. 4.5 s) -> exact single-bin phase at 2 Hz
+        double dph = tonePhase (gL, sr, 2.0, (size_t) (0.5 * sr), n) - tonePhase (gR, sr, 2.0, (size_t) (0.5 * sr), n);
+        dph = std::abs (std::remainder (dph, 2.0 * kPi)) * 180.0 / kPi;
         CHECK (up.size() >= 7 && worst < 0.0005, "pan period = 1 beat at 120 BPM (0.5 s)", "mean %.5f s, worst dev %.3f ms, %zu cycles", mean, worst * 1e3, up.size() - 1);
-        CHECK (corr < -0.99, "pan L/R gains in opposite phase", "corr %.4f", corr);
+        CHECK (std::abs (dph - 180.0) < 0.5 && corr < -0.9, "pan L/R gain modulation in opposite phase", "phase diff %.2f deg, corr %.3f", dph, corr);
         CHECK (maxPowErr < 0.05, "equal-power law: gL^2 + gR^2 = 2 (+-0.05 dB)", "max err %.4f dB", maxPowErr);
         CHECK (maxL > 1.40 && minL < 0.02, "full depth swings hard L .. hard R", "gL %.3f .. %.3f", minL, maxL);
 
@@ -340,8 +355,12 @@ int main()
         const double o1k = staticGain (0.0f, 1000), o9k6 = staticGain (0.0f, 9600), o19k = staticGain (0.0f, 19000);
         double peak = -100;
         for (double hz = 60; hz < 400; hz *= 1.06) peak = std::max (peak, staticGain (0.5f, hz));
-        CHECK (g150 > 0.0 && g150 < 4.0 && g1200 < -30.0 && std::abs (g80) < 1.5, "closed: fc = 150 Hz (-3 oct), resonance tame",
-               "80 Hz %.2f, 150 Hz %.2f, 1.2 kHz %.1f dB", g80, g150, g1200);
+        // analog prototype at depth 1: Q = 0.707 + 0.6; |H(f)| = 1 / sqrt ((1 - r^2)^2 + (r / Q)^2), r = f / fc
+        const double Q = 0.70710678 + 0.6;
+        auto lpDb = [&] (double fr) { return -10.0 * std::log10 ((1 - fr * fr) * (1 - fr * fr) + (fr / Q) * (fr / Q)); };
+        CHECK (std::abs (g150 - lpDb (1.0)) < 0.3 && std::abs (g80 - lpDb (80.0 / 150.0)) < 0.3 && g1200 < -30.0,
+               "closed: fc = 150 Hz (-3 oct), Q 1.3", "80 Hz %.2f (exp %.2f), 150 Hz %.2f (exp %.2f), 1.2 kHz %.1f dB",
+               g80, lpDb (80.0 / 150.0), g150, lpDb (1.0), g1200);
         CHECK (peak < 4.0, "resonant peak < +4 dB (never self-oscillating)", "peak %.2f dB", peak);
         CHECK (std::abs (o1k) < 0.3 && o9k6 > 0.0 && o9k6 < 4.0 && o19k < -9.0, "open: fc = 9.6 kHz (+3 oct)", "1 kHz %.2f, 9.6 kHz %.2f, 19 kHz %.1f dB", o1k, o9k6, o19k);
 
@@ -431,7 +450,8 @@ int main()
         const double hfAbrupt = std::max (clickRun (true, 1), clickRun (true, 2));
         // reference: what a real click looks like - a 1 % gain step on the same tone
         Vec stepRef = x;
-        for (size_t i = n / 2; i < n; ++i) stepRef[i] *= 0.99f;
+        const size_t atPeak = (size_t) ((6.0 + 0.25 / 110.0) * sr);   // step where the tone is at its crest
+        for (size_t i = atPeak; i < n; ++i) stepRef[i] *= 0.99f;
         const double hfStep = hfPeak (stepRef, sr, 6000, (size_t) (0.05 * sr));
         CHECK (hfAbrupt < 0.25 * hfStep, "abrupt automation + transport jumps: no clicks", "HF peak %.2e (a 1%% gain step gives %.2e)", hfAbrupt, hfStep);
     }

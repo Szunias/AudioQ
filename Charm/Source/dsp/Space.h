@@ -142,6 +142,7 @@ public:
         const float maxLen = kBaseLen[kLines - 1] * kMaxScale * srScale + kModDepth * srScale + 16.0f;
         for (auto& l : lines) l.prepare ((int) std::ceil (maxLen));
 
+        for (int i = 0; i < kLines; ++i) loopAp[i].prepare (std::max (2, (int) std::lround (kLoopApMs[i] * 0.001f * sr)));
         preL.prepare ((int) std::ceil (0.25f * sr) + 4);
         preR.prepare ((int) std::ceil (0.25f * sr) + 4);
 
@@ -177,6 +178,7 @@ public:
     {
         if (! prepared) return;
         for (auto& l : lines) l.reset();
+        for (auto& a : loopAp) a.reset();
         preL.reset(); preR.reset();
         for (int s = 0; s < kDiffStages; ++s) { apL[s].reset(); apR[s].reset(); }
         hpL.reset(); hpR.reset();
@@ -327,7 +329,8 @@ private:
             const double dNew = (double) len + (double) mod;
 
             // Per-pass amplitude for RT60: g = 10^(-3 len / (sr T60)) = exp(-ln(1000) len / (sr T60)).
-            const float g = std::exp (-6.907755f * len / (sr * T60));
+            const float loopLen = len + (float) loopAp[i].delay;   // the allpass adds its mean group delay
+            const float g = std::exp (-6.907755f * loopLen / (sr * T60));
 
             // Jot damping: H_i(z) = g (1 - b) / (1 - b z^-1). DC gain g realises T60 exactly; b is chosen so the
             // extra power loss per pass at w_ref is L = 10^(-6 len hfExtra / (sr T60)), i.e. RT(w_ref) = T60 hfRatio
@@ -336,7 +339,7 @@ private:
             float b = 0.0f;
             if (hfExtra > 1.0e-5f)
             {
-                const float L = std::max (std::pow (10.0f, -0.6f * len * hfExtra / (sr * T60)), kMinHfLoss);
+                const float L = std::max (std::pow (10.0f, -0.6f * loopLen * hfExtra / (sr * T60)), kMinHfLoss);
                 if (L < 0.9999999f)
                 {
                     const float A = (1.0f - L * cosRef) / (1.0f - L);
@@ -459,8 +462,23 @@ private:
             // 0.75 "self" path to another line, so no line recirculates into itself (no flutter combs).
             const float q = (2.0f / (float) kLines) * sum;
             const float ia = ul * kInNorm, ib = ur * kInNorm;
+#ifndef SPACE_MIX
+#define SPACE_MIX 3
+#endif
+#if SPACE_MIX == 100
+            { // H4 (x) butterfly
+              float a0 = lp[0], a1 = lp[1], a2 = lp[2], a3 = lp[3], b0 = lp[4], b1 = lp[5], b2 = lp[6], b3 = lp[7];
+              const float qa = 0.5f * (a0 + a1 + a2 + a3), qb = 0.5f * (b0 + b1 + b2 + b3);
+              a0 -= qa; a1 -= qa; a2 -= qa; a3 -= qa; b0 -= qb; b1 -= qb; b2 -= qb; b3 -= qb;
+              const float r = 0.70710678f;
+              float m[8] = { r*(a0+b0), r*(a0-b0), r*(a1+b1), r*(a1-b1), r*(a2+b2), r*(a2-b2), r*(a3+b3), r*(a3-b3) };
+              for (int i = 0; i < kLines; ++i) lines[i].push (m[(i + 3) & 7] + kInA[i] * ia + kInB[i] * ib);
+            }
+            (void) q;
+#else
             for (int i = 0; i < kLines; ++i)
-                lines[i].push (lp[(i + 3) & (kLines - 1)] - q + kInA[i] * ia + kInB[i] * ib);
+                lines[i].push (loopAp[i].process (lp[(i + SPACE_MIX) & (kLines - 1)] - q + kInA[i] * ia + kInB[i] * ib, kLoopApG));
+#endif
 
             // ---- stereo output. Main taps: line outputs with two orthogonal sign vectors (Hadamard rows 3, 4).
             // Extra taps inside each line (at a different fraction of its length for L and R): 3x the echo
@@ -513,7 +531,11 @@ private:
     static constexpr int kCtrl = 32;            // control-rate period (samples); everything is ramped per sample
     static constexpr int kDiffStages = 4;
     // Line lengths at 48 kHz for size 0.5: primes spaced geometrically over ~1.1 octaves (23 .. 51 ms).
+#ifdef SPACE_BASELEN_MUTABLE
+    static inline float kBaseLen[kLines] = { 1103.0f, 1231.0f, 1381.0f, 1549.0f, 1733.0f, 1949.0f, 2179.0f, 2441.0f };
+#else
     static constexpr float kBaseLen[kLines] = { 1103.0f, 1231.0f, 1381.0f, 1549.0f, 1733.0f, 1949.0f, 2179.0f, 2441.0f };
+#endif
     static constexpr float kMaxScale = 2.3784142f;    // sizeToScale (1)
     static constexpr float kModDepth = 8.0f;          // samples at 48 kHz for modulation 1
     static constexpr float kModHz[kLines]   = { 0.11f, 0.17f, 0.23f, 0.31f, 0.43f, 0.59f, 0.83f, 1.13f };
@@ -571,6 +593,12 @@ private:
     float pdMix = 0.0f, xfadeInc = 0.01f;
 
     IntAllpass apL[kDiffStages], apR[kDiffStages];
+    IntAllpass loopAp[kLines];
+#ifndef SPACE_LOOPG
+#define SPACE_LOOPG 0.5f
+#endif
+    static constexpr float kLoopApG = SPACE_LOOPG;
+    static constexpr float kLoopApMs[kLines] = { 2.11f, 3.07f, 1.63f, 3.71f, 2.53f, 4.19f, 1.87f, 2.89f };
     Biquad hpL, hpR;
     float hpHz = 150.0f;
 

@@ -15,10 +15,15 @@
 //   SVF g/k, filter blend, chorus delay times, chorus gains) is then linearly ramped per sample. A 3 kHz
 //   control rate is >200x faster than the fastest LFO (1/16 note at 190 BPM = 12.7 Hz), so the ramps
 //   reproduce the waveform exactly for practical purposes while costing a fraction of per-sample trig.
-// - De-clicking. The shaped LFO values go through a 2 ms one-pole before use. That bounds the slew of
-//   every modulator (soft-square edges, transport jumps on loop points, rate changes while synced) so no
-//   gain or cutoff ever steps. The one-pole's group delay (a/(1-a) control ticks) is compensated by
-//   evaluating the LFO that far ahead, so the modulation stays exactly on the grid.
+// - De-clicking. The shaped LFO values go through a critically damped 2-pole smoother (two 1.5 ms
+//   one-poles) before use. That bounds slew AND slope of every modulator (soft-square edges, transport
+//   jumps on loop points, rate changes while synced): the trajectory is C1-continuous, so not even a
+//   kink (which a single one-pole leaves at the onset of a jump) reaches the gains or the cutoff. The
+//   smoother's group delay (2 a/(1-a) control ticks) is compensated by evaluating the LFO that far
+//   ahead, so the modulation stays exactly on the grid. A genuine phase discontinuity (host loop/locate,
+//   or a rate change while synced, detected as a transport phase error > 0.002 cycles) slows the
+//   smoother to 6 ms poles and eases the time constant back to 1.5 ms over 40 ms (quadratic), so the
+//   modulators glide to the new position instead of snapping, and the hand-back is itself kink-free.
 // - Depths/shape/phase are smoothed with a 40 ms one-pole at control rate (snapped when within 1e-6).
 // - Waveform. shape morphs sine -> soft square with  y = tanh(k sin x) / tanh(k),  k = 9 shape^1.5.
 //   k -> 0 is exactly the sine, so the morph is continuous; at k = 9 the edges still take ~8 % of the
@@ -71,8 +76,9 @@ public:
         for (auto& d : line) d.prepare (maxDelay);
 
         aParam = std::exp (-(float) ctl / (0.040f * sr));
-        aMod   = std::exp (-(float) ctl / (0.002f * sr));
-        modLeadSamples = (double) ctl * (double) aMod / (1.0 - (double) aMod);
+        aMod   = std::exp (-(float) ctl / (0.0015f * sr));
+        glideLen = (int) std::ceil (0.040 * (double) sr / (double) ctl);
+        modLeadSamples = 2.0 * (double) ctl * (double) aMod / (1.0 - (double) aMod);
         voiceLpA = std::exp (-kTwoPi * std::min (9000.0f, 0.4f * sr) / sr);
         fOpen = std::min (20000.0f, 0.45f * sr);
         log2Open = std::log2 (fOpen);
@@ -89,6 +95,7 @@ public:
         dPan = tgt.pan; dTrem = tgt.tremolo; dFilt = tgt.filter; dChor = tgt.chorus;
         shapeS = tgt.shape; phaseOff = tgt.phase;
         lfoPhase = 0.0;
+        glideTicks = 0;
         for (int v = 0; v < 3; ++v) { cPh[v] = kTapPhase0[v]; sPh[v] = kSlowPhase0[v]; }
 
         // Initialise the de-click smoothers on the waveform itself so playback starts on the curve.
@@ -96,7 +103,7 @@ public:
         const float s = (float) std::sin (2.0 * kPiD * (ph + phaseOff));
         const float c = (float) std::cos (2.0 * kPiD * (ph + phaseOff));
         const float k = shapeK (shapeS);
-        uPan = shaped (s, k); uCos = shaped (c, k);
+        uPan = uPan1 = shaped (s, k); uCos = uCos1 = shaped (c, k);
 
         computeTargets (cur);
         next = cur;
@@ -136,7 +143,11 @@ public:
             transportPending = false;
             // lfoPhase is defined as the raw phase at the next control tick, ctlCounter samples from now.
             const double ph = transportBeats / (double) tgt.rateBeats + (double) ctlCounter * increment();
-            lfoPhase = ph - std::floor (ph);
+            const double target = ph - std::floor (ph);
+            double err = target - lfoPhase;
+            err -= std::round (err);
+            if (std::abs (err) > 0.002) glideTicks = glideLen;   // loop / locate / synced rate change
+            lfoPhase = target;
         }
 
         int i = 0;
@@ -278,8 +289,14 @@ private:
         const float k = shapeK (shapeS);
         const float s = shaped ((float) std::sin (w), k);
         const float c = shaped ((float) std::cos (w), k);
-        uPan = s + (uPan - s) * aMod;
-        uCos = c + (uCos - c) * aMod;
+        float a = aMod;
+        if (glideTicks > 0)
+        {
+            const float t = (float) glideTicks-- / (float) glideLen;     // 1 -> 0 over the glide
+            a = std::exp (-(float) ctl / ((0.0015f + 0.0045f * t * t) * sr));
+        }
+        uPan1 = s + (uPan1 - s) * a;   uPan = uPan1 + (uPan - uPan1) * a;
+        uCos1 = c + (uCos1 - c) * a;   uCos = uCos1 + (uCos - uCos1) * a;
 
         computeTargets (next);
 
@@ -400,6 +417,7 @@ private:
     bool prepared = false;
 
     float aParam = 0.0f, aMod = 0.0f, voiceLpA = 0.0f, fOpen = 20000.0f, log2Open = 14.29f;
+    int glideLen = 1, glideTicks = 0;
     double modLeadSamples = 0.0;
 
     // smoothed parameters (+ value at the previous tick, for the bypass decision)
@@ -409,7 +427,8 @@ private:
     double lfoPhase = 0.0;          // raw (transport) phase at the next control tick
     double transportBeats = 0.0;
     bool transportPending = false;
-    float uPan = 0.0f, uCos = 1.0f; // de-click-smoothed shaped LFO (sin / cos references)
+    float uPan = 0.0f, uCos = 1.0f; // de-click-smoothed shaped LFO (sin / cos references), 2nd stage
+    float uPan1 = 0.0f, uCos1 = 1.0f; // ... first stage
     float cPh[3] = {}, sPh[3] = {}; // chorus LFO phases
 
     Values cur, next, step;
