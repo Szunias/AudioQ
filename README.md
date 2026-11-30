@@ -90,6 +90,15 @@ phase, live in the DAW, and shows the learned path (delay, distance, polarity, R
 removed. VST3 / AU / Standalone, with a measured test suite, a VST3 host validator and CI with pluginval.
 See [Gobo/README.md](Gobo/README.md).
 
+## Also in this repository: CHARM
+
+[**CHARM**](Charm/README.md) is a creative one-knob multi-effect. One **MAGIC** knob moves drive, tape echo, a
+lush reverb with shimmer, tempo-locked motion and width along six curated flavours (Tape Echo, Dream, Crystal,
+Grit, Wide, Dub). **Listen** analyses the playing track and sets CHARM up with a one-sentence explanation;
+**Mix-Ready** ducks the effect out of the frequencies the source is using; **auto gain** keeps the loudness
+constant while you turn the knob. Zero latency, about 2-3 % of one core. VST3 / AU / Standalone, with DSP unit
+tests, a processor test suite, a VST3 host validator and CI with pluginval. See [Charm/README.md](Charm/README.md).
+
 ## Author
 
 **Igor Szuniewicz**
