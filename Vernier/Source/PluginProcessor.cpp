@@ -28,6 +28,7 @@ VernierAudioProcessor::VernierAudioProcessor()
     presets = std::make_unique<PresetManager> (*this);
     registryId = vernier::dsp::InstanceRegistry::instance().add ("VERNIER");
     hub.name = "VERNIER";
+    prepareAnalysers (currentSampleRate);
     abStates[0] = captureSound();
     abStates[1] = abStates[0].createCopy();
     startTimerHz (10);
@@ -76,7 +77,7 @@ void VernierAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBloc
 
     tapScratch.assign ((size_t) currentBlockSize, 0.0f);
     for (auto& t : taps) t.fifo.reset();
-    for (auto& a : hub.analyzers) a.prepare (currentSampleRate, 15);
+    analysisRate.store (currentSampleRate);   // the analysers follow on the message thread (updateAnalysis)
 }
 
 void VernierAudioProcessor::releaseResources() {}
@@ -151,6 +152,14 @@ void VernierAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         const float* scChunk[2] = { sc[0] != nullptr ? sc[0] + pos : nullptr, sc[1] != nullptr ? sc[1] + pos : nullptr };
         engine->process (chunk, ch, numSc > 0 ? scChunk : nullptr, numSc, len, engineParams);
     }
+
+    // telemetry for the UI (the engine itself belongs to the audio thread)
+    for (int b = 0; b < vernier::kNumBands; ++b)
+    {
+        telemetry.offset[(size_t) b].store (engine->bandOffsetDb (b), std::memory_order_relaxed);
+        telemetry.level[(size_t) b].store (engine->bandLevelDb (b), std::memory_order_relaxed);
+    }
+    telemetry.autoGain.store (engine->autoGainDb(), std::memory_order_relaxed);
 
     if (fadeInRemaining > 0)
     {
@@ -234,8 +243,20 @@ void VernierAudioProcessor::timerCallback()
         updateAnalysis (0.1);
 }
 
+void VernierAudioProcessor::prepareAnalysers (double rate)
+{
+    for (auto& a : hub.analyzers)
+    {
+        a.prepare (rate, 15);
+        a.setSettings (hub.settings);
+    }
+    hub.preparedRate = rate;
+}
+
 bool VernierAudioProcessor::updateAnalysis (double elapsedSeconds)
 {
+    if (const double rate = analysisRate.load(); ! vernier::dsp::same (rate, hub.preparedRate))
+        prepareAnalysers (rate);
     bool any = false;
     auto& buf = hubScratch;
     for (int s = 0; s < AnalysisHub::numSources; ++s)
@@ -273,9 +294,15 @@ bool VernierAudioProcessor::updateAnalysis (double elapsedSeconds)
 }
 
 //==============================================================================
-float VernierAudioProcessor::getBandOffsetDb (int band) const noexcept { return engine ? engine->bandOffsetDb (band) : 0.0f; }
-float VernierAudioProcessor::getBandLevelDb (int band) const noexcept  { return engine ? engine->bandLevelDb (band) : -120.0f; }
-float VernierAudioProcessor::getAutoGainDb() const noexcept            { return engine ? engine->autoGainDb() : 0.0f; }
+float VernierAudioProcessor::getBandOffsetDb (int band) const noexcept
+{
+    return band >= 0 && band < vernier::kNumBands ? telemetry.offset[(size_t) band].load (std::memory_order_relaxed) : 0.0f;
+}
+float VernierAudioProcessor::getBandLevelDb (int band) const noexcept
+{
+    return band >= 0 && band < vernier::kNumBands ? telemetry.level[(size_t) band].load (std::memory_order_relaxed) : -120.0f;
+}
+float VernierAudioProcessor::getAutoGainDb() const noexcept { return telemetry.autoGain.load (std::memory_order_relaxed); }
 
 void VernierAudioProcessor::undo() { paramUndo->undo(); }
 void VernierAudioProcessor::redo() { paramUndo->redo(); }

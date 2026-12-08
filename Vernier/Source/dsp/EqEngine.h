@@ -347,7 +347,7 @@ private:
     {
         auto& s = bands[(size_t) b];
         const double g = effectiveGain (b, p);
-        if (std::abs (g - s.lastDesignedGain) < 0.01 && s.cur.freq == s.lastDesignedFreq && s.cur.q == s.lastDesignedQ)
+        if (std::abs (g - s.lastDesignedGain) < 0.01 && dsp::same (s.cur.freq, s.lastDesignedFreq) && dsp::same (s.cur.q, s.lastDesignedQ))
             return;
         auto spec = s.cur;
         spec.gainDb = g;
@@ -358,7 +358,7 @@ private:
     void updateDetector (int b) noexcept
     {
         auto& s = bands[(size_t) b];
-        if (s.detFreq == s.cur.freq && s.detQ == s.cur.q && s.detShape == (int) s.cur.shape) return;
+        if (dsp::same (s.detFreq, s.cur.freq) && dsp::same (s.detQ, s.cur.q) && s.detShape == (int) s.cur.shape) return;
         dsp::designDetector (s.cur, sr, s.detCoefs);
         s.detFreq = s.cur.freq; s.detQ = s.cur.q; s.detShape = (int) s.cur.shape;
     }
@@ -554,10 +554,10 @@ private:
             spec.gainDb = effectiveGain (b, p);
             const bool isDyn = p.bands[(size_t) b].dynamic;
             const bool same = s.gridValid && spec.shape == s.gridSpec.shape && spec.slope == s.gridSpec.slope
-                              && spec.freq == s.gridSpec.freq && spec.q == s.gridSpec.q
+                              && dsp::same (spec.freq, s.gridSpec.freq) && dsp::same (spec.q, s.gridSpec.q)
                               && std::abs (spec.gainDb - s.gridSpec.gainDb) < (isDyn ? 0.1 : 1.0e-6);
             if (same) continue;
-            if (isDyn && s.gridValid && ! allowDynamic && spec.freq == s.gridSpec.freq) continue;   // dynamics wait for the next commit slot
+            if (isDyn && s.gridValid && ! allowDynamic && dsp::same (spec.freq, s.gridSpec.freq)) continue;   // dynamics wait for the next commit slot
             auto& grid = bandGrid[(size_t) b];
             for (int g = 0; g < kGrid; ++g)
                 grid[(size_t) g] = natural ? dsp::analogResponse (spec, gridFreq[(size_t) g])
@@ -678,7 +678,7 @@ private:
 
         // solo: the soloed band's audition filter on the aligned dry
         const int solo = p.soloBand >= 0 && p.soloBand < kNumBands && p.bands[(size_t) p.soloBand].used ? p.soloBand : -1;
-        if (solo != soloDesigned || (solo >= 0 && bands[(size_t) solo].cur.freq != soloFreq) || (solo >= 0 && bands[(size_t) solo].cur.q != soloQ))
+        if (solo != soloDesigned || (solo >= 0 && ! dsp::same (bands[(size_t) solo].cur.freq, soloFreq)) || (solo >= 0 && ! dsp::same (bands[(size_t) solo].cur.q, soloQ)))
         {
             if (solo >= 0)
             {

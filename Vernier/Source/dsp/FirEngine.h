@@ -22,9 +22,10 @@
 // latencySamples() (no extra block delay on top).
 //
 //   Linear:  latency L = N / 2. g is the zero-phase target shifted to L and windowed by a symmetric window
-//            centred on L (a flattened Kaiser, see kernel design). Taps g[0..B] cannot be reached through the
-//            partition delay, so the window spans [B + 1, N - B - 1] (2 (L - B) - 1 taps): exact symmetry,
-//            exactly linear phase.
+//            centred on L (a flattened Kaiser, see kernel design). Taps before g[B] cannot be reached through
+//            the partition delay, so the window spans [B + 1, N - B - 1] (2 (L - B) - 1 taps, symmetric about L,
+//            the tail fits N / B - 2 partitions): exactly linear phase. The effective FIR is 2B taps shorter than
+//            N (6 % at N = 16384, 25 % at the 1024 minimum).
 //   Natural: latency P = a small pre-delay (64 .. 256 samples, 64 at <= 48 kHz, scaled with fs). Since P < B
 //            the first B taps g[0..B) are computed directly in the time domain (a "head"; Gardner 1995,
 //            "Efficient convolution without input-output delay"), the rest g[B..N) by UPOLS as above.
@@ -36,8 +37,8 @@
 //            frequency-sampled impulse response smooths the target (spectral convolution with W); one
 //            Van Cittert correction step (design, measure, add the error back, design again) is exactly this
 //            window, so it is applied directly. It keeps the Kaiser's far side lobes (x2) but is much flatter
-//            around the centre: half the smoothing error of a plain Kaiser 10 on narrow low-frequency bells at
-//            the same ~-100 dB brickwall stop band (measured, see the unit test).
+//            around the centre. Measured when choosing it (N 16384, 48 kHz): a +12 dB bell 10 bins wide is off
+//            by 0.25 dB (plain Kaiser beta 10: 0.58 dB), a brickwall low cut keeps a -102 dB stop band (-100 dB).
 //   Natural: one-sided half-Hann taper over the second half of the kernel (the causal response is never
 //            touched before N/2). The acausal pre-ringing kept in front of the pre-delay (sampling the analog
 //            response up to Nyquist leaves a phase step there, hence a two-sided Nyquist ripple) is faded in
@@ -58,7 +59,8 @@
 // Crossfade: a committed target is designed at once into a spare kernel set; at the next partition boundary
 // the engine computes one block with the old and the new set and blends them with a raised-cosine fade over
 // that one block (B samples), then continues with the new set. Commits that arrive during a fade wait for it
-// to end (the latest one wins), so any commit rate is click-free.
+// to end (the latest one wins), so any commit rate is click-free. A commit with no audio history (after
+// prepare() or reset(), before the next process()) takes effect at once: there is nothing to fade from.
 //
 // Threading: process(), commitTarget() and reset() must not run concurrently (call them from the audio thread,
 // or serialise them). After prepare() nothing allocates, locks or throws. Non-finite input samples are read as
@@ -92,8 +94,9 @@ namespace firdetail
 /** Real FFT on split (re / im) arrays: N = 2^order real points <-> N/2 + 1 bins. Same conventions as RealFft
     (forward unscaled, inverse scaled by 1/N, imaginary parts of the DC and Nyquist bins ignored by inverse),
     but ~20x faster: the half-size complex FFT is an iterative radix-2 decimation in time on split arrays, the
-    first two stages fused into one twiddle-free radix-4 pass and every later stage running over a contiguous
-    twiddle table (vectorisable). Real <-> half-size complex packing as in RealFft (z[n] = x[2n] + j x[2n+1]). */
+    first two stages fused into one twiddle-free radix-4 pass, later stages fused in pairs (radix-2^2: half the
+    passes over memory) and running over contiguous twiddle tables (vectorisable). Real <-> half-size complex
+    packing as in RealFft (z[n] = x[2n] + j x[2n+1]). */
 template <typename T>
 class SplitRealFft
 {
@@ -150,16 +153,20 @@ public:
         }
         complexFft (re, im);
 
-        // X[k] = E[k] + W^k O[k], E = (Z[k] + conj Z[m-k]) / 2, O = (Z[k] - conj Z[m-k]) / 2j, W = exp(-j 2 pi / n)
+        // X[k] = E[k] + W^k O[k], E = (Z[k] + conj Z[m-k]) / 2, O = (Z[k] - conj Z[m-k]) / 2j, W = exp(-j 2 pi / n).
+        // E[m-k] = conj E[k], O[m-k] = conj O[k] and W^(m-k) = -conj W^k, so X[m-k] = conj (E[k] - W^k O[k]):
+        // one evaluation per pair (k, m - k).
         outRe[0] = re[0] + im[0]; outIm[0] = 0;
         outRe[m] = re[0] - im[0]; outIm[m] = 0;
-        for (int k = 1; k < m; ++k)
+        for (int k = 1; k <= m / 2; ++k)
         {
-            const T er = (T) 0.5 * (re[k] + re[m - k]), ei = (T) 0.5 * (im[k] - im[m - k]);
-            const T orr = (T) 0.5 * (im[k] + im[m - k]), oi = (T) -0.5 * (re[k] - re[m - k]);
+            const int c = m - k;
+            const T er = (T) 0.5 * (re[k] + re[c]), ei = (T) 0.5 * (im[k] - im[c]);
+            const T orr = (T) 0.5 * (im[k] + im[c]), oi = (T) -0.5 * (re[k] - re[c]);
             const T cr = spr[(size_t) k], ci = spi[(size_t) k];
-            outRe[k] = er + (cr * orr - ci * oi);
-            outIm[k] = ei + (cr * oi + ci * orr);
+            const T pr = cr * orr - ci * oi, pi = cr * oi + ci * orr;
+            outRe[k] = er + pr; outIm[k] = ei + pi;
+            if (c != k) { outRe[c] = er - pr; outIm[c] = pi - ei; }
         }
     }
 
@@ -169,18 +176,30 @@ public:
         T* re = wr.data();
         T* im = wi.data();
         // Z[k] = E + j O with E = (X[k] + conj X[m-k]) / 2 and O = (X[k] - conj X[m-k]) conj(W^k) / 2 (the 1/2 is
-        // folded into the final scale). The inverse complex FFT runs as conj (FFT (conj Z)).
-        for (int k = 0; k < m; ++k)
+        // folded into the final scale). The inverse complex FFT runs as conj (FFT (conj Z)). With a = X[k] +
+        // conj X[m-k], p = conj(W^k) (X[k] - conj X[m-k]): Z[k] = a + j p and Z[m-k] = conj a + j conj p.
         {
-            const T xr = inRe[k], xi = k == 0 ? (T) 0 : inIm[k];
-            const T cr = inRe[m - k], ci = k == 0 ? (T) 0 : -inIm[m - k];
-            const T ar = xr + cr, ai = xi + ci;
-            const T dr = xr - cr, di = xi - ci;
+            const T a = inRe[0] + inRe[m], d = inRe[0] - inRe[m];   // DC and Nyquist are real
+            re[0] = a;
+            im[0] = -d;
+        }
+        for (int k = 1; k <= m / 2; ++k)
+        {
+            const int c = m - k;
+            const T xr = inRe[k], xi = inIm[k], yr = inRe[c], yi = -inIm[c];   // X[k], conj X[m-k]
+            const T ar = xr + yr, ai = xi + yi;
+            const T dr = xr - yr, di = xi - yi;
             const T wcr = spr[(size_t) k], wci = spi[(size_t) k];
-            const T pr = wcr * dr + wci * di, pi = wcr * di - wci * dr;   // conj(W^k) d
-            const int r = bitrev[(size_t) k];
-            re[r] = ar - pi;       // Re (a + j p)
-            im[r] = -(ai + pr);    // -Im (a + j p): conjugated input
+            const T pr = wcr * dr + wci * di, pi = wcr * di - wci * dr;
+            const int rk = bitrev[(size_t) k];
+            re[rk] = ar - pi;       // Re (a + j p)
+            im[rk] = -(ai + pr);    // -Im (a + j p): conjugated input
+            if (c != k)
+            {
+                const int rc = bitrev[(size_t) c];
+                re[rc] = ar + pi;   // Re (conj a + j conj p)
+                im[rc] = ai - pr;   // -Im (conj a + j conj p)
+            }
         }
         complexFft (re, im);
         const T scale = (T) 1 / (T) n;
@@ -206,6 +225,32 @@ private:
             }
     }
 
+    /** Two radix-2 stages at once (half-lengths h and 2h) on the four quarters of one group of 4h points:
+        stage h pairs (0, 1) and (2, 3) with twiddle W_2h^j, stage 2h pairs (0, 2) with W_4h^j and (1, 3) with
+        W_4h^(j+h) = -j W_4h^j. */
+    static void butterflies2 (T* __restrict r0, T* __restrict i0, T* __restrict r1, T* __restrict i1,
+                              T* __restrict r2, T* __restrict i2, T* __restrict r3, T* __restrict i3,
+                              const T* __restrict c1r, const T* __restrict c1i,
+                              const T* __restrict c2r, const T* __restrict c2i, int h) noexcept
+    {
+        for (int j = 0; j < h; j += 4)
+            for (int q = 0; q < 4; ++q)
+            {
+                const int i = j + q;
+                const T w1r = c1r[i], w1i = c1i[i], w2r = c2r[i], w2i = c2i[i];
+                const T t1r = r1[i] * w1r - i1[i] * w1i, t1i = r1[i] * w1i + i1[i] * w1r;
+                const T t3r = r3[i] * w1r - i3[i] * w1i, t3i = r3[i] * w1i + i3[i] * w1r;
+                const T b0r = r0[i] + t1r, b0i = i0[i] + t1i, b1r = r0[i] - t1r, b1i = i0[i] - t1i;
+                const T b2r = r2[i] + t3r, b2i = i2[i] + t3i, b3r = r2[i] - t3r, b3i = i2[i] - t3i;
+                const T u2r = b2r * w2r - b2i * w2i, u2i = b2r * w2i + b2i * w2r;
+                const T u3r = b3r * w2r - b3i * w2i, u3i = b3r * w2i + b3i * w2r;   // then times -j: (u3i, -u3r)
+                r0[i] = b0r + u2r; i0[i] = b0i + u2i;
+                r2[i] = b0r - u2r; i2[i] = b0i - u2i;
+                r1[i] = b1r + u3i; i1[i] = b1i - u3r;
+                r3[i] = b1r - u3i; i3[i] = b1i + u3r;
+            }
+    }
+
     /** Forward complex FFT of size m in place, input in bit-reversed order, output in natural order. */
     void complexFft (T* re, T* im) noexcept
     {
@@ -220,13 +265,16 @@ private:
             re[i + 1] = a1r + a3i; im[i + 1] = a1i - a3r;   // a1 + (-j) a3
             re[i + 3] = a1r - a3i; im[i + 3] = a1i + a3r;   // a1 - (-j) a3
         }
-        for (int h = 4; h < m; h <<= 1)
+        int h = 4;
+        for (; 4 * h <= m; h <<= 2)
         {
-            const T* cr = twr.data() + h;
-            const T* ci = twi.data() + h;
-            for (int i = 0; i < m; i += 2 * h)
-                butterflies (re + i, im + i, re + i + h, im + i + h, cr, ci, h);
+            const T *c1r = twr.data() + h, *c1i = twi.data() + h, *c2r = twr.data() + 2 * h, *c2i = twi.data() + 2 * h;
+            for (int i = 0; i < m; i += 4 * h)
+                butterflies2 (re + i, im + i, re + i + h, im + i + h, re + i + 2 * h, im + i + 2 * h,
+                              re + i + 3 * h, im + i + 3 * h, c1r, c1i, c2r, c2i, h);
         }
+        if (h < m)   // one radix-2 stage left (h = m / 2)
+            butterflies (re, im, re + h, im + h, twr.data() + h, twi.data() + h, h);
     }
 
     int n = 0, m = 0;
@@ -282,8 +330,9 @@ public:
     void prepare (double sampleRate, int maxBlockSize, int kernelLength /*power of 2, 1024..65536*/, FirMode mode,
                   int numChannels /*1 or 2*/)
     {
+        prepared = false;
+        (void) maxBlockSize;   // any numSamples works: the engine buffers one partition internally
         fs = (std::isfinite (sampleRate) && sampleRate > 0.0) ? sampleRate : 48000.0;
-        maxBlock = std::max (1, maxBlockSize);
         firMode = mode == FirMode::natural ? FirMode::natural : FirMode::linear;
         chans = numChannels >= 2 ? 2 : 1;
 
@@ -432,12 +481,14 @@ public:
             for (int s = 0; s < 3; ++s)
                 if (s != cur && ! (fading && s == next)) { slot = s; break; }
         designSet (sets[slot]);
-        pend = slot;
+        if (fresh) cur = slot;    // no audio history yet: nothing to fade from
+        else pend = slot;
     }
 
     void process (float* const* channels, int numChannels, int numSamples) noexcept
     {
         if (! prepared || channels == nullptr || numChannels <= 0 || numSamples <= 0) return;
+        fresh = false;
         float* ch0 = channels[0];
         float* ch1 = (chans == 2 && numChannels >= 2) ? channels[1] : nullptr;
 
@@ -471,6 +522,7 @@ public:
         for (auto& b : outBuf) std::fill (b.begin(), b.end(), 0.0f);
         pos = 0;
         fdlPos = 0;
+        fresh = true;
     }
 
 private:
@@ -521,11 +573,15 @@ private:
         }
     }
 
+    /** Non-finite -> 0, |t| limited to 1e6. One compare in the common case (runs N/2 times per kernel). */
     static Cd cleanBin (Cd t) noexcept
     {
+        const double mag2 = t.real() * t.real() + t.imag() * t.imag();
+        if (mag2 <= 1.0e12) return t;                                   // false for NaN
         if (! std::isfinite (t.real()) || ! std::isfinite (t.imag())) return Cd {};
-        const double mag = std::abs (t);
-        return mag > 1.0e6 ? t * (1.0e6 / mag) : t;
+        const double mx = std::max (std::abs (t.real()), std::abs (t.imag()));   // |t| without overflow
+        const double re = t.real() / mx, im = t.imag() / mx;
+        return t * (1.0e6 / (mx * std::sqrt (re * re + im * im)));
     }
 
     /** One kernel from a + bSign * b (b may be null; bins missing from a short vector read as 0). */
@@ -535,18 +591,25 @@ private:
         const size_t na = a.size(), nb = b != nullptr ? b->size() : 0;
 
         // 1. target spectrum with the latency's phase ramp
-        for (int k = 0; k <= half; ++k)
-        {
+        auto bin = [&] (int k) noexcept {
             Cd t = (size_t) k < na ? a[(size_t) k] : Cd {};
-            if (b != nullptr && (size_t) k < nb) t += bSign * (*b)[(size_t) k];
-            t = cleanBin (t);
-            if (firMode == FirMode::linear)
+            if ((size_t) k < nb) t += bSign * (*b)[(size_t) k];
+            return cleanBin (t);
+        };
+        if (firMode == FirMode::linear)
+        {
+            for (int k = 0; k <= half; ++k)   // zero phase (real part) * exp(-j pi k): centre at N/2
             {
-                specRe[(size_t) k] = (k & 1) ? -t.real() : t.real();   // zero phase * exp(-j pi k): centre at N/2
-                specIm[(size_t) k] = 0.0;
+                const double v = bin (k).real();
+                specRe[(size_t) k] = (k & 1) ? -v : v;
             }
-            else
+            std::fill (specIm.begin(), specIm.end(), 0.0);
+        }
+        else
+        {
+            for (int k = 0; k <= half; ++k)
             {
+                const Cd t = bin (k);
                 const double cr = rotRe[(size_t) k], ci = rotIm[(size_t) k];
                 specRe[(size_t) k] = t.real() * cr - t.imag() * ci;
                 specIm[(size_t) k] = t.real() * ci + t.imag() * cr;
@@ -585,9 +648,9 @@ private:
         std::fill (partIn.begin() + B, partIn.end(), 0.0f);
         for (int p = 0; p < numParts; ++p)
         {
-            const int base = B + p * B;
+            const double* src = g + B + p * B;   // B + numParts * B <= N
             for (int j = 0; j < B; ++j)
-                partIn[(size_t) j] = base + j < nKernel ? (float) g[base + j] : 0.0f;
+                partIn[(size_t) j] = (float) src[j];
             const size_t off = ((size_t) kernel * (size_t) numParts + (size_t) p) * (size_t) kStride;
             designBlockFft.forward (partIn.data(), ks.re.data() + off, ks.im.data() + off);
         }
@@ -790,7 +853,7 @@ private:
 
     //==============================================================================================================
     double fs = 48000.0;
-    int maxBlock = 512, chans = 1, nKernel = 0, blockSize = 256, numBinsBlock = 257, kStride = 264, numParts = 0;
+    int chans = 1, nKernel = 0, blockSize = 256, numBinsBlock = 257, kStride = 264, numParts = 0;
     int latency = 0, taperStart = 0, numDomains = 1, numTimeDomains = 1;
     FirMode firMode = FirMode::linear;
     bool useHead = false, prepared = false;
@@ -802,8 +865,8 @@ private:
     std::vector<float> partIn, fadeWin, ifftBuf;
 
     KernelSet sets[3];
-    int cur = 0, next = -1, pend = -1;
-    bool fading = false;
+    int cur = 0, next = -1, pend = -1;        // kernel sets: active, fading in, designed and waiting
+    bool fading = false, fresh = true;        // fresh: no audio since prepare / reset
 
     std::vector<float> inBuf[4];            // [L, R, M, S][2B]: previous block | current block
     std::vector<float> fdlRe, fdlIm;        // [domain][partition slot][kStride]

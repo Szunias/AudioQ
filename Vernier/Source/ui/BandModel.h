@@ -29,9 +29,11 @@ public:
 
         bool operator== (const Band& o) const noexcept
         {
-            return used == o.used && on == o.on && shape == o.shape && freq == o.freq && gain == o.gain && q == o.q
+            using vernier::dsp::same;
+            return used == o.used && on == o.on && shape == o.shape && same (freq, o.freq) && same (gain, o.gain) && same (q, o.q)
                 && slope == o.slope && place == o.place && dynamic == o.dynamic && external == o.external && below == o.below
-                && range == o.range && thresh == o.thresh && ratio == o.ratio && attack == o.attack && release == o.release;
+                && same (range, o.range) && same (thresh, o.thresh) && same (ratio, o.ratio) && same (attack, o.attack)
+                && same (release, o.release);
         }
         bool operator!= (const Band& o) const noexcept { return ! (*this == o); }
         vernier::dsp::BandSpec spec() const noexcept { return { shape, (double) freq, (double) gain, (double) q, slope }; }

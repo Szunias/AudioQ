@@ -87,10 +87,19 @@ public:
         enum Source { pre = 0, post, sidechain, numSources };
         vernier::dsp::SpectrumAnalyzer& analyzer (Source s) noexcept { return analyzers[(size_t) s]; }
         bool hasSignal (Source s) const noexcept { return lastSignal[(size_t) s]; }
+        /** Display settings shared by all three analysers (message thread). */
+        const vernier::dsp::AnalyzerSettings& getSettings() const noexcept { return settings; }
+        void setSettings (const vernier::dsp::AnalyzerSettings& s)
+        {
+            settings = s;
+            for (auto& a : analyzers) a.setSettings (s);
+        }
         juce::String name;
     private:
         friend class VernierAudioProcessor;
         std::array<vernier::dsp::SpectrumAnalyzer, numSources> analyzers;
+        vernier::dsp::AnalyzerSettings settings;
+        double preparedRate = 0.0;
         std::array<bool, numSources> lastSignal {};
     };
     AnalysisHub& getAnalysis() noexcept { return hub; }
@@ -148,6 +157,14 @@ private:
     std::array<Tap, AnalysisHub::numSources> taps;
     std::vector<float> tapScratch;                         // audio thread
     std::vector<float> hubScratch = std::vector<float> (4096, 0.0f);   // message thread
+    std::atomic<double> analysisRate { 48000.0 };
+    void prepareAnalysers (double rate);
+    struct Telemetry
+    {
+        std::array<std::atomic<float>, vernier::kNumBands> offset {}, level {};
+        std::atomic<float> autoGain { 0.0f };
+        Telemetry() { for (auto& l : level) l.store (-120.0f); }
+    } telemetry;
     AnalysisHub hub;
     bool editorOpen = false;
     double lastPublish = 0.0, lastHubUpdate = 0.0;

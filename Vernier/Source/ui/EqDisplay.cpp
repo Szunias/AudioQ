@@ -121,7 +121,7 @@ void EqDisplay::updateCurves (bool force)
     const auto mode = proc.getEngineMode();
     const double sr = proc.getSampleRateForUi();
     const double gs = proc.getAPVTS().getRawParameterValue (ids::gainScale)->load() / 100.0;
-    if (mode != modeShown || sr != srShown || std::abs (gs - gainScaleShown) > 1.0e-9) force = true;
+    if (mode != modeShown || ! vernier::dsp::same (sr, srShown) || std::abs (gs - gainScaleShown) > 1.0e-9) force = true;
     modeShown = mode; srShown = sr; gainScaleShown = gs;
 
     bool anyChanged = force || ! curvesValid;

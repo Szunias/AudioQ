@@ -6,6 +6,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <functional>
 
 namespace vernier::dsp
 {
@@ -15,6 +16,8 @@ constexpr double kTwoPi = 2.0 * kPi;
 inline double clampd (double x, double lo, double hi) noexcept { return std::isfinite (x) ? std::min (hi, std::max (lo, x)) : lo; }
 inline double dbToGain (double db) noexcept { return std::pow (10.0, db / 20.0); }
 inline double gainToDb (double g) noexcept  { return 20.0 * std::log10 (std::max (g, 1.0e-12)); }
+/** Exact comparison, for change detection (no -Wfloat-equal noise). */
+inline bool same (double a, double b) noexcept { return std::equal_to<double>() (a, b); }
 
 /** One second-order section, H(z) = (b0 + b1 z^-1 + b2 z^-2) / (1 + a1 z^-1 + a2 z^-2).
     A first-order section has b2 = a2 = 0. The identity section is the default. */
@@ -29,7 +32,7 @@ struct Biquad
         return (b0 + b1 * z1 + b2 * z2) / (1.0 + a1 * z1 + a2 * z2);
     }
 
-    bool isIdentity() const noexcept { return b0 == 1.0 && b1 == 0.0 && b2 == 0.0 && a1 == 0.0 && a2 == 0.0; }
+    bool isIdentity() const noexcept { return same (b0, 1.0) && same (b1, 0.0) && same (b2, 0.0) && same (a1, 0.0) && same (a2, 0.0); }
 };
 
 /** Transposed direct form II state, in double (stable and quiet for low corners at high sample rates). */

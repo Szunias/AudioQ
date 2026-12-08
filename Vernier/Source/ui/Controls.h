@@ -235,6 +235,7 @@ public:
     }
     void setLedColour (juce::Colour c) { led = c; repaint(); }
 
+    using juce::Button::clicked;
     void clicked() override
     {
         if (attachment != nullptr) attachment->setValueAsCompleteGesture (getToggleState() ? 0.0f : 1.0f);
@@ -357,6 +358,7 @@ public:
     void setItemEnabled (std::function<bool (int)> f) { itemEnabled = std::move (f); }
     void setText (const juce::String& s) { overrideText = s; repaint(); }
 
+    using juce::Button::clicked;
     void clicked() override
     {
         if (param == nullptr && ! onMenu) return;

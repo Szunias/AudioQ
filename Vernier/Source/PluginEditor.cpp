@@ -210,7 +210,7 @@ void VernierAudioProcessorEditor::showAnalyzerMenu()
     m.addSubMenu ("Analyser range", ranges);
     m.addItem (1, "Resonance markers", true, v.resonances);
     m.addSeparator();
-    auto settings = proc.getAnalysis().analyzer (VernierAudioProcessor::AnalysisHub::post).getSettings();
+    const auto settings = proc.getAnalysis().getSettings();
     juce::PopupMenu speed, res, tilt;
     static const double decays[] = { 10.0, 30.0, 60.0, 120.0 };
     static const char* const decayNames[] = { "Slow", "Medium", "Fast", "Very fast" };
@@ -230,19 +230,15 @@ void VernierAudioProcessorEditor::showAnalyzerMenu()
         auto& hub = safe->proc.getAnalysis();
         auto apply = [&hub] (auto change)
         {
-            for (int s = 0; s < VernierAudioProcessor::AnalysisHub::numSources; ++s)
-            {
-                auto& a = hub.analyzer ((VernierAudioProcessor::AnalysisHub::Source) s);
-                auto st = a.getSettings();
-                change (st);
-                a.setSettings (st);
-            }
+            auto st = hub.getSettings();
+            change (st);
+            hub.setSettings (st);
         };
         if (r == 1) view.resonances = ! view.resonances;
         else if (r == 2) apply ([] (vernier::dsp::AnalyzerSettings& st) { st.peakHold = ! st.peakHold; });
         else if (r >= 400) { const double t = (r - 400) / 10.0; apply ([t] (vernier::dsp::AnalyzerSettings& st) { st.tiltDbPerOct = t; }); }
         else if (r >= 300) { const int o = r - 300; apply ([o] (vernier::dsp::AnalyzerSettings& st) { st.fftOrder = o; }); }
-        else if (r >= 200) { static const double d[] = { 10.0, 30.0, 60.0, 120.0 }; const double v = d[r - 200]; apply ([v] (vernier::dsp::AnalyzerSettings& st) { st.decayDbPerSec = v; }); }
+        else if (r >= 200) { static const double d[] = { 10.0, 30.0, 60.0, 120.0 }; const double decay = d[r - 200]; apply ([decay] (vernier::dsp::AnalyzerSettings& st) { st.decayDbPerSec = decay; }); }
         else if (r >= 100) view.rangeDb = (float) (r - 100);
         safe->display.setAnalyzerView (view);
         safe->saveUiState();
@@ -260,7 +256,7 @@ void VernierAudioProcessorEditor::saveUiState()
     ui.setProperty ("aRange", v.rangeDb, nullptr);
     ui.setProperty ("aRes", v.resonances, nullptr);
     ui.setProperty ("table", tableShown, nullptr);
-    const auto st = proc.getAnalysis().analyzer (VernierAudioProcessor::AnalysisHub::post).getSettings();
+    const auto st = proc.getAnalysis().getSettings();
     ui.setProperty ("aOrder", st.fftOrder, nullptr);
     ui.setProperty ("aTilt", st.tiltDbPerOct, nullptr);
     ui.setProperty ("aDecay", st.decayDbPerSec, nullptr);
@@ -284,8 +280,7 @@ void VernierAudioProcessorEditor::loadUiState()
     st.tiltDbPerOct = (double) ui.getProperty ("aTilt", 4.5);
     st.decayDbPerSec = (double) ui.getProperty ("aDecay", 30.0);
     st.peakHold = ui.getProperty ("aHold", false);
-    for (int s = 0; s < VernierAudioProcessor::AnalysisHub::numSources; ++s)
-        proc.getAnalysis().analyzer ((VernierAudioProcessor::AnalysisHub::Source) s).setSettings (st);
+    proc.getAnalysis().setSettings (st);
 }
 
 //==============================================================================
