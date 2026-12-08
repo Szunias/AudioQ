@@ -175,9 +175,73 @@ void EqDisplay::currentCurve (const double* f, int n, double* outDb) const
     }
 }
 
+juce::Rectangle<float> EqDisplay::meterBounds() const
+{
+    return { (float) getWidth() - 12.0f, yForLevel (6.0), 9.0f, plot.getBottom() - yForLevel (6.0) };
+}
+
+void EqDisplay::updateMeter()
+{
+    // peak meter: instant attack, 24 dB/s fall; the held peak stays 1.5 s
+    const double now = juce::Time::getMillisecondCounterHiRes() * 0.001;
+    bool changed = false;
+    for (int c = 0; c < 2; ++c)
+    {
+        const float peakDb = juce::Decibels::gainToDecibels (proc.takeOutputPeak (c), -120.0f);
+        const float fallen = meterDb[(size_t) c] - 24.0f / 60.0f;
+        const float next = std::max (peakDb, std::max (-120.0f, fallen));
+        if (std::abs (next - meterDb[(size_t) c]) > 0.05f) { meterDb[(size_t) c] = next; changed = true; }
+        if (peakDb >= meterHoldDb[(size_t) c] || now - meterHoldTime[(size_t) c] > 1.5)
+        {
+            if (std::abs (peakDb - meterHoldDb[(size_t) c]) > 0.05f) changed = true;
+            meterHoldDb[(size_t) c] = peakDb;
+            meterHoldTime[(size_t) c] = now;
+        }
+    }
+    if (changed) repaint (meterBounds().expanded (1.0f, 3.0f).toNearestInt());
+}
+
+void EqDisplay::drawMeter (juce::Graphics& g)
+{
+    const auto r = meterBounds();
+    const float bw = 4.0f;
+    for (int c = 0; c < 2; ++c)
+    {
+        const auto bar = juce::Rectangle<float> (r.getX() + (float) c * (bw + 1.0f), r.getY(), bw, r.getHeight());
+        g.setColour (Theme::plotBg);
+        g.fillRect (bar);
+        const float db = meterDb[(size_t) c];
+        if (db > -analyzerView.rangeDb)
+        {
+            const float top = yForLevel (db);
+            // colour by level: below -6 dBFS calm, -6 .. 0 amber, over 0 red
+            const float yAmber = yForLevel (-6.0), yZero = yForLevel (0.0);
+            g.setColour (Theme::good.withAlpha (0.85f));
+            g.fillRect (juce::Rectangle<float>::leftTopRightBottom (bar.getX(), std::max (top, yAmber), bar.getRight(), bar.getBottom()));
+            if (top < yAmber)
+            {
+                g.setColour (Theme::lamp);
+                g.fillRect (juce::Rectangle<float>::leftTopRightBottom (bar.getX(), std::max (top, yZero), bar.getRight(), yAmber));
+            }
+            if (top < yZero)
+            {
+                g.setColour (Theme::collision);
+                g.fillRect (juce::Rectangle<float>::leftTopRightBottom (bar.getX(), top, bar.getRight(), yZero));
+            }
+        }
+        const float hold = meterHoldDb[(size_t) c];
+        if (hold > -analyzerView.rangeDb)
+        {
+            g.setColour (hold > 0.0f ? Theme::collision : Theme::text);
+            g.fillRect (juce::Rectangle<float> (bar.getX(), yForLevel (hold) - 1.0f, bw, 2.0f));
+        }
+    }
+}
+
 void EqDisplay::refresh()
 {
     updateCurves (false);
+    updateMeter();
 
     // analyser
     auto& hub = proc.getAnalysis();
@@ -249,6 +313,7 @@ void EqDisplay::paint (juce::Graphics& g)
     g.fillRect (plot);
 
     drawGrid (g);
+    drawMeter (g);
     {
         juce::Graphics::ScopedSaveState s (g);
         g.reduceClipRegion (plot.toNearestInt());
@@ -862,7 +927,9 @@ juce::String EqDisplay::getTooltip()
     const int res = resonanceAt (mousePos);
     if (res >= 0)
         return "Resonance at " + vparams::freqText ((float) peaks[(size_t) res].freq) + ", " + juce::String (peaks[(size_t) res].prominenceDb, 1)
-             + " dB above its surroundings. Click to add a cut there.";
+             + " dB above its surroundings. Click to add a cut there, or drag to place it.";
+    if (meterBounds().expanded (3.0f, 0.0f).contains (mousePos))
+        return "Output peak (L / R), on the analyser's dBFS scale. The tick holds the last peak for 1.5 s.";
     if (nodeAt (mousePos) >= 0)
         return "Drag to move (Shift: fine, Alt: Q). Wheel: Q. Double-click: on / off. Right-click: shape, slope, placement, dynamic, solo.";
     return "Double-click to add a band. Drag across empty space to select several bands.";

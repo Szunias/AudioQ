@@ -16,12 +16,14 @@ of where your track collides with the others. VST3, AU (macOS) and standalone, b
     lows costs more latency. The header shows the latency of the current mode in milliseconds.
 - **Dynamic EQ on any band**: threshold, range (cut or boost), ratio, attack, release, above or below the
   threshold, from the band's own frequencies or an external side-chain. The display shows the range and where
-  the band is right now; the band panel shows the detector level against the threshold.
+  the band is right now; the band panel shows the detector level against the threshold. **AUTO** sets the
+  threshold for you: play the track while it is lit and the threshold settles where only the louder moments
+  of that band cross it (or only the quieter ones, in BELOW mode).
 - **Placement per band**: Stereo, Left, Right, Mid or Side. Bands in other placements draw their own dashed
   curve, labelled L / R / M / S.
 - **Analyser**: input (filled), output (line) and side-chain, range, speed, resolution, tilt, freeze and peak
   hold. **Resonance markers** point at the narrow peaks that stand out of the spectrum; click one and VERNIER
-  drops a cut on it.
+  drops a cut on it, or drag from it to place the new band yourself.
 - **EQ Match**: learn this track and a reference (the side-chain or another VERNIER instance), choose amount,
   smoothing and number of bands, apply.
 - **Sketch**: draw the curve you want; VERNIER fits bands to it.

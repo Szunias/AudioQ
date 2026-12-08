@@ -208,12 +208,10 @@ inline int notchBandSections (Slope s) noexcept { return std::max (1, std::min (
 
 /** Shelving cascade of order N (Butterworth shelving filter: zeros and poles on circles whose radii differ by
     G^(1/N), Butterworth angles), normalised so that f0 is the mid-gain point (exactly G/2 in dB at f0 for any
-    order and Q, so the shelf is symmetric in dB: H_-G = 1 / H_G). Q scales the highest-Q section. */
-#ifndef VHQ
-#define VHQ 0.7071
-#endif
-constexpr double kHelperQ = VHQ;
-inline void addShelf (bool high, double gainDb, int order, double q, double f0, ACascade& a) noexcept
+    order and Q, so the shelf is symmetric in dB: H_-G = 1 / H_G). Q scales the highest-Q section.
+    The highest-Q pair always occupies two sections (see below); fs = 0 builds the analog prototype only. */
+constexpr double kShelfHelperQ = 1.0;
+inline void addShelf (bool high, double gainDb, int order, double q, double f0, double fs, ACascade& a) noexcept
 {
     // rho = G^(1/(2N)); low shelf: zeros at radius rho, poles at 1/rho (DC gain G, HF gain 1);
     // high shelf = G x (low shelf of 1/G).
@@ -231,17 +229,25 @@ inline void addShelf (bool high, double gainDb, int order, double q, double f0, 
         // pair k: zeros at radius rho (low shelf) or 1/rho (high shelf), poles at the reciprocal radius
         const double rz = high ? 1.0 / rho : rho, rp = 1.0 / rz, gainHf = high ? rho * rho * rho * rho : 1.0;
         const double n0 = gainHf * rz * rz, n1 = gainHf * rz / qk, n2 = gainHf, d0 = rp * rp, d1 = rp / qk;
-        if (k == pairs - 1)
+        if (k < pairs - 1) { a.add (section2 (n0, n1, n2, d0, d1, 1.0, f0, f0)); continue; }
+        // The pair that carries the Q control has a resonant pole pair and a resonant zero pair at different
+        // frequencies (a peak and a dip). One impulse-invariant section can carry only one of them, so when both
+        // lie below Nyquist (both can be impulse-invariant poles) the pair is split through a broad helper
+        // quadratic at the zeros' frequency: (zeros / helper) x (helper / poles); the analog product is
+        // unchanged. Otherwise the pair stays whole (its lower roots become the poles) next to a unit section,
+        // so the section count never depends on the parameters.
+        const double fz = f0 * rz, fp = f0 * rp;
+        if (fs > 0.0 && std::max (fz, fp) < 0.45 * fs)
         {
-            // The pair that carries the Q control has a resonant pole pair and a resonant zero pair at different
-            // frequencies (a peak and a dip). One impulse-invariant section can carry only one of them, so it is
-            // split through a critically damped helper at f0, (u + 1)^2: (zeros / helper) x (helper / poles).
-            // The analog product is unchanged.
-            const double hq = kHelperQ;   // helper: the zeros' natural frequency, broad
-            a.add (section2 (n0, n1, n2, n0 / n2, std::sqrt (n0 / n2) / hq, 1.0, f0, f0));
-            a.add (section2 (n0 / n2, std::sqrt (n0 / n2) / hq, 1.0, d0, d1, 1.0, f0, f0));
+            const double h0 = rz * rz, h1 = rz / kShelfHelperQ;
+            a.add (section2 (n0, n1, n2, h0, h1, 1.0, f0, f0));
+            a.add (section2 (h0, h1, 1.0, d0, d1, 1.0, f0, f0));
         }
-        else a.add (section2 (n0, n1, n2, d0, d1, 1.0, f0, f0));
+        else
+        {
+            a.add (section2 (n0, n1, n2, d0, d1, 1.0, f0, f0));
+            a.add (section2 (1.0, 0.0, 0.0, 1.0, 0.0, 0.0, f0, f0));
+        }
     }
 }
 
@@ -288,8 +294,9 @@ inline void addFlatTilt (double gainDb, double f0, ACascade& a) noexcept
     a.gain = at > 0.0 && std::isfinite (at) ? 1.0 / at : 1.0;
 }
 
-/** The analog prototype of a (sanitised) band at frequency f0. */
-inline void buildAnalog (const BandSpec& b, double f0, ACascade& a) noexcept
+/** The analog prototype of a (sanitised) band at frequency f0, sectioned for realisation at fs (fs = 0: for
+    analog evaluation only; the product is the same). */
+inline void buildAnalog (const BandSpec& b, double f0, double fs, ACascade& a) noexcept
 {
     a = ACascade {};
     const int order = slopeOrder (b.slope);
@@ -304,10 +311,10 @@ inline void buildAnalog (const BandSpec& b, double f0, ACascade& a) noexcept
             else                 a.add (section2 (1.0, A / b.q, 1.0, 1.0, 1.0 / (A * b.q), 1.0, f0, f0));
             break;
         }
-        case Shape::lowShelf:  addShelf (false, b.gainDb, order, b.q, f0, a); break;
-        case Shape::highShelf: addShelf (true, b.gainDb, order, b.q, f0, a); break;
+        case Shape::lowShelf:  addShelf (false, b.gainDb, order, b.q, f0, fs, a); break;
+        case Shape::highShelf: addShelf (true, b.gainDb, order, b.q, f0, fs, a); break;
         case Shape::tiltShelf:
-            addShelf (true, b.gainDb, order, b.q, f0, a);
+            addShelf (true, b.gainDb, order, b.q, f0, fs, a);
             a.gain = std::pow (10.0, -b.gainDb / 40.0);   // -G/2 below, +G/2 above
             break;
         case Shape::lowCut:  addCut (true, order, b.q, f0, a); break;
@@ -584,21 +591,23 @@ inline Biquad matchSecondOrder (const ASection& a, double fs, bool& inverted) no
 // poles and three on exact points. That is near-perfect while a section lives well below Nyquist, but a broad
 // section (low Q, roots spread over many octaves) or one close to Nyquist leaves errors of up to several dB
 // between the matched points, because |H_a|^2 is rational in w^2 while |H_d|^2 is rational in sin^2 (w/2).
-// There the design is refined: DC and Nyquist stay exact and the remaining degrees of freedom minimise the
-// log-magnitude error at probe frequencies (Levenberg-Marquardt), starting from the matched design.
+// Even the best single biquad cannot follow such a section to 0.1 dB (measured by brute-force optimisation:
+// 0.07 .. 0.17 dB for a Q 0.1 bell at 1 kHz or a Q 1.7 bell at 13 kHz, fs 44.1 kHz). So every band of the
+// zero-latency filter ends with one correction biquad, and where the matched cascade misses the analog
+// magnitude by more than 5 % of the tolerance, the correction and the (up to three) worst sections are fitted
+// jointly to the analog magnitude at probe frequencies (Levenberg-Marquardt on the log-magnitude error, from
+// the matched design). DC and Nyquist stay exactly matched throughout. Below ~fs/16 the matched design is
+// already exact to a few thousandths of a dB and nothing is fitted (the correction is the identity).
 //
 // Parameterisation (cancellation-free, stability built in). With c = cos^2 (w/2), s = sin^2 (w/2):
 //     |A|^2 = (c x1 - s x2)^2 + 4 c s u^2,  x1 = A(1), x2 = A(-1), u = 1 - a2 = 2 - (x1 + x2) / 2
 //     |B|^2 = (c y1 - s y2)^2 + 4 c s v^2,  y1 = B(1), y2 = B(-1), v = b0 - b2
 // (the identity behind the closed form of the matched numerator). The biquad is stable iff x1 > 0, x2 > 0,
 // u > 0, and the numerator is minimum phase iff y1, y2, v >= 0. Exact DC / Nyquist: y1 = h0 x1, y2 = hN x2.
-// Free parameters: ln x1, ln x2 and (for a general numerator) ln v. Structural zeros are kept: a high pass
-// keeps its double zero at DC (y1 = 0, v = 0), a band pass its zero at DC (y1 = 0), a notch its zeros on the
-// unit circle.
-//
-// Even the best single biquad cannot follow a broad or near-Nyquist second-order analog section to 0.1 dB
-// (measured: 0.07 .. 0.17 dB for a Q 0.1 bell at 1 kHz or a Q 1.7 bell at 13 kHz, fs 44.1 kHz), so every band
-// ends with one correction biquad fitted the same way to the residual |H_a| / |H_d| of the whole cascade.
+// Free parameters: ln x1, ln x2 and (for a general numerator) ln v, so positivity cannot be lost. Structural
+// zeros are kept: a high pass keeps its double zero at DC (y1 = 0, v = 0), a band pass its zero at DC
+// (y1 = 0), a notch its zeros on the unit circle. A section designed in the inverse orientation is fitted as
+// its inverse, so its sharper roots keep two free parameters.
 
 constexpr int kMaxProbes = 96;
 
@@ -621,38 +630,52 @@ struct MagForm
     }
 };
 
+/** Probe frequencies with c = cos^2 (pi f / fs), s = sin^2 (pi f / fs), the target ln |H|^2 and the weight
+    1 / tolerance^2 relative to the spec (0.1 dB up to 0.4 fs, 0.5 dB up to 0.48 fs, a little margin). */
 struct Probes
 {
     int n = 0;
-    std::array<double, kMaxProbes> c {}, s {}, lnT {}, w {};
+    std::array<double, kMaxProbes> f {}, c {}, s {}, lnT {}, w {};
 
-    /** Weight = 1 / tolerance^2 relative to the spec: 0.1 dB up to 0.4 fs, 0.5 dB up to 0.48 fs. */
-    static double weight (double f, double fs) noexcept { return f <= 0.405 * fs ? 1.0 : (f <= 0.485 * fs ? 0.04 : 0.01); }
+    static double weight (double hz, double fs) noexcept { return hz <= 0.405 * fs ? 1.0 : (hz <= 0.485 * fs ? 0.04 : 0.01); }
+    static bool inRange (double hz, double fs) noexcept { return hz > 0.0 && hz < 0.4985 * fs; }
 
-    static bool inRange (double f, double fs) noexcept { return f > 0.0 && f < 0.4985 * fs; }
-
-    void add (double f, double fs, double lnTarget) noexcept
+    void add (double hz, double cc, double ss, double fs) noexcept
     {
-        if (n >= kMaxProbes || ! inRange (f, fs) || ! std::isfinite (lnTarget)) return;
-        const double sh = std::sin (kPi * f / fs), ch = std::cos (kPi * f / fs);
-        c[(size_t) n] = ch * ch; s[(size_t) n] = sh * sh; lnT[(size_t) n] = lnTarget; w[(size_t) n] = weight (f, fs);
+        if (n >= kMaxProbes || ! inRange (hz, fs)) return;
+        f[(size_t) n] = hz; c[(size_t) n] = cc; s[(size_t) n] = ss; lnT[(size_t) n] = 0.0; w[(size_t) n] = weight (hz, fs);
         ++n;
     }
 
-    /** The probe frequencies: half-octave steps from fLow up to fs/8, then fs/64 steps up to Nyquist (where a
-        matched design's error lives). */
-    template <typename Fn> static void grid (double fLow, double fs, Fn&& fn) noexcept
+    void add (double hz, double fs) noexcept
     {
-        const double top = 0.125 * fs;
-        for (double f = std::max (fLow, 1.0e-3 * fs / 4096.0); f < top; f *= 1.4142135623730951) fn (f);
-        for (int k = 8; k < 32; ++k) fn ((k + 0.5) * fs / 64.0);
+        const double sh = std::sin (kPi * hz / fs), ch = std::cos (kPi * hz / fs);
+        add (hz, ch * ch, sh * sh, fs);
     }
 
-    /** Dense frequencies around a resonance at fr of quality q (its peak or dip must not be traded away). */
-    template <typename Fn> static void resonance (double fr, double q, double fs, Fn&& fn) noexcept
+    /** fs/64 steps from fs/8 to Nyquist (where a matched design's error lives), half-octave steps from fs/32 to
+        fs/8 and octave steps below, down to fLow (the octave steps use the half-angle recursion, no trig). */
+    void grid (double fLow, double fs) noexcept
+    {
+        for (int k = 8; k < 32; ++k) add ((k + 0.5) * fs / 64.0, fs);
+        for (double hz = 0.125 * fs / 1.4142135623730951; hz > fs / 32.0; hz /= 1.4142135623730951) add (hz, fs);
+        double hz = fs / 32.0, sh = std::sin (kPi / 32.0), cc = 1.0 - sh * sh, ss = sh * sh;
+        while (hz >= fLow && n < kMaxProbes)
+        {
+            add (hz, cc, ss, fs);
+            // halve the frequency: cos^2 (w/4) = (1 + cos (w/2)) / 2, sin^2 (w/2) = 4 sin^2 (w/4) cos^2 (w/4)
+            const double c2 = 0.5 * (1.0 + std::sqrt (cc));
+            ss = ss / (4.0 * c2);
+            cc = c2;
+            hz *= 0.5;
+        }
+    }
+
+    /** Dense points around a resonance at fr of quality q (its peak or dip must not be traded away). */
+    void resonance (double fr, double q, double fs) noexcept
     {
         if (! (q > 0.7) || ! inRange (fr, fs)) return;
-        for (int k = -4; k <= 4; ++k) fn (fr * (1.0 + 0.3 * k / q));
+        for (int k = -4; k <= 4; ++k) add (fr * (1.0 + 0.3 * k / q), fs);
     }
 };
 
@@ -663,22 +686,40 @@ template <typename Fn> inline void sectionResonances (const ASection& a, Fn&& fn
     if (a.n2 > 0.0 && a.n0 > 0.0) fn (a.f * naturalFreq (a.n0, a.n2), quadQ (a.n0, a.n1, a.n2));
 }
 
-/** One digital section in the (x, y, u, v) form, with its numerator structure and its fixed DC / Nyquist gains.
-    Free parameters are logarithms (positivity, hence stability and minimum phase, cannot be lost). */
+/** One digital section in the (x, y, u, v) form, with its numerator structure and its fixed DC / Nyquist
+    gains. Free parameters are logarithms. */
 struct RefineModel
 {
     NumKind kind = NumKind::general;
     double h0 = 1.0, hN = 1.0, czOverSz = 0.0;
     double x1 = 1.0, x2 = 1.0, v = 1.0;
     bool inverted = false;   // the parameters describe 1 / H (a section designed in the inverse orientation)
+    double uMin = 0.0;       // the sharpest roots allowed (see sharpness())
 
     int numParams() const noexcept { return kind == NumKind::general || kind == NumKind::dcZero ? 3 : 2; }
 
     double u() const noexcept { return 2.0 - 0.5 * (x1 + x2); }
 
+    /** 1 - r^2 of the sharper root pair (r^2 = a2 for the poles, b2 / b0 for free zeros): the distance from the
+        unit circle. Bounding it from below keeps a fit from parking a resonance between probe frequencies
+        (as u -> 0 a peak becomes arbitrarily narrow, so no probe set can see it). */
+    double sharpness() const noexcept
+    {
+        double y1 = 0, y2 = 0, vv = 0;
+        numerator (y1, y2, vv);
+        double m = u();
+        if (kind == NumKind::general || kind == NumKind::dcZero)
+        {
+            const double b0 = 0.25 * (y1 + y2) + 0.5 * vv;   // 1 - b2 / b0 = v / b0
+            m = std::min (m, b0 > 0.0 ? vv / b0 : 0.0);
+        }
+        return m;
+    }
+
     bool valid() const noexcept
     {
-        return x1 > 0.0 && x2 > 0.0 && u() > 1.0e-9 && std::isfinite (x1 + x2 + v) && (inverted ? v > 1.0e-9 : v >= 0.0);
+        return x1 > 0.0 && x2 > 0.0 && u() > 1.0e-9 && std::isfinite (x1 + x2 + v) && (inverted ? v > 1.0e-9 : v >= 0.0)
+            && (uMin <= 0.0 || sharpness() >= uMin);
     }
 
     void numerator (double& y1, double& y2, double& vv) const noexcept
@@ -692,7 +733,7 @@ struct RefineModel
         }
     }
 
-    /** The biquad (an invalid one if an inverted model's numerator is not strictly minimum phase). */
+    /** The biquad (flagged unusable if an inverted model's numerator is not strictly minimum phase). */
     Biquad biquad() const noexcept
     {
         double y1 = 0, y2 = 0, vv = 0;
@@ -706,13 +747,13 @@ struct RefineModel
         q.a2 = 0.5 * (x1 + x2) - 1.0;
         if (! inverted) return q;
         Biquad h;
-        if (! invert (q, h)) { h.a1 = 3.0; h.a2 = 3.0; }   // flagged unusable
+        if (! invert (q, h)) { h.a1 = 3.0; h.a2 = 3.0; }
         return h;
     }
 
-    /** The model of an existing biquad (its own DC and Nyquist gains are kept). An inverted model describes
-        1 / q, whose numerator (q's denominator) is stable. */
-    static RefineModel of (const Biquad& q0, NumKind k, double czOverSz, bool inverse = false) noexcept
+    /** The model of an existing biquad, keeping its DC and Nyquist gains. An inverted model describes 1 / q
+        (q's denominator is stable, so the inverse exists). */
+    static RefineModel of (const Biquad& q0, NumKind k, double czOverSz, bool inverse) noexcept
     {
         Biquad q = q0;
         if (inverse && ! (q0.b0 > 0.0 && invert (q0, q))) { q = q0; inverse = false; }
@@ -728,8 +769,9 @@ struct RefineModel
         return m;
     }
 
-    /** ln |H|^2 at (c, s) and, if grad != nullptr, its derivatives by the log-parameters. */
-    bool lnMag2 (double c, double s, double& value, double* grad) const noexcept
+    /** |H|^2 = N / D at (c, s) (as N / D, or D / N when inverted) and, if grad != nullptr, the derivatives of
+        ln |H|^2 by the log-parameters. */
+    bool mag2 (double c, double s, double& value, double* grad) const noexcept
     {
         double y1 = 0, y2 = 0, vv = 0;
         numerator (y1, y2, vv);
@@ -737,10 +779,10 @@ struct RefineModel
         const double en = c * y1 - s * y2, ed = c * x1 - s * x2;
         const double N = en * en + cs4 * vv * vv, D = ed * ed + cs4 * uu * uu;
         if (! (N > 0.0) || ! (D > 0.0)) return false;
-        const double sign = inverted ? -1.0 : 1.0;
-        value = sign * std::log (N / D);
+        value = inverted ? D / N : N / D;
         if (grad != nullptr)
         {
+            const double sign = inverted ? -1.0 : 1.0;
             double n1 = 0.0, n2 = 0.0, nv = 2.0 * cs4 * vv;   // dN/dx1, dN/dx2, dN/dv
             switch (kind)
             {
@@ -759,18 +801,25 @@ struct RefineModel
 
     void step (const double* d) noexcept
     {
-        auto clampStep = [] (double x) { return std::exp (std::min (2.0, std::max (-2.0, x))); };
-        x1 *= clampStep (d[0]);
-        x2 *= clampStep (d[1]);
-        if (numParams() == 3) v *= clampStep (d[2]);
+        auto factor = [] (double x) { return std::exp (std::min (2.0, std::max (-2.0, x))); };
+        x1 *= factor (d[0]);
+        x2 *= factor (d[1]);
+        if (numParams() == 3) v *= factor (d[2]);
     }
 };
 
 constexpr int kJointSlots = 3, kMaxFitModels = kJointSlots + 1, kMaxParams = 3 * kMaxFitModels;
 
-/** Weighted squared log error of the product of the models at the probes; optionally the residuals r, the
-    Jacobian J (by every model's log-parameters, concatenated) and the worst sqrt (w) |ln error|. Returns -1
-    if a model is outside its valid region. */
+/** Normalised error: 1 is the spec's tolerance (0.1 dB up to 0.4 fs, 0.5 dB up to 0.48 fs). */
+inline double normalisedError (double worstLn) noexcept { return worstLn * (10.0 / 2.302585092994046) / 0.1; }
+inline double lnFromNormalised (double e) noexcept { return e * 0.1 * 2.302585092994046 / 10.0; }
+
+/** A band whose worst probe error is below this fraction of the tolerance is left as designed. */
+constexpr double kGoodEnough = 0.05;
+
+/** Weighted squared log error of (product of the models) x exp (base) against the probe targets; optionally
+    residuals r, Jacobian J (by every model's log-parameters, concatenated) and the worst sqrt (w) |ln error|.
+    Returns -1 if a model is outside its valid region. One logarithm per probe. */
 inline double evaluateModels (const Probes& p, const RefineModel* m, int count, double* r, double (*J)[kMaxParams], double* worstOut) noexcept
 {
     for (int k = 0; k < count; ++k) if (! m[k].valid()) return -1.0;
@@ -778,16 +827,17 @@ inline double evaluateModels (const Probes& p, const RefineModel* m, int count, 
     for (int i = 0; i < p.n; ++i)
     {
         const double c = p.c[(size_t) i], s = p.s[(size_t) i], sw = std::sqrt (p.w[(size_t) i]);
-        double e = -p.lnT[(size_t) i];
+        double prod = 1.0;
         int col = 0;
         for (int k = 0; k < count; ++k)
         {
             double value = 0.0, grad[3] {};
-            if (! m[k].lnMag2 (c, s, value, J != nullptr ? grad : nullptr)) return -1.0;
-            e += value;
+            if (! m[k].mag2 (c, s, value, J != nullptr ? grad : nullptr)) return -1.0;
+            prod *= value;
             if (J != nullptr) for (int g = 0; g < m[k].numParams(); ++g) J[i][col + g] = sw * grad[g];
             col += m[k].numParams();
         }
+        const double e = std::log (prod) - p.lnT[(size_t) i];
         cost += p.w[(size_t) i] * e * e;
         worst = std::max (worst, sw * std::abs (e));
         if (r != nullptr) r[i] = sw * e;
@@ -795,12 +845,6 @@ inline double evaluateModels (const Probes& p, const RefineModel* m, int count, 
     if (worstOut != nullptr) *worstOut = worst;
     return cost;
 }
-
-/** Normalised error: 1 is the spec's tolerance (0.1 dB up to 0.4 fs, 0.5 dB up to 0.48 fs). */
-inline double normalisedError (double worstLn) noexcept { return worstLn * (10.0 / 2.302585092994046) / 0.1; }
-
-/** Below this normalised error a design is left as it is (2 % of the tolerance). */
-constexpr double kRefineThreshold = 0.02;
 
 /** Solves the k x k system M x = b (k <= kMaxParams) by Gaussian elimination with partial pivoting. */
 inline bool solveSmall (int k, double (*M)[kMaxParams], double* b) noexcept
@@ -828,19 +872,21 @@ inline bool solveSmall (int k, double (*M)[kMaxParams], double* b) noexcept
     return true;
 }
 
-/** Levenberg-Marquardt over the log-parameters of `count` models (whose product is fitted to the probes).
-    The models are replaced only if the worst error drops. Returns the final worst sqrt (w) |ln error|. */
-inline double fitModels (const Probes& p, RefineModel* m, int count, int maxIterations) noexcept
+/** Levenberg-Marquardt over the log-parameters of `count` models whose product is fitted to the probes. Stops
+    early once the worst error is below 10 % of the tolerance. The models are replaced only if the worst error
+    drops. */
+inline void fitModels (const Probes& p, RefineModel* m, int count, int maxIterations) noexcept
 {
     int k = 0;
     for (int i = 0; i < count; ++i) k += m[i].numParams();
     double r[kMaxProbes], J[kMaxProbes][kMaxParams];
     RefineModel best[kMaxFitModels];
     for (int i = 0; i < count; ++i) best[i] = m[i];
-    double startWorst = 0.0;
+    double startWorst = 0.0, worst = 0.0;
     double cost = evaluateModels (p, best, count, r, J, &startWorst), lambda = 1.0e-3;
-    if (cost < 0.0) return 1.0e300;
-    for (int it = 0; it < maxIterations; ++it)
+    if (cost < 0.0) return;
+    worst = startWorst;
+    for (int it = 0; it < maxIterations && normalisedError (worst) > 0.1; ++it)
     {
         double M[kMaxParams][kMaxParams] {}, g[kMaxParams] {};
         for (int i = 0; i < p.n; ++i)
@@ -851,7 +897,7 @@ inline double fitModels (const Probes& p, RefineModel* m, int count, int maxIter
             }
         for (int j1 = 0; j1 < k; ++j1) for (int j2 = 0; j2 < j1; ++j2) M[j1][j2] = M[j2][j1];
         bool improved = false;
-        for (int tries = 0; tries < 8 && ! improved; ++tries)
+        for (int tries = 0; tries < 6 && ! improved; ++tries)
         {
             double A[kMaxParams][kMaxParams], d[kMaxParams];
             for (int i = 0; i < k; ++i)
@@ -863,22 +909,26 @@ inline double fitModels (const Probes& p, RefineModel* m, int count, int maxIter
             RefineModel t[kMaxFitModels];
             int col = 0;
             for (int i = 0; i < count; ++i) { t[i] = best[i]; t[i].step (d + col); col += best[i].numParams(); }
-            const double c2 = evaluateModels (p, t, count, nullptr, nullptr, nullptr);
+            double tWorst = 0.0;
+            const double c2 = evaluateModels (p, t, count, r, J, &tWorst);
             if (c2 >= 0.0 && c2 < cost)
             {
                 for (int i = 0; i < count; ++i) best[i] = t[i];
-                cost = evaluateModels (p, best, count, r, J, nullptr);
+                cost = c2;
+                worst = tWorst;
                 lambda = std::max (1.0e-9, lambda * 0.3);
                 improved = true;
             }
             else lambda *= 8.0;
         }
-        if (! improved || cost < 1.0e-16) break;
+        if (! improved)
+        {
+            evaluateModels (p, best, count, r, J, nullptr);   // restore residuals and Jacobian of the best
+            break;
+        }
     }
-    double endWorst = 0.0;
-    if (evaluateModels (p, best, count, nullptr, nullptr, &endWorst) < 0.0 || ! (endWorst < startWorst)) return startWorst;
+    if (! (worst < startWorst)) return;
     for (int i = 0; i < count; ++i) m[i] = best[i];
-    return endWorst;
 }
 
 inline bool usable (const Biquad& q) noexcept
@@ -906,30 +956,6 @@ inline NumKind numeratorKind (const ASection& a, double fs, double& czOverSz) no
     return NumKind::general;
 }
 
-/** Refines a matched second-order section in place when that lowers its worst probe error (see above). A
-    section designed in the inverse orientation is refined as its inverse, so its sharper roots keep two free
-    parameters. */
-inline void refineSecondOrder (const ASection& a, double fs, bool inverted, Biquad& q) noexcept
-{
-    double cz = 0.0;
-    RefineModel m = RefineModel::of (q, numeratorKind (a, fs, cz), cz, inverted);
-    m.h0 = m.inverted ? 1.0 / a.mag (0.0) : a.mag (0.0);
-    m.hN = m.inverted ? 1.0 / a.mag (0.5 * fs) : a.mag (0.5 * fs);
-    if (! std::isfinite (m.h0) || ! std::isfinite (m.hN)) return;
-
-    Probes p;
-    auto add = [&] (double f) { const double t = a.mag2 (f); if (t > 1.0e-6) p.add (f, fs, std::log (t)); };
-    Probes::grid (std::min (a.fm, a.f) / 256.0, fs, add);
-    sectionResonances (a, [&] (double fr, double qr) { Probes::resonance (fr, qr, fs, add); });
-    if (p.n < m.numParams() + 2) return;
-
-    double worst = 0.0;
-    if (evaluateModels (p, &m, 1, nullptr, nullptr, &worst) < 0.0 || normalisedError (worst) < kRefineThreshold) return;
-    fitModels (p, &m, 1, 30);
-    const Biquad refined = m.biquad();
-    if (usable (refined)) q = refined;
-}
-
 inline Biquad matchSection (const ASection& a, double fs, bool& inverted) noexcept
 {
     inverted = false;
@@ -937,16 +963,11 @@ inline Biquad matchSection (const ASection& a, double fs, bool& inverted) noexce
     {
         case 0:  { Biquad q; q.b0 = a.n0 / a.d0; return q; }
         case 1:  return matchFirstOrder (a, fs);
-        default:
-        {
-            Biquad q = matchSecondOrder (a, fs, inverted);
-            refineSecondOrder (a, fs, inverted, q);
-            return q;
-        }
+        default: return matchSecondOrder (a, fs, inverted);
     }
 }
 
-/** Book-keeping of a realised cascade: which analog sections (and gain) each digital slot carries. */
+/** Book-keeping of a realised cascade: which analog sections each digital slot carries and how it was built. */
 struct SlotMap
 {
     std::array<int, kMaxSections> firstAnalog {}, secondAnalog {};   // second = -1 unless two first-order merged
@@ -955,105 +976,261 @@ struct SlotMap
     std::array<bool, kMaxSections> inverted {};
 };
 
-/** The band's correction: one extra biquad fitted jointly with the slot whose own error is largest, to
-    ln (|H_a|^2 / |H_d|^2) of the realised cascade. Writes the correction into out.s[out.n] (identity when
-    the cascade is already within 2 % of the tolerance) and possibly updates the partner slot. */
+/** Frequencies of a biquad's complex pole and zero pairs and their half-widths (Hz): a fitted section's
+    peak or dip sits there, possibly between probes. */
+template <typename Fn> inline void digitalRootFrequencies (const Biquad& q, double fs, Fn&& fn) noexcept
+{
+    auto pair = [&] (double c1, double c2)   // roots of z^2 + c1 z + c2
+    {
+        if (! (c2 > 0.0) || ! (c1 * c1 < 4.0 * c2)) return;
+        const double r = std::sqrt (c2), theta = std::acos (std::max (-1.0, std::min (1.0, -c1 / (2.0 * r))));
+        fn (theta * fs / kTwoPi, std::abs (1.0 - r) * fs / kTwoPi);
+    };
+    pair (q.a1, q.a2);
+    if (q.b0 != 0.0) pair (q.b1 / q.b0, q.b2 / q.b0);
+}
+
+/** The band's sharpest analog root as 1 - r^2 of its impulse-invariant image: for a quadratic c0 + c1 u + c2 u^2
+    (complex or real roots) r1 r2 = exp (-k c1 / c2), k = 2 pi f / fs; for a first-order root r = exp (-k c0 / c1).
+    Structural roots on the j-axis (notch, high pass) are not counted: their digital images are fixed. */
+inline double sharpestRoot (const ACascade& a, double fs) noexcept
+{
+    double m = 1.0;
+    for (int i = 0; i < a.n; ++i)
+    {
+        const ASection& s = a.s[(size_t) i];
+        const double k = kTwoPi * s.f / fs;
+        auto quadratic = [&] (double c1, double c2) { if (c1 > 0.0 && c2 > 0.0) m = std::min (m, -std::expm1 (-k * c1 / c2)); };
+        auto linear = [&] (double c0, double c1) { if (c0 > 0.0 && c1 > 0.0) m = std::min (m, -std::expm1 (-k * c0 / c1)); };
+        if (s.order() == 2) { quadratic (s.n1, s.n2); quadratic (s.d1, s.d2); }
+        else                { linear (s.n0, s.n1); linear (s.d0, s.d1); }
+    }
+    return m;
+}
+
+/** Check points of a band, denser than the probes: the probes themselves, 1/3-octave steps below fs/8, fs/256
+    steps above, and for each candidate fit the root frequencies of its fitted sections. Each point keeps the
+    analog log-magnitude (floored at -60 dB: deeper differences are inaudible) and the log-magnitude of the
+    slots that are not refitted. */
+struct CheckPoints
+{
+    static constexpr int kMax = 256, kRootReserve = 32;
+    static constexpr double kFloor = 1.0e-6;
+    int n = 0;
+    std::array<double, kMax> f {}, c {}, s {}, w {}, lnA {}, lnRest {};
+};
+
+/** The band's correction (see "Refinement" above): writes out.s[out.n] (the identity when the matched cascade
+    is within kGoodEnough of the analog magnitude) and may refit up to kJointSlots other slots with it.
+    A fit is accepted only if it beats the matched cascade on the check points. Where the check finds errors
+    that the probes missed (a fitted resonance between probes), those frequencies become probes and the fit is
+    repeated from the matched design (an exchange step, as in Remez-type design), at most kFitRounds times. */
+constexpr int kFitRounds = 3;
+
 inline void addCorrection (const ACascade& a, double fs, const SlotMap& map, SectionList& out) noexcept
 {
     const int n = out.n;
     out.s[(size_t) n] = identityBiquad();
-    std::array<MagForm, kMaxSections> forms {};
-    for (int i = 0; i < n; ++i) forms[(size_t) i] = MagForm (out.s[(size_t) i]);
-    auto analog2 = [&] (double f) { double m = a.gain * a.gain; for (int i = 0; i < a.n; ++i) m *= a.s[(size_t) i].mag2 (f); return m; };
+    auto analog2 = [&] (double hz) { double m = a.gain * a.gain; for (int i = 0; i < a.n; ++i) m *= a.s[(size_t) i].mag2 (hz); return m; };
 
-    // probe frequencies of the whole band
-    std::array<double, kMaxProbes> freqs {};
-    int nf = 0;
-    auto collect = [&] (double f) { if (nf < kMaxProbes && Probes::inRange (f, fs) && analog2 (f) > 1.0e-6) freqs[(size_t) nf++] = f; };
+    // probes of the whole band: the grid plus every distinct resonance; deep stop bands (< -60 dB) carry no
+    // audible error and are left out
+    Probes p;
     double fLow = 1.0e300;
     for (int i = 0; i < a.n; ++i) fLow = std::min (fLow, std::min (a.s[(size_t) i].fm, a.s[(size_t) i].f) / 256.0);
-    Probes::grid (fLow, fs, collect);
-    for (int i = 0; i < a.n && nf < kMaxProbes; ++i)
-        sectionResonances (a.s[(size_t) i], [&] (double fr, double qr) { Probes::resonance (fr, qr, fs, collect); });
-    if (nf < 8) return;
-
-    // per probe: analog, every slot's digital |H|^2 and the slot's own analog sections' |H|^2
-    std::array<double, kMaxProbes> cs {}, ss {}, lnA {}, lnD {};
+    p.grid (fLow, fs);
+    double lastFr = -1.0, lastQ = -1.0;
+    for (int i = 0; i < a.n; ++i)
+        sectionResonances (a.s[(size_t) i], [&] (double fr, double qr)
+        {
+            if (std::abs (fr - lastFr) <= 1.0e-9 * fr && std::abs (qr - lastQ) <= 1.0e-9 * qr) return;
+            lastFr = fr; lastQ = qr;
+            p.resonance (fr, qr, fs);
+        });
+    std::array<MagForm, kMaxSections> forms {};
+    for (int k = 0; k < n; ++k) forms[(size_t) k] = MagForm (out.s[(size_t) k]);
+    std::array<double, kMaxProbes> lnD {};
     double worst = 0.0;
-    for (int i = 0; i < nf; ++i)
+    int kept = 0;
+    for (int i = 0; i < p.n; ++i)
     {
-        const double sh = std::sin (kPi * freqs[(size_t) i] / fs), ch = std::cos (kPi * freqs[(size_t) i] / fs);
-        cs[(size_t) i] = ch * ch; ss[(size_t) i] = sh * sh;
-        lnA[(size_t) i] = std::log (analog2 (freqs[(size_t) i]));
-        double d = 1.0;
-        for (int k = 0; k < n; ++k) d *= forms[(size_t) k].mag2 (cs[(size_t) i], ss[(size_t) i]);
-        lnD[(size_t) i] = std::log (d);
-        worst = std::max (worst, std::sqrt (Probes::weight (freqs[(size_t) i], fs)) * std::abs (lnA[(size_t) i] - lnD[(size_t) i]));
+        const double ta = analog2 (p.f[(size_t) i]);
+        double td = 1.0;
+        for (int k = 0; k < n; ++k) td *= forms[(size_t) k].mag2 (p.c[(size_t) i], p.s[(size_t) i]);
+        if (! (ta > CheckPoints::kFloor) || ! (td > 0.0) || ! std::isfinite (ta * td)) continue;
+        p.f[(size_t) kept] = p.f[(size_t) i]; p.c[(size_t) kept] = p.c[(size_t) i]; p.s[(size_t) kept] = p.s[(size_t) i];
+        p.w[(size_t) kept] = p.w[(size_t) i];
+        p.lnT[(size_t) kept] = std::log (ta);
+        lnD[(size_t) kept] = std::log (td);
+        worst = std::max (worst, std::sqrt (p.w[(size_t) kept]) * std::abs (p.lnT[(size_t) kept] - lnD[(size_t) kept]));
+        ++kept;
     }
-    if (! std::isfinite (worst) || normalisedError (worst) < kRefineThreshold) return;
+    p.n = kept;
+    if (p.n < 8 || ! std::isfinite (worst) || normalisedError (worst) < kGoodEnough) return;
 
-    // partners: the slots that miss their own analog sections by most (up to kJointSlots of them)
+    // partners: the slots that miss their own analog sections by most
     std::array<double, kMaxSections> slotErr {};
     for (int k = 0; k < n; ++k)
     {
         double e = 0.0;
-        for (int i = 0; i < nf; ++i)
+        const ASection& s1 = a.s[(size_t) map.firstAnalog[(size_t) k]];
+        for (int i = 0; i < p.n; ++i)
         {
-            const double f = freqs[(size_t) i];
-            double ta = (k == 0 ? a.gain * a.gain : 1.0) * a.s[(size_t) map.firstAnalog[(size_t) k]].mag2 (f);
-            if (map.secondAnalog[(size_t) k] >= 0) ta *= a.s[(size_t) map.secondAnalog[(size_t) k]].mag2 (f);
-            const double td = forms[(size_t) k].mag2 (cs[(size_t) i], ss[(size_t) i]);
-            if (ta > 0.0 && td > 0.0) e = std::max (e, std::sqrt (Probes::weight (f, fs)) * std::abs (std::log (ta / td)));
+            double ta = (k == 0 ? a.gain * a.gain : 1.0) * s1.mag2 (p.f[(size_t) i]);
+            if (map.secondAnalog[(size_t) k] >= 0) ta *= a.s[(size_t) map.secondAnalog[(size_t) k]].mag2 (p.f[(size_t) i]);
+            const double td = forms[(size_t) k].mag2 (p.c[(size_t) i], p.s[(size_t) i]);
+            if (ta > 0.0 && td > 0.0) e = std::max (e, std::sqrt (p.w[(size_t) i]) * std::abs (std::log (ta / td)));
         }
         slotErr[(size_t) k] = e;
     }
     int partners[kJointSlots] {};
+    std::array<bool, kMaxSections> refit {};
     int np = 0;
     for (; np < std::min (kJointSlots, n); ++np)
     {
         int bestSlot = -1;
         for (int k = 0; k < n; ++k)
-        {
-            bool taken = false;
-            for (int j = 0; j < np; ++j) taken = taken || partners[j] == k;
-            if (! taken && (bestSlot < 0 || slotErr[(size_t) k] > slotErr[(size_t) bestSlot])) bestSlot = k;
-        }
+            if (! refit[(size_t) k] && (bestSlot < 0 || slotErr[(size_t) k] > slotErr[(size_t) bestSlot])) bestSlot = k;
+        if (normalisedError (slotErr[(size_t) bestSlot]) < kGoodEnough) break;
         partners[np] = bestSlot;
+        refit[(size_t) bestSlot] = true;
     }
 
-    // joint fit of (partners, correction) against analog / (all other slots)
-    Probes p;
-    for (int i = 0; i < nf; ++i)
+    // targets of the joint fit of (partners, correction): analog / (all other slots)
+    for (int i = 0; i < p.n; ++i)
     {
         double lnRest = lnD[(size_t) i];
-        for (int j = 0; j < np; ++j) lnRest -= std::log (forms[(size_t) partners[j]].mag2 (cs[(size_t) i], ss[(size_t) i]));
-        p.add (freqs[(size_t) i], fs, lnA[(size_t) i] - lnRest);
+        for (int j = 0; j < np; ++j) lnRest -= std::log (forms[(size_t) partners[j]].mag2 (p.c[(size_t) i], p.s[(size_t) i]));
+        p.lnT[(size_t) i] -= lnRest;
     }
-    RefineModel models[kMaxFitModels];
+
+    // check points
+    CheckPoints g;
+    auto addCheck = [&] (double hz, int limit)
+    {
+        if (g.n >= limit || ! Probes::inRange (hz, fs)) return;
+        const double sh = std::sin (kPi * hz / fs), ch = std::cos (kPi * hz / fs);
+        const double cc = ch * ch, ss = sh * sh;
+        double rest = 1.0;
+        for (int k = 0; k < n; ++k) if (! refit[(size_t) k]) rest *= forms[(size_t) k].mag2 (cc, ss);
+        const double ta = analog2 (hz);
+        if (! (rest > 0.0) || ! std::isfinite (rest) || ! std::isfinite (ta)) return;
+        const size_t i = (size_t) g.n++;
+        g.f[i] = hz; g.c[i] = cc; g.s[i] = ss; g.w[i] = Probes::weight (hz, fs);
+        g.lnA[i] = std::log (std::max (ta, CheckPoints::kFloor));
+        g.lnRest[i] = std::log (rest);
+    };
+    const int baseLimit = CheckPoints::kMax - CheckPoints::kRootReserve;
+    for (int i = 0; i < p.n; ++i) addCheck (p.f[(size_t) i], baseLimit);
+    for (double hz = fs / 8.0; hz >= fLow; hz *= 0.7937005259840998) addCheck (hz, baseLimit);   // 2^(-1/3)
+    for (int k = 33; k < 128; ++k) addCheck (k * fs / 256.0, baseLimit);
+    const int base = g.n;
+
+    // weighted |ln error| per check point of (other slots) x (candidate sections); returns the worst
+    std::array<double, CheckPoints::kMax> err {};
+    auto checkError = [&] (const Biquad* sections, int count)
+    {
+        g.n = base;
+        for (int j = 0; j < count; ++j)
+            digitalRootFrequencies (sections[j], fs, [&] (double fr, double hw)
+            {
+                addCheck (fr, CheckPoints::kMax);
+                if (hw < 0.02 * fr) { addCheck (fr - hw, CheckPoints::kMax); addCheck (fr + hw, CheckPoints::kMax); }
+            });
+        MagForm mf[kMaxFitModels];
+        for (int j = 0; j < count; ++j) mf[j] = MagForm (sections[j]);
+        double w = 0.0;
+        for (int i = 0; i < g.n; ++i)
+        {
+            double d = 1.0;
+            for (int j = 0; j < count; ++j) d *= mf[j].mag2 (g.c[(size_t) i], g.s[(size_t) i]);
+            const double lnd = g.lnRest[(size_t) i] + std::log (std::max (d, 1.0e-300));
+            const double e = std::sqrt (g.w[(size_t) i]) * std::abs (std::max (lnd, std::log (CheckPoints::kFloor)) - g.lnA[(size_t) i]);
+            err[(size_t) i] = std::isfinite (e) ? e : 1.0e300;
+            w = std::max (w, err[(size_t) i]);
+        }
+        return w;
+    };
+
+    // the matched cascade is the reference every fit must beat
+    Biquad best[kMaxFitModels], cand[kMaxFitModels];
+    for (int j = 0; j < np; ++j) best[j] = out.s[(size_t) partners[j]];
+    best[np] = identityBiquad();
+    double bestErr = checkError (best, np + 1);
+    bool accepted = false;
+
+    // no fitted root may be more than twice as sharp as the band's sharpest analog root (or its own start)
+    const double bandSharpness = sharpestRoot (a, fs);
+    RefineModel start[kMaxFitModels];
     for (int j = 0; j < np; ++j)
     {
         const size_t k = (size_t) partners[j];
-        models[j] = RefineModel::of (out.s[k], map.kind[k], map.czOverSz[k], map.inverted[k]);
+        start[j] = RefineModel::of (out.s[k], map.kind[k], map.czOverSz[k], map.inverted[k]);
+        start[j].uMin = 0.5 * std::min (bandSharpness, start[j].sharpness());
     }
     // the correction starts as the identity scaled to make DC and Nyquist exact where the band passes them
-    RefineModel& corr = models[np];
+    RefineModel& corr = start[np];
     double digital0 = 1.0, digitalN = 1.0;
     for (int k = 0; k < n; ++k) { digital0 *= forms[(size_t) k].mag2 (1.0, 0.0); digitalN *= forms[(size_t) k].mag2 (0.0, 1.0); }
     const double a0 = analog2 (0.0), aN = analog2 (0.5 * fs);
     corr.h0 = a0 > 1.0e-6 && digital0 > 0.0 ? std::sqrt (a0 / digital0) : 1.0;
     corr.hN = aN > 1.0e-6 && digitalN > 0.0 ? std::sqrt (aN / digitalN) : 1.0;
     if (! std::isfinite (corr.h0) || ! std::isfinite (corr.hN)) return;
-    fitModels (p, models, np + 1, 40);
-    bool ok = usable (corr.biquad());
-    for (int j = 0; j < np; ++j) ok = ok && usable (models[j].biquad());
-    if (! ok) return;
-    for (int j = 0; j < np; ++j) out.s[(size_t) partners[j]] = models[j].biquad();
-    out.s[(size_t) n] = corr.biquad();
+    corr.uMin = 0.5 * std::min (bandSharpness, corr.sharpness());
+
+    for (int round = 0; round < kFitRounds; ++round)
+    {
+        RefineModel m[kMaxFitModels];
+        for (int j = 0; j <= np; ++j) m[j] = start[j];
+        fitModels (p, m, np + 1, 30);
+        bool ok = true;
+        for (int j = 0; j <= np; ++j) { cand[j] = m[j].biquad(); ok = ok && usable (cand[j]); }
+#ifdef VDEBUG
+        if (! ok) std::printf ("round %d unusable\n", round);
+#endif
+        if (! ok) break;
+        const double candErr = checkError (cand, np + 1);
+#ifdef VDEBUG
+        { double pw = 0; evaluateModels (p, m, np + 1, nullptr, nullptr, &pw);
+          std::printf ("round %d np %d probes %d checks %d matchedErr %g candErr %g probeErr %g ok %d\n", round, np, p.n, g.n, normalisedError (bestErr), normalisedError (candErr), normalisedError (pw), (int) ok);
+          for (int j = 0; j <= np; ++j) std::printf ("   cand %d: %g %g %g %g %g\n", j, cand[j].b0, cand[j].b1, cand[j].b2, cand[j].a1, cand[j].a2); }
+#endif
+        if (candErr < bestErr)
+        {
+            bestErr = candErr;
+            accepted = true;
+            for (int j = 0; j <= np; ++j) best[j] = cand[j];
+        }
+        if (round + 1 == kFitRounds || normalisedError (candErr) < 0.5) break;
+
+        // exchange: the check points the probes missed (local maxima well above the fitted probe error) become
+        // probes, largest first
+        double probeWorst = 0.0;
+        evaluateModels (p, m, np + 1, nullptr, nullptr, &probeWorst);
+        const double threshold = std::max (lnFromNormalised (0.5), 1.25 * probeWorst);
+        int added = 0;
+        for (; added < 6 && p.n < kMaxProbes; ++added)
+        {
+            int pick = -1;
+            for (int i = 0; i < g.n; ++i)
+                if (err[(size_t) i] > threshold && g.lnA[(size_t) i] > std::log (CheckPoints::kFloor) && (pick < 0 || err[(size_t) i] > err[(size_t) pick]))
+                    pick = i;
+            if (pick < 0) break;
+            const double hz = g.f[(size_t) pick];
+            for (int i = 0; i < g.n; ++i) if (std::abs (g.f[(size_t) i] - hz) < 0.01 * hz) err[(size_t) i] = 0.0;
+            p.add (hz, g.c[(size_t) pick], g.s[(size_t) pick], fs);
+            p.lnT[(size_t) p.n - 1] = g.lnA[(size_t) pick] - g.lnRest[(size_t) pick];
+        }
+        if (added == 0) break;
+    }
+    if (! accepted) return;
+    for (int j = 0; j < np; ++j) out.s[(size_t) partners[j]] = best[j];
+    out.s[(size_t) n] = best[np];
 }
 
-/** Realises an analog cascade at fs: one matched (and where needed refined) section per analog section,
-    first-order sections merged in pairs, the constant gain folded into the first section, then (if asked)
-    the band's correction section; unused slots are identity. */
+/** Realises an analog cascade at fs: one matched section per analog section, first-order sections merged in
+    pairs, the constant gain folded into the first section, then (if asked) the band's correction section;
+    unused slots are identity. */
 inline void realise (const ACascade& a, double fs, bool withCorrection, SectionList& out) noexcept
 {
     SlotMap map;
@@ -1067,25 +1244,24 @@ inline void realise (const ACascade& a, double fs, bool withCorrection, SectionL
         if (! usable (q)) { q = identityBiquad(); inverted = false; }   // never expected; keeps the audio path safe
         double cz = 0.0;
         const NumKind kind = numeratorKind (sec, fs, cz);
-        const bool first = sec.order() == 1;
-        if (first && pendingFirst >= 0)
+        if (sec.order() == 1 && pendingFirst >= 0)
         {
-            const int slot = pendingFirst;
-            out.s[(size_t) slot] = mergeFirstOrder (out.s[(size_t) slot], q);
-            map.secondAnalog[(size_t) slot] = i;
-            if (kind == NumKind::dcZero) map.kind[(size_t) slot] = NumKind::dcZero;
-            map.inverted[(size_t) slot] = false;
+            const size_t slot = (size_t) pendingFirst;
+            out.s[slot] = mergeFirstOrder (out.s[slot], q);
+            map.secondAnalog[slot] = i;
+            if (kind == NumKind::dcZero) map.kind[slot] = NumKind::dcZero;
             pendingFirst = -1;
             continue;
         }
         if (out.n >= kMaxSections) break;
-        if (first) pendingFirst = out.n;
-        map.firstAnalog[(size_t) out.n] = i;
-        map.secondAnalog[(size_t) out.n] = -1;
-        map.kind[(size_t) out.n] = kind;
-        map.czOverSz[(size_t) out.n] = cz;
-        map.inverted[(size_t) out.n] = inverted;
-        out.s[(size_t) out.n++] = q;
+        if (sec.order() == 1) pendingFirst = out.n;
+        const size_t slot = (size_t) out.n++;
+        map.firstAnalog[slot] = i;
+        map.secondAnalog[slot] = -1;
+        map.kind[slot] = kind;
+        map.czOverSz[slot] = cz;
+        map.inverted[slot] = inverted;
+        out.s[slot] = q;
     }
     if (out.n == 0)
     {
@@ -1153,7 +1329,7 @@ inline void designDigital (const BandSpec& spec, double sampleRate, SectionList&
     const double fs = fdetail::sanitiseRate (sampleRate);
     const BandSpec b = fdetail::sanitise (spec);
     fdetail::ACascade a;
-    fdetail::buildAnalog (b, b.shape == Shape::flatTilt ? b.freq : std::min (b.freq, kMaxDesignFraction * fs), a);
+    fdetail::buildAnalog (b, b.shape == Shape::flatTilt ? b.freq : std::min (b.freq, kMaxDesignFraction * fs), fs, a);
     fdetail::realise (a, fs, true, out);
 }
 
@@ -1162,7 +1338,7 @@ inline std::complex<double> analogResponse (const BandSpec& spec, double freqHz)
 {
     const BandSpec b = fdetail::sanitise (spec);
     fdetail::ACascade a;
-    fdetail::buildAnalog (b, b.freq, a);
+    fdetail::buildAnalog (b, b.freq, 0.0, a);
     const double f = std::isfinite (freqHz) ? std::abs (freqHz) : 0.0;
     return a.at (f);
 }

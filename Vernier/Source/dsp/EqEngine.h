@@ -209,6 +209,20 @@ public:
 private:
     static int clampBand (int b) noexcept { return std::max (0, std::min (kNumBands - 1, b)); }
 
+    /** A designed cascade realised as state-variable sections (see dsp::SvfCoefs: same response, clean
+        under modulation). */
+    struct SvfList
+    {
+        std::array<dsp::SvfCoefs, dsp::kMaxSections> s {};
+        int n = 0;
+        void set (const dsp::SectionList& l) noexcept
+        {
+            n = l.n;
+            for (int k = 0; k < l.n; ++k) s[(size_t) k] = dsp::SvfCoefs::fromBiquad (l.s[(size_t) k]);
+        }
+    };
+    using SvfStates = std::array<dsp::SvfState, dsp::kMaxSections>;
+
     struct BandState
     {
         bool initialised = false;
@@ -220,10 +234,12 @@ private:
         bool pendingSwitch = false;       // a discrete change waits until mix reaches 0
         dsp::BandSpec pendingSpec;
         Placement pendingPlace = Placement::stereo;
-        dsp::SectionList coefs;
-        std::array<std::array<dsp::Tdf2, dsp::kMaxSections>, 2> state {};   // two signal paths (L/R or M/S)
-        dsp::SectionList detCoefs;
-        std::array<dsp::Tdf2, dsp::kMaxSections> detState {};
+        dsp::SectionList design;                // the designed cascade (biquads)
+        SvfList coefs;                          // ... as run
+        std::array<SvfStates, 2> state {};      // two signal paths (L/R or M/S)
+        dsp::SectionList detDesign;
+        SvfList detCoefs;
+        SvfStates detState {};
         double detFreq = -1.0, detQ = -1.0; int detShape = -1;
         double lastDesignedGain = 1.0e9, lastDesignedFreq = -1.0, lastDesignedQ = -1.0;
         // FIR target cache
@@ -231,6 +247,7 @@ private:
         dsp::BandSpec gridSpec;
         bool gridDynamic = false;
     };
+
 
     // ------------------------------------------------------------------ parameters -> band states
     void applyBandChanges (const EngineParams& p) noexcept
@@ -351,7 +368,8 @@ private:
             return;
         auto spec = s.cur;
         spec.gainDb = g;
-        dsp::designDigital (spec, sr, s.coefs);
+        dsp::designDigital (spec, sr, s.design);
+        s.coefs.set (s.design);
         s.lastDesignedGain = g; s.lastDesignedFreq = s.cur.freq; s.lastDesignedQ = s.cur.q;
     }
 
@@ -359,7 +377,8 @@ private:
     {
         auto& s = bands[(size_t) b];
         if (dsp::same (s.detFreq, s.cur.freq) && dsp::same (s.detQ, s.cur.q) && s.detShape == (int) s.cur.shape) return;
-        dsp::designDetector (s.cur, sr, s.detCoefs);
+        dsp::designDetector (s.cur, sr, s.detDesign);
+        s.detCoefs.set (s.detDesign);
         s.detFreq = s.cur.freq; s.detQ = s.cur.q; s.detShape = (int) s.cur.shape;
     }
 
@@ -449,7 +468,7 @@ private:
     {
         const auto& c = s.coefs;
         const double mix = s.mix;
-        auto filter = [&] (std::array<dsp::Tdf2, dsp::kMaxSections>& st, double x) noexcept
+        auto filter = [&] (SvfStates& st, double x) noexcept
         {
             double y = x;
             for (int k = 0; k < c.n; ++k) y = st[(size_t) k].process (c.s[(size_t) k], y);
@@ -682,7 +701,8 @@ private:
         {
             if (solo >= 0)
             {
-                dsp::designAudition (bands[(size_t) solo].cur, sr, soloCoefs);
+                dsp::designAudition (bands[(size_t) solo].cur, sr, soloDesign);
+                soloCoefs.set (soloDesign);
                 soloFreq = bands[(size_t) solo].cur.freq; soloQ = bands[(size_t) solo].cur.q;
             }
             if (solo != soloDesigned) for (auto& st : soloState) for (auto& s : st) s.reset();
@@ -756,8 +776,9 @@ private:
     std::vector<std::vector<std::complex<double>>> bandGrid;
     std::vector<std::complex<double>> matLL, matLR, matRL, matRR;
 
-    dsp::SectionList soloCoefs;
-    std::array<std::array<dsp::Tdf2, dsp::kMaxSections>, 2> soloState {};
+    dsp::SectionList soloDesign;
+    SvfList soloCoefs;
+    std::array<SvfStates, 2> soloState {};
     int soloDesigned = -1;
     double soloFreq = -1.0, soloQ = -1.0;
 

@@ -74,6 +74,8 @@ public:
     float getBandOffsetDb (int band) const noexcept;
     float getBandLevelDb (int band) const noexcept;
     float getAutoGainDb() const noexcept;
+    /** Output peak (linear) of a channel since the last call (one reader: the display's meter). */
+    float takeOutputPeak (int ch) noexcept { return outPeak[(size_t) juce::jlimit (0, 1, ch)].exchange (0.0f, std::memory_order_relaxed); }
 
     /** Solo (audition) a band from the UI; -1 = none. Not a parameter: never saved or automated. */
     void setSoloBand (int band) noexcept { soloBand.store (band); }
@@ -158,6 +160,7 @@ private:
     std::vector<float> tapScratch;                         // audio thread
     std::vector<float> hubScratch = std::vector<float> (4096, 0.0f);   // message thread
     std::atomic<double> analysisRate { 48000.0 };
+    std::array<std::atomic<float>, 2> outPeak {};
     void prepareAnalysers (double rate);
     struct Telemetry
     {

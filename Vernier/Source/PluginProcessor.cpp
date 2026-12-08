@@ -171,6 +171,11 @@ void VernierAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     }
 
     pushTap (taps[AnalysisHub::post], main.getArrayOfReadPointers(), ch, n);
+    for (int c = 0; c < 2; ++c)
+    {
+        const float m = main.getMagnitude (std::min (c, ch - 1), 0, n);
+        if (m > outPeak[(size_t) c].load (std::memory_order_relaxed)) outPeak[(size_t) c].store (m, std::memory_order_relaxed);
+    }
 
     for (int c = getTotalNumInputChannels(); c < getTotalNumOutputChannels(); ++c)
         buffer.clear (c, 0, n);
@@ -372,6 +377,16 @@ void VernierAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     abStates[(size_t) abSlot] = captureSound();
     auto state = apvts.copyState();
+    // exact recall: the plain values in the state go through a float round trip of the (skewed) normalised
+    // ranges on restore, which moves a 26 kHz band by a few hundredths of a hertz; the normalised value is
+    // stored too and restored as is
+    for (int i = 0; i < state.getNumChildren(); ++i)
+    {
+        auto c = state.getChild (i);
+        if (c.hasType ("PARAM"))
+            if (auto* p = apvts.getParameter (c.getProperty ("id").toString()))
+                c.setProperty ("norm", (double) p->getValue(), nullptr);
+    }
     auto ab = state.getOrCreateChildWithName ("AB", nullptr);
     ab.removeAllChildren (nullptr);
     ab.setProperty ("slot", abSlot, nullptr);
@@ -398,6 +413,17 @@ void VernierAudioProcessor::setStateInformation (const void* data, int size)
         }
     }
     apvts.replaceState (tree);
+    for (int i = 0; i < tree.getNumChildren(); ++i)
+    {
+        const auto c = tree.getChild (i);
+        if (! c.hasType ("PARAM") || ! c.hasProperty ("norm") || ! c.hasProperty ("value")) continue;
+        auto* p = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (c.getProperty ("id").toString()));
+        const double n = c.getProperty ("norm"), v = c.getProperty ("value");
+        if (p == nullptr || ! std::isfinite (n) || n < 0.0 || n > 1.0) continue;
+        // only when it agrees with the plain value (a hand-edited or foreign state keeps its plain value)
+        if (std::abs ((double) p->convertFrom0to1 ((float) n) - v) <= 1.0e-3 * std::max (1.0, std::abs (v)))
+            p->setValueNotifyingHost ((float) n);
+    }
     auto ab = apvts.state.getChildWithName ("AB");
     if (ab.isValid() && ab.getNumChildren() == 2)
     {

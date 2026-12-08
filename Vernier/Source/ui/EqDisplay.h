@@ -122,6 +122,12 @@ private:
     bool analyzerValid = false;
     std::array<vernier::dsp::SpectrumAnalyzer::Peak, 6> peaks {};
     int numPeaks = 0;
+    // output meter (right margin, on the analyser's dBFS scale)
+    std::array<float, 2> meterDb { -120.0f, -120.0f }, meterHoldDb { -120.0f, -120.0f };
+    std::array<double, 2> meterHoldTime {};
+    void updateMeter();
+    void drawMeter (juce::Graphics&);
+    juce::Rectangle<float> meterBounds() const;
 
     std::vector<double> previewFreqs, previewDb;
     std::vector<float> collisionSeverity;
