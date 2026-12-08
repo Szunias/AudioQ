@@ -28,10 +28,11 @@ private:
     BandModel& model;
     EditorState& state;
     int bound = -2;
+    bool slopeShownUsed = true;
 
     vctl::MenuKey shapeKey { "SHAPE" }, slopeKey { "SLOPE" };
     vctl::ChoiceKeys placeKeys { juce::StringArray { "ST", "L", "R", "M", "S" } };
-    vctl::LedKey onKey { "ON" }, dynKey { "DYNAMIC" };
+    vctl::LedKey onKey { "ON" }, dynKey { "DYNAMIC" }, autoKey { "AUTO" };
     vctl::TextKey soloKey { "SOLO" }, deleteKey { "DELETE" }, prevKey { "<" }, nextKey { ">" };
     vctl::ChoiceKeys scKeys { juce::StringArray { "INT", "EXT" } };
     vctl::ChoiceKeys belowKeys { juce::StringArray { "ABOVE", "BELOW" } };
@@ -39,6 +40,13 @@ private:
     vctl::Knob thresh { "THRESH" }, range { "RANGE", true }, ratio { "RATIO" }, attack { "ATTACK" }, release { "RELEASE" };
 
     float levelShown = -120.0f, offsetShown = 0.0f;
+
+    // AUTO threshold: while lit, the threshold follows a percentile of the band's detector level
+    void setAutoLearning (bool on);
+    void learnThreshold();
+    int autoBand = -1;
+    std::vector<float> autoLevels;
+    int autoFrames = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (BandEditor)
 };

@@ -92,7 +92,7 @@ double EqDisplay::gainForY (float y) const noexcept
 
 float EqDisplay::yForLevel (double dbfs) const noexcept
 {
-    return plot.getY() + plot.getHeight() * (float) (juce::jlimit (-200.0, 6.0, -dbfs + 6.0) / (analyzerView.rangeDb + 6.0));
+    return plot.getY() + plot.getHeight() * (float) ((6.0 - juce::jlimit (-200.0, 6.0, dbfs)) / (analyzerView.rangeDb + 6.0));
 }
 
 double EqDisplay::levelForY (float y) const noexcept
@@ -605,12 +605,20 @@ void EqDisplay::mouseDown (const juce::MouseEvent& e)
     const int res = resonanceAt (e.position);
     if (res >= 0 && ! e.mods.isPopupMenu())
     {
+        // spectrum grab: a click cuts the resonance, a click-and-drag places the new band where it is let go
         const auto& pk = peaks[(size_t) res];
         model.beginEdit();
         const int b = model.addBand (Shape::bell, (float) pk.freq, -juce::jlimit (3.0f, 12.0f, pk.prominenceDb * 0.75f),
                                      juce::jlimit (1.0f, 12.0f, pk.q));
-        model.endEdit ("Cut resonance at " + vparams::freqText ((float) pk.freq));
-        if (b >= 0) state.select (b);
+        const auto name = "Cut resonance at " + vparams::freqText ((float) pk.freq);
+        if (b < 0) { model.endEdit (name); return; }
+        state.select (b);
+        const auto band = model.get (b);
+        drag = Drag::node;
+        dragQ = e.mods.isAltDown();
+        dragStartValues.clear();
+        dragStartValues.push_back ({ b, band.freq, band.gain, band.q });
+        pendingEditName = name;
         return;
     }
 
@@ -666,7 +674,9 @@ void EqDisplay::mouseDrag (const juce::MouseEvent& e)
 
 void EqDisplay::mouseUp (const juce::MouseEvent&)
 {
-    if (drag == Drag::node)
+    if (drag == Drag::node && pendingEditName.isNotEmpty())
+        model.endEdit (std::exchange (pendingEditName, {}));
+    else if (drag == Drag::node)
     {
         juce::String name = state.multi.size() > 1 ? juce::String ("Move ") + juce::String ((int) state.multi.size()) + " bands"
                                                     : "Move band " + juce::String (state.selected + 1);

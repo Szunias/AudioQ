@@ -7,8 +7,11 @@ BandEditor::BandEditor (BandModel& m, EditorState& s) : model (m), state (s)
     setTitle ("Band");
     for (juce::Component* c : std::initializer_list<juce::Component*> { &shapeKey, &slopeKey, &placeKeys, &onKey, &dynKey, &soloKey,
                                                                         &deleteKey, &prevKey, &nextKey, &scKeys, &belowKeys, &freq, &gain,
-                                                                        &q, &thresh, &range, &ratio, &attack, &release })
+                                                                        &q, &thresh, &range, &ratio, &attack, &release, &autoKey })
         addAndMakeVisible (c);
+    autoKey.setTooltip ("Auto threshold: play the track while AUTO is lit. The threshold settles where only the louder "
+                        "moments of this band cross it (ABOVE) or only the quieter ones (BELOW). Click again to keep it.");
+    autoKey.onToggle = [this] { setAutoLearning (autoBand < 0); };
 
     soloKey.setTooltip ("Listen to this band's region only (S). Click again to stop.");
     deleteKey.setTooltip ("Remove this band (Delete).");
@@ -57,13 +60,46 @@ BandEditor::BandEditor (BandModel& m, EditorState& s) : model (m), state (s)
 
 BandEditor::~BandEditor()
 {
+    setAutoLearning (false);
     state.removeChangeListener (this);
+}
+
+void BandEditor::setAutoLearning (bool on)
+{
+    if (on && (state.selected < 0 || ! model.get (state.selected).dynamic)) on = false;
+    if (! on && autoBand >= 0)
+        model.endEdit ("Auto threshold, band " + juce::String (autoBand + 1));
+    autoBand = -1;
+    autoLevels.clear();
+    autoFrames = 0;
+    if (on)
+    {
+        autoBand = state.selected;
+        autoLevels.reserve (60 * 120);
+        model.beginEdit();
+    }
+    autoKey.setToggleState (on, juce::dontSendNotification);
+}
+
+void BandEditor::learnThreshold()
+{
+    const auto band = model.get (autoBand);
+    if (! band.used || ! band.dynamic) { setAutoLearning (false); return; }
+    const float level = model.processor().getBandLevelDb (autoBand);
+    if (level > -90.0f && autoLevels.size() < autoLevels.capacity()) autoLevels.push_back (level);   // ignore silence
+    if (++autoFrames % 6 != 0 || autoLevels.size() < 30) return;
+    // ABOVE: the band should move on the loudest ~20 % of the time; BELOW: on the quietest ~20 %
+    auto sorted = autoLevels;
+    const auto k = (size_t) ((double) (sorted.size() - 1) * (band.below ? 0.2 : 0.8));
+    std::nth_element (sorted.begin(), sorted.begin() + (long) k, sorted.end());
+    model.set (autoBand, ids::thresh, juce::jlimit (-80.0f, 0.0f, std::round (sorted[k] * 2.0f) * 0.5f));
 }
 
 void BandEditor::bind()
 {
     const int b = state.selected;
     if (b == bound) { repaint(); return; }
+    if (autoBand >= 0) setAutoLearning (false);   // a learn belongs to the band it started on
     bound = b;
     auto p = [this, b] (const char* id) { return b >= 0 ? model.param (b, id) : nullptr; };
     shapeKey.setParameter (p (ids::shape), vparams::shapeNames());
@@ -89,21 +125,30 @@ void BandEditor::bind()
 
 void BandEditor::refresh()
 {
+    if (state.selected != bound) { bind(); return; }   // (the change message is asynchronous)
     const int b = state.selected;
     const bool has = b >= 0;
     for (juce::Component* c : std::initializer_list<juce::Component*> { &shapeKey, &slopeKey, &placeKeys, &onKey, &dynKey, &soloKey,
-                                                                        &deleteKey, &scKeys, &belowKeys })
+                                                                        &deleteKey, &scKeys, &belowKeys, &autoKey })
         c->setEnabled (has);
     if (has)
     {
         const auto band = model.get (b);
-        slopeKey.setEnabled (vernier::dsp::usesSlope (band.shape));
+        const bool slopeUsed = vernier::dsp::usesSlope (band.shape);
+        slopeKey.setEnabled (slopeUsed);
+        if (slopeUsed != slopeShownUsed)
+        {
+            slopeShownUsed = slopeUsed;
+            slopeKey.setText (slopeUsed ? juce::String() : juce::String (juce::CharPointer_UTF8 ("\xe2\x80\x94")));   // em dash: not used by this shape
+        }
         gain.setDimmed (! vernier::dsp::usesGain (band.shape));
         q.setDimmed (! vernier::dsp::usesQ (band.shape));
         const bool dyn = band.dynamic;
         for (auto* k : { &thresh, &range, &ratio, &attack, &release }) k->setDimmed (! dyn);
         scKeys.setEnabled (dyn);
         belowKeys.setEnabled (dyn);
+        autoKey.setEnabled (dyn);
+        if (autoBand >= 0) learnThreshold();
         soloKey.setLit (model.processor().getSoloBand() == b);
 
         const float level = band.dynamic ? model.processor().getBandLevelDb (b) : -120.0f;
@@ -118,7 +163,7 @@ void BandEditor::refresh()
 
 juce::Rectangle<float> BandEditor::meterArea() const
 {
-    return { 500.0f, (float) getHeight() - 22.0f, (float) getWidth() - 516.0f, 6.0f };
+    return { 572.0f, (float) getHeight() - 22.0f, (float) getWidth() - 588.0f, 6.0f };
 }
 
 void BandEditor::resized()
@@ -143,6 +188,7 @@ void BandEditor::resized()
     const int kw = ((int) getWidth() - 500 - 14) / 5;
     int x = 500;
     for (auto* k : { &thresh, &range, &ratio, &attack, &release }) { k->setBounds (x, 40, kw, 92); x += kw; }
+    autoKey.setBounds (500, getHeight() - 34, 62, 22);
 }
 
 void BandEditor::paint (juce::Graphics& g)

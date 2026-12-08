@@ -44,7 +44,7 @@ ToolsPanel::ToolsPanel (BandModel& m, EditorState& s, EqDisplay& d)
     };
     applyKey.onClick = [this] { applyMatch(); };
     carveKey.onClick = [this] { carve(); };
-    sourceKeys.onChange = [this] (int) { resetKey.onClick(); repaint(); };
+    sourceKeys.onChange = [this] (int) { resetKey.onClick(); updateReferenceKey(); repaint(); };
     learnKey.setTooltip ("Play both: this track and the reference. LEARN averages their spectra while it is lit.");
     applyKey.setTooltip ("Replace the bands with the match (one undo step).");
     carveKey.setTooltip ("Add a gentle cut where the two tracks mask each other the most.");
@@ -62,9 +62,24 @@ void ToolsPanel::setTool (Tool t)
     if (! coll) display.setCollisions ({}, {});
     if (! match) display.setPreview ({}, {});
     if (! match) { learning = false; learnKey.setToggleState (false, juce::dontSendNotification); }
+    updateReferenceKey();
+    frame = 5;   // the collision view computes on the next frame
     setVisible (t != Tool::none);
     resized();
     repaint();
+}
+
+void ToolsPanel::updateReferenceKey()
+{
+    // the reference picker only means something for INSTANCE; with SIDE-CHAIN it says where the reference comes from
+    const bool instance = sourceKeys.getSelected() == 1;
+    instanceKey.setEnabled (instance);
+    if (! instance)
+        instanceKey.setText (proc.isSidechainConnected() ? "Side-chain input" : "Side-chain input (not connected)");
+    else if (matchInstance < 0)
+        instanceKey.setText (others().empty() ? "No other VERNIER in this session" : "Choose a track");
+    else
+        instanceKey.setText (matchInstanceName);
 }
 
 std::vector<Registry::Entry> ToolsPanel::others() const
@@ -182,6 +197,7 @@ void ToolsPanel::refresh()
 {
     if (tool == Tool::match)
     {
+        if (frame % 30 == 0) updateReferenceKey();   // connections and instances come and go
         if (learning) { learnFrame(); if (++frame % 6 == 0) repaint(); }
         const bool ready = framesCur >= 30 && framesRef >= 30;
         applyKey.setEnabled (ready);
@@ -215,7 +231,7 @@ void ToolsPanel::refresh()
                 severity.assign ((size_t) kBins, 0.0f);
                 vernier::dsp::collisionSeverity (mine.data(), e.post.data(), kBins, severity.data());
             }
-        if (! found) { collideWith = -1; otherKey.setText (others().empty() ? "None in this session" : "Choose a track"); }
+        if (! found) { collideWith = -1; otherKey.setText (others().empty() ? "No other VERNIER in this session" : "Choose a track"); }
         carveKey.setEnabled (! severity.empty());
         display.setCollisions (severity, collideName);
         repaint();

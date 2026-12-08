@@ -163,6 +163,15 @@ void VernierAudioProcessorEditor::resized()
     proc.getUiState().setProperty ("scale", s, nullptr);
 }
 
+void VernierAudioProcessorEditor::showTable (bool shown)
+{
+    tableShown = shown;
+    toolbar->sync();
+    layoutCanvas();
+}
+
+void VernierAudioProcessorEditor::showTool (ToolsPanel::Tool t) { toolbar->setTool (t); }
+
 void VernierAudioProcessorEditor::layoutCanvas()
 {
     header.setBounds (0, 0, kDesignW, 48);

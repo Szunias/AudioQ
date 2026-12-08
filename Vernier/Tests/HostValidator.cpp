@@ -62,8 +62,8 @@ BufferStats stats (const juce::AudioBuffer<float>& b, int numCh, int n)
 
 /** Output samples that are exactly 0 where the input was not, from block offset `from` on. VERNIER's output stage
     turns a NaN / inf into 0, so "finite" alone cannot see a module that diverged; with noise in, a 0 out happens
-    only through that repair once the oversampler's few samples of group delay have filled (the first output
-    sample after prepare can be an exact 0 by design, so callers skip the first 10 ms). */
+    only through that repair once the latency (linear-phase modes) has passed - callers skip the reported latency
+    plus 10 ms. */
 int zeroedSamples (const juce::AudioBuffer<float>& in, const juce::AudioBuffer<float>& out, int numCh, int from, int n)
 {
     int z = 0;
@@ -261,7 +261,7 @@ int main (int argc, char** argv)
                 bool finite = true;
                 float peak = 0.0f;
                 int zeroed = 0;
-                const int settle = (int) (0.01 * sr);
+                const int settle = (int) (0.01 * sr) + plugin->getLatencySamples();
                 const int blocks = juce::jmax (4, (int) (sr * 0.25 / bs));
                 for (int b = 0; b < blocks; ++b)
                 {
@@ -299,7 +299,7 @@ int main (int argc, char** argv)
             in.makeCopyOf (io, true);
             plugin->processBlock (io, midi);
             finite &= stats (io, plugin->getTotalNumOutputChannels(), n).finite;
-            zeroed += zeroedSamples (in, io, plugin->getTotalNumOutputChannels(), 480 - pos, n);   // (after 10 ms)
+            zeroed += zeroedSamples (in, io, plugin->getTotalNumOutputChannels(), 480 + plugin->getLatencySamples() - pos, n);   // (after latency + 10 ms)
             pos = juce::jmin (pos + n, 1 << 20);
         }
         plugin->releaseResources();

@@ -116,6 +116,7 @@ static Vec noiseVec (size_t n, unsigned seed, float amp = 0.3f)
     return v;
 }
 
+/** Largest |a - b| (>= 0; exact-equality checks below test it with "<= 0.0"). */
 static double maxAbsDiff (const Vec& a, const Vec& b, size_t from = 0)
 {
     double m = 0.0;
@@ -216,7 +217,7 @@ static void testIdentity()
         for (int i = 0; i < (int) h.size(); ++i) if (i != lat) other = std::max (other, std::abs (h[(size_t) i]));
         const auto hr = impulseResponse (e, 2, 0, 1, c.n);   // no leakage into the other channel
         double cross = 0.0; for (double v : hr) cross = std::max (cross, std::abs (v));
-        testkit::check (arg == lat && std::abs (h[(size_t) lat] - 1.0) < 1e-6 && other < 1e-6 && cross == 0.0,
+        testkit::check (arg == lat && std::abs (h[(size_t) lat] - 1.0) < 1e-6 && other < 1e-6 && cross <= 0.0,
                         c.mode == FirMode::linear ? "linear impulse position / purity" : "natural impulse position / purity",
                         "N %5d fs %6.0f: peak at %d (latency %d), |h-1| %.1e, other taps %.1e, cross %.1e",
                         c.n, c.fs, arg, lat, std::abs (h[(size_t) lat] - 1.0), other, cross);
@@ -701,7 +702,7 @@ static void testBlockInvariance()
         }
         double energy = testkit::rms (ref.first, (size_t) commitAt + 20000);
         char what[96]; std::snprintf (what, sizeof (what), "%s (commit mid-stream)", c.name);
-        testkit::check (worst == 0.0 && energy > 0.01, what, "max diff %.1e over %s (output rms %.3f)", worst, sizes, energy);
+        testkit::check (worst <= 0.0 && energy > 0.01, what, "max diff %.1e over %s (output rms %.3f)", worst, sizes, energy);
     }
 }
 
@@ -724,7 +725,7 @@ static void testSafety()
         runBlocks (e, l.data(), r.data(), 2, (int) len, 256);
         e.reset();
         runBlocks (e, lz.data(), rz.data(), 2, (int) len, 256);
-        const bool same = maxAbsDiff (l, lz) == 0.0 && maxAbsDiff (r, rz) == 0.0;
+        const bool same = maxAbsDiff (l, lz) <= 0.0 && maxAbsDiff (r, rz) <= 0.0;
         Vec big (8000, 0.0f); big[100] = 1.0e30f; big[101] = -3.0e38f;
         Vec big2 = big;
         e.reset();
@@ -761,7 +762,7 @@ static void testSafety()
         Vec l2 = l0, r2 = r0;
         e.reset();
         runBlocks (e, l2.data(), r2.data(), 2, 30000, 400);
-        testkit::check (testkit::peak (z) == 0.0 && testkit::peak (z2) == 0.0 && maxAbsDiff (l, l2) == 0.0 && maxAbsDiff (r, r2) == 0.0,
+        testkit::check (testkit::peak (z) <= 0.0 && testkit::peak (z2) <= 0.0 && maxAbsDiff (l, l2) <= 0.0 && maxAbsDiff (r, r2) <= 0.0,
                         "reset -> silence out; same input -> same output", "peak after reset %.1e, repeat diff %.1e", testkit::peak (z), maxAbsDiff (l, l2));
     }
     // channel count mismatches
@@ -776,8 +777,8 @@ static void testSafety()
         const double errA = maxAbsDiff (a, delayed (a0, mono.latencySamples(), 1.0f)), errC = maxAbsDiff (c, delayed (a0, st.latencySamples(), 1.0f));
         float* none[2] = { nullptr, nullptr };
         mono.process (nullptr, 1, 100); mono.process (none, 2, 100); mono.process (none, 0, 0);
-        testkit::check (maxAbsDiff (b, b0) == 0.0 && errA < 3e-6 && errC < 3e-6, "mono engine leaves channel 2 alone; stereo engine runs on 1 channel",
-                        "ch2 untouched %d, mono err %.1e, stereo-on-1 err %.1e", (int) (maxAbsDiff (b, b0) == 0.0), errA, errC);
+        testkit::check (maxAbsDiff (b, b0) <= 0.0 && errA < 3e-6 && errC < 3e-6, "mono engine leaves channel 2 alone; stereo engine runs on 1 channel",
+                        "ch2 untouched %d, mono err %.1e, stereo-on-1 err %.1e", (int) (maxAbsDiff (b, b0) <= 0.0), errA, errC);
     }
     // no allocation in commitTarget / process / reset (every topology, with fades in flight)
     {

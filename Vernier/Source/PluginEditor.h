@@ -37,6 +37,11 @@ public:
     /** One UI frame (tests call it directly). */
     void frame();
 
+    /** View switches, as the toolbar keys do them (tests and snapshots). */
+    void selectBand (int band) { state.select (band); }
+    void showTable (bool shown);
+    void showTool (ToolsPanel::Tool t);
+
 private:
     class Toolbar;
     void timerCallback() override { frame(); }

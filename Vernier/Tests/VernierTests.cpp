@@ -525,9 +525,22 @@ void v9Editor()
         rig.run (Vec (l.begin() + (long) pos, l.begin() + (long) pos + 800), Vec (r.begin() + (long) pos, r.begin() + (long) pos + 800));
         if (ve != nullptr) ve->frame();
     }
+    if (ve != nullptr) { ve->selectBand (1); ve->frame(); }
     auto f1 = save (*ed, "vernier_main.png", 1.0f);
     auto f2 = save (*ed, "vernier_main_2x.png", 2.0f);
     report ("V9", "editor renders (1x and 2x)", f1.existsAsFile() && f2.existsAsFile(), f1.getFullPathName());
+    if (ve != nullptr)
+    {
+        ve->showTable (true); ve->frame();
+        auto f3 = save (*ed, "vernier_table_2x.png", 2.0f);
+        ve->showTable (false);
+        ve->showTool (ToolsPanel::Tool::match); ve->frame();
+        auto f4 = save (*ed, "vernier_match_2x.png", 2.0f);
+        ve->showTool (ToolsPanel::Tool::collisions); ve->frame();
+        auto f5 = save (*ed, "vernier_collisions_2x.png", 2.0f);
+        ve->showTool (ToolsPanel::Tool::none); ve->frame();
+        report ("V9", "table, match and collision views render", f3.existsAsFile() && f4.existsAsFile() && f5.existsAsFile(), f3.getFullPathName());
+    }
 
     // frame cost
     juce::Image img (juce::Image::ARGB, ed->getWidth(), ed->getHeight(), true);

@@ -134,6 +134,7 @@ private:
     bool mouseInside = false, dragFine = false, dragQ = false;
     struct Start { int band; float freq, gain, q; };
     std::vector<Start> dragStartValues;
+    juce::String pendingEditName;   // an edit opened by a spectrum grab, closed on mouse up
     juce::Rectangle<float> box;
     bool sketchMode = false;
     std::vector<juce::Point<float>> sketchPoints;

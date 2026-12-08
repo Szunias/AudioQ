@@ -32,6 +32,7 @@ private:
     void applyMatch();
     void carve();
     void pickInstance (bool forMatch);
+    void updateReferenceKey();
     std::vector<vernier::dsp::InstanceRegistry::Entry> others() const;
 
     BandModel& model;
