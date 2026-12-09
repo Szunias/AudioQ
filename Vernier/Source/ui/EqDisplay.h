@@ -9,15 +9,18 @@
 
     Draws the analyser (pre: dim fill, post: line, side-chain: line), the collision overlay, resonance markers,
     each band's own curve in its colour, the summed curve (and dashed L / R / M / S curves when bands use those
-    placements), dynamic bands' live curves and ranges, and the band nodes.
+    placements), dynamic bands' live curves (shaded down to the static curve) and ranges, the band nodes (at the
+    gain the engine applies, which tops out at +-30 dB) and, with the piano roll on, a keyboard along the bottom.
 
     Mouse: double-click empty space adds a band (a cut near the ends of the range); drag a node to move it
-    (Shift fine, Alt drags Q, on cuts and notches the vertical drag is Q); wheel over a node = Q; double-click a
-    node turns it on / off; right-click a node for its menu; drag on empty space selects a group (then drag any
-    selected node to move them all); click a resonance marker to drop a cut on it (the marker hides while a cut
-    sits on it). With Sketch on, draw the curve you want and VERNIER fits bands to it. Keys: arrows move the
-    selected band (Shift fine), Delete removes it, S solos it, Escape deselects. Every edit is one undo step (a
-    run of wheel turns or arrow presses too).
+    (Shift fine, Alt drags Q, on cuts and notches the vertical drag is Q; with the piano roll, Ctrl+Alt lands on
+    semitones); wheel over a node = Q; double-click a node turns it on / off; right-click a node for its menu
+    (with several bands selected it edits them all); drag on empty space selects a group (then drag any selected
+    node to move them all); click a resonance marker to drop a cut on it (the marker hides while a cut sits on
+    it). With Sketch on, draw how the curve should go over a stretch and VERNIER adds bands that bend it there.
+    Keys: arrows move the selected band (Shift fine; with the piano roll, Ctrl+Left / Right go to the next
+    semitone), Delete removes it, S solos it, Escape deselects. Every edit is one undo step (a run of wheel turns
+    or arrow presses too).
 */
 class EqDisplay : public juce::Component,
                   public juce::TooltipClient,
@@ -43,6 +46,21 @@ public:
     bool isSketchMode() const noexcept { return sketchMode; }
     std::function<void (bool active)> onSketchModeChanged;
     std::function<void()> onSketchApplied;
+
+    /** Audition while dragging: pressing a node solos its band until the mouse is let go (or Escape), then the solo
+        goes back to what it was. onAuditionOnDragChanged reports a change made from the band menu (to be saved). */
+    void setAuditionOnDrag (bool on) { auditionOnDrag = on; }
+    bool getAuditionOnDrag() const noexcept { return auditionOnDrag; }
+    std::function<void (bool on)> onAuditionOnDragChanged;
+
+    /** Piano roll: a keyboard (A0 - C8) along the bottom of the plot; Ctrl+Alt node drags land on semitones and
+        Ctrl+Left / Right move the selected bands to the next semitone. */
+    void setPianoRoll (bool on) { pianoRoll = on; repaint(); }
+    bool getPianoRoll() const noexcept { return pianoRoll; }
+
+    /** What the readout box at the top left shows now: a notice (a sketch short of free slots) for a few seconds,
+        else the band or the point under the mouse; empty when it is hidden. */
+    juce::String readoutText() const;
 
     /** Collision overlay: severity 0..1 per registry bin (empty = none) and the other track's name. */
     void setCollisions (std::vector<float> severity, juce::String otherName);
@@ -99,18 +117,25 @@ private:
     void endRunEdit (const juce::String& name);
     void endRun();
     void showBandMenu (int b);
+    void applyBandMenu (int clicked, const std::vector<int>& bands, int result);
     void deleteSelected();
     void addBandAt (juce::Point<float>);
     void applySketch();
-    void nudgeSelected (double freqFactor, double gainDelta);
+    void showNotice (const juce::String&);
+    void nudgeSelected (double freqFactor, double gainDelta, int noteStep = 0);
+    void startAudition (int band);
+    void endAudition();
 
     void drawGrid (juce::Graphics&);
+    void drawKeyboard (juce::Graphics&);
     void drawAnalyzer (juce::Graphics&);
     void drawCollisions (juce::Graphics&);
     void drawCurves (juce::Graphics&);
     void drawNodes (juce::Graphics&);
     void drawReadout (juce::Graphics&);
+    juce::Point<float> curvePoint (const float* db, int i) const;
     juce::Path curvePath (const float* db, bool closeToZero) const;
+    juce::Path activePath (const float* db) const;
 
     BandModel& model;
     EditorState& state;
@@ -161,6 +186,10 @@ private:
     juce::Rectangle<float> box;
     bool sketchMode = false;
     std::vector<juce::Point<float>> sketchPoints;
+    juce::String notice;            // shown in the readout box until noticeUntil (ms counter) or the next click
+    double noticeUntil = 0.0;
+    bool auditionOnDrag = false, pianoRoll = false;
+    int auditioned = -1, soloBeforeAudition = -1;   // the band soloed for the drag going on (-1 = none), and the solo before it
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (EqDisplay)
 };

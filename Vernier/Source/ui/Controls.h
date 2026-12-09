@@ -14,11 +14,37 @@ namespace vctl
 {
 inline juce::Point<float> onCircle (juce::Point<float> c, float r, float a) noexcept { return { c.x + r * std::sin (a), c.y - r * std::cos (a) }; }
 
+/** Whether typed text names a value: a number or a note name (both carry a digit), or a word the parameter writes
+    itself for the value it reads the text as ("inf" for a ratio, "centre" for the pan). Anything else is a slip the
+    parsers would read as 0 (0 dB, 10 Hz): an entry naming no value keeps the value as it was. */
+inline bool namesValue (const juce::RangedAudioParameter& p, const juce::String& typed)
+{
+    const auto t = typed.trim();
+    const float v = p.getValueForText (t);
+    if (t.isEmpty() || ! std::isfinite (v)) return false;
+    if (t.containsAnyOf ("0123456789")) return true;
+    const auto word = t.substring (0, 3);
+    return word.length() == 3 && p.getText (v, 64).startsWithIgnoreCase (word);
+}
+
+/** Hooks around each edit a control makes of its parameter: onEditStart just before its gesture begins (it may end
+    another edit holding the same parameter), onEdited after each value it writes, onEditEnd once its gesture has
+    ended (always paired with onEditStart). The band panel carries an edit over to the other selected bands. */
+struct EditHooks
+{
+    std::function<void()> onEditStart, onEdited, onEditEnd;
+
+protected:
+    void editStarts() { if (onEditStart) onEditStart(); }
+    void edited() { if (onEdited) onEdited(); }
+    void editEnds() { if (onEditEnd) onEditEnd(); }
+};
+
 //==============================================================================
 /** Knob: label, printed 11-tick scale, pointer, value text. Drag (Shift fine), wheel, double-click = default,
     click the value to type one, arrows / Page / Home / End when focused. A run of wheel / key steps is one
     gesture (one undo step) until it pauses for a moment, the mouse leaves the knob or the focus goes. */
-class Knob : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
+class Knob : public juce::Component, public juce::SettableTooltipClient, public EditHooks, private juce::Timer
 {
 public:
     explicit Knob (juce::String labelText, bool bipolarScale = false) : label (std::move (labelText)), bipolar (bipolarScale)
@@ -56,30 +82,38 @@ public:
         repaint();
     }
     juce::RangedAudioParameter* getParameter() const noexcept { return param; }
-    /** Called just before the knob starts an edit of its parameter (a drag, a run of wheel / key steps, a typed or
-        default value), before its gesture begins: e.g. to end another edit holding the same parameter. */
-    std::function<void()> onEditStart;
     void setLabel (const juce::String& s) { label = s; repaint(); }
     void setDimmed (bool d) { dimmed = d; repaint(); }
+    /** Wheel / key steps join into one gesture until they pause (the default). Off: each step is an edit of its own,
+        so an undo step opened around each edit (EditHooks) never stays open between two events. */
+    void setStepsJoin (bool join) { if (join != joinSteps) { endSteps(); joinSteps = join; } }
+    /** Values (plain units) marked as major ticks on the scale. A drag that comes within `snap` (plain units) of
+        one stops on it, unless Shift is held. */
+    void setDetents (std::vector<float> plainValues, float snap) { detents = std::move (plainValues); detentSnap = snap; repaint(); }
 
     void resized() override { editor.setBounds (valueArea().toNearestInt().expanded (2, 1)); }
+    /** Disabled (setEnabled): drawn dimmed and left alone by the mouse and the keys. */
+    void enablementChanged() override { endDrag(); endSteps(); repaint(); }
 
     void paint (juce::Graphics& g) override
     {
         const auto c = centre();
         const float r = radius();
         const bool hot = isMouseOverOrDragging() || dragging;
-        const float alpha = dimmed || param == nullptr ? 0.35f : 1.0f;
+        const float alpha = dimmed || param == nullptr || ! isEnabled() ? 0.35f : 1.0f;
         const float norm = param != nullptr ? param->getValue() : 0.5f;
         constexpr float a0 = -0.75f * 3.14159265f, a1 = 0.75f * 3.14159265f;
 
-        for (int k = 0; k <= 10; ++k)
+        auto tick = [&] (float atNorm, bool major)
         {
-            const float a = a0 + (a1 - a0) * (float) k / 10.0f;
-            const bool major = k == 0 || k == 10 || (bipolar && k == 5);
+            const float a = a0 + (a1 - a0) * atNorm;
             g.setColour ((major || hot ? Theme::textDim : Theme::textFaint).withMultipliedAlpha (alpha));
             g.drawLine (juce::Line<float> (onCircle (c, r + 2.0f, a), onCircle (c, r + (major ? 6.0f : 4.0f), a)), 1.1f);
-        }
+        };
+        for (int k = 0; k <= 10; ++k)
+            tick ((float) k / 10.0f, k == 0 || k == 10 || (bipolar && k == 5));
+        if (param != nullptr)
+            for (const float d : detents) tick (param->convertTo0to1 (d), true);
         const auto cap = juce::Rectangle<float> (2.0f * (r - 2.0f), 2.0f * (r - 2.0f)).withCentre (c);
         g.setGradientFill (juce::ColourGradient::vertical (Theme::bg3, cap.getY(), Theme::bg2.darker (0.15f), cap.getBottom()));
         g.fillEllipse (cap);
@@ -108,7 +142,7 @@ public:
 
     void mouseDown (const juce::MouseEvent& e) override
     {
-        if (param == nullptr || e.mods.isPopupMenu()) return;
+        if (param == nullptr || ! isEnabled() || e.mods.isPopupMenu()) return;
         endSteps();
         if (valueArea().contains (e.position) && e.getNumberOfClicks() == 1 && ! e.mods.isAnyModifierKeyDown())
         {
@@ -119,7 +153,7 @@ public:
 
     void mouseDrag (const juce::MouseEvent& e) override
     {
-        if (param == nullptr || attachment == nullptr) return;
+        if (param == nullptr || attachment == nullptr || ! isEnabled()) return;
         if (e.mods.isShiftDown() != dragFine) anchorDrag (e);   // Shift pressed / released: on from here at the new rate, no jump
         const float d = (e.position.x - dragStartX) - (e.position.y - dragStartY);
         if (! dragging && std::abs (d) < 3.0f) return;
@@ -127,12 +161,17 @@ public:
         if (! dragging)
         {
             editStarts();
-            if (attachment == nullptr) return;
+            if (attachment == nullptr) { editEnds(); return; }
             attachment->beginGesture();
             dragging = true;
         }
         const float range = dragFine ? 1500.0f : 180.0f;
-        attachment->setValueAsPartOfGesture (param->convertFrom0to1 (juce::jlimit (0.0f, 1.0f, dragStartValue + d / range)));
+        float plain = param->convertFrom0to1 (juce::jlimit (0.0f, 1.0f, dragStartValue + d / range));
+        if (! dragFine)
+            for (const float detent : detents)
+                if (std::abs (plain - detent) <= detentSnap) plain = detent;
+        attachment->setValueAsPartOfGesture (plain);
+        edited();
     }
 
     void mouseUp (const juce::MouseEvent&) override
@@ -143,7 +182,7 @@ public:
 
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
-        if (param == nullptr || attachment == nullptr || valueArea().contains (e.position)) return;
+        if (param == nullptr || attachment == nullptr || ! isEnabled() || valueArea().contains (e.position)) return;
         editor.setVisible (false);
         pendingText = false;
         setComplete (param->convertFrom0to1 (param->getDefaultValue()));
@@ -157,14 +196,14 @@ public:
 
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
     {
-        if (param == nullptr || attachment == nullptr || dragging) return;
+        if (param == nullptr || attachment == nullptr || dragging || ! isEnabled()) return;
         const float d = (std::abs (w.deltaX) > std::abs (w.deltaY) ? -w.deltaX : w.deltaY) * (w.isReversed ? -1.0f : 1.0f);
         stepTo (param->getValue() + d * (e.mods.isShiftDown() ? 0.01f : 0.06f));
     }
 
     bool keyPressed (const juce::KeyPress& k) override
     {
-        if (param == nullptr || attachment == nullptr || dragging) return false;
+        if (param == nullptr || attachment == nullptr || dragging || ! isEnabled()) return false;
         const float step = k.getModifiers().isShiftDown() ? 0.002f : 0.01f;
         float v = param->getValue();
         const int code = k.getKeyCode();
@@ -190,11 +229,15 @@ private:
     struct Value : public juce::AccessibilityValueInterface
     {
         explicit Value (Knob& k) : knob (k) {}
-        bool isReadOnly() const override { return knob.param == nullptr; }
+        bool isReadOnly() const override { return knob.param == nullptr || ! knob.isEnabled(); }
         double getCurrentValue() const override { return knob.param != nullptr ? knob.param->getValue() : 0.0; }
         juce::String getCurrentValueAsString() const override { return knob.param != nullptr ? knob.param->getCurrentValueAsText() : juce::String(); }
-        void setValue (double v) override { if (knob.attachment) knob.setComplete (knob.param->convertFrom0to1 ((float) v)); }
-        void setValueAsString (const juce::String& s) override { if (knob.param && knob.attachment) knob.setComplete (knob.param->convertFrom0to1 (knob.param->getValueForText (s))); }
+        void setValue (double v) override { if (knob.attachment && ! isReadOnly()) knob.setComplete (knob.param->convertFrom0to1 ((float) v)); }
+        void setValueAsString (const juce::String& s) override
+        {
+            if (knob.attachment && ! isReadOnly() && namesValue (*knob.param, s))
+                knob.setComplete (knob.param->convertFrom0to1 (knob.param->getValueForText (s)));
+        }
         AccessibleValueRange getRange() const override { return { { 0.0, 1.0 }, 0.01 }; }
         Knob& knob;
     };
@@ -216,7 +259,7 @@ private:
     {
         if (! editor.isVisible()) return;
         editor.setVisible (false);
-        if (param != nullptr && attachment != nullptr && editor.getText().trim().isNotEmpty())
+        if (param != nullptr && attachment != nullptr && namesValue (*param, editor.getText()))
             setComplete (param->convertFrom0to1 (param->getValueForText (editor.getText())));
         repaint();
     }
@@ -229,52 +272,62 @@ private:
     }
     void endDrag()
     {
-        if (dragging && attachment != nullptr) attachment->endGesture();
+        if (! dragging) return;
         dragging = false;
+        if (attachment != nullptr) attachment->endGesture();
+        editEnds();
     }
-    /** A wheel notch or key step: opens the steps' gesture, which closes once they pause (or on any other edit). */
+    /** A wheel notch or key step: opens the steps' gesture, which closes once they pause (or on any other edit);
+        with setStepsJoin (false) a complete edit of its own. */
     void stepTo (float normalised)
     {
+        const float plain = param->convertFrom0to1 (juce::jlimit (0.0f, 1.0f, normalised));
+        if (! joinSteps) { setComplete (plain); return; }
         if (! stepping)
         {
-            editStarts();
-            if (attachment == nullptr) return;
+            editStarts();   // (the hook may change what this knob is bound to: the attachment is checked after it)
+            if (attachment == nullptr) { editEnds(); return; }
             attachment->beginGesture();
             stepping = true;
         }
-        attachment->setValueAsPartOfGesture (param->convertFrom0to1 (juce::jlimit (0.0f, 1.0f, normalised)));
+        attachment->setValueAsPartOfGesture (plain);
+        edited();
         startTimer (400);
     }
     void endSteps()
     {
         stopTimer();
-        if (stepping && attachment != nullptr) attachment->endGesture();
+        if (! stepping) return;
         stepping = false;
+        if (attachment != nullptr) attachment->endGesture();
+        editEnds();
     }
     void timerCallback() override { endSteps(); }
     void setComplete (float plain)
     {
         endSteps();
         editStarts();
-        if (attachment != nullptr) attachment->setValueAsCompleteGesture (plain);
-    }
-    void editStarts()
-    {
-        // (the hook may change what this knob is bound to, so callers check the attachment after it)
-        if (onEditStart) onEditStart();
+        if (attachment != nullptr)
+        {
+            attachment->setValueAsCompleteGesture (plain);
+            edited();
+        }
+        editEnds();
     }
 
     juce::String label;
-    bool bipolar = false, dimmed = false, dragging = false, dragFine = false, stepping = false, pendingText = false;
+    bool bipolar = false, dimmed = false, dragging = false, dragFine = false, stepping = false, pendingText = false, joinSteps = true;
     float dragStartValue = 0.0f, dragStartX = 0.0f, dragStartY = 0.0f;
+    std::vector<float> detents;
+    float detentSnap = 0.0f;
     juce::RangedAudioParameter* param = nullptr;
     std::unique_ptr<juce::ParameterAttachment> attachment;
     juce::TextEditor editor;
 };
 
 //==============================================================================
-/** LED key bound to a bool parameter (or to a callback when no parameter is set). */
-class LedKey : public juce::Button
+/** LED key bound to a bool parameter (or to a callback when no parameter is set). Disabled, its LED is dimmed. */
+class LedKey : public juce::Button, public EditHooks
 {
 public:
     explicit LedKey (const juce::String& legend) : juce::Button (legend)
@@ -298,7 +351,13 @@ public:
     using juce::Button::clicked;
     void clicked() override
     {
-        if (attachment != nullptr) attachment->setValueAsCompleteGesture (getToggleState() ? 0.0f : 1.0f);
+        if (attachment != nullptr)
+        {
+            editStarts();
+            attachment->setValueAsCompleteGesture (getToggleState() ? 0.0f : 1.0f);
+            edited();
+            editEnds();
+        }
         else if (onToggle) onToggle();
     }
     std::function<void()> onToggle;
@@ -307,7 +366,7 @@ public:
     {
         const bool enabled = isEnabled();
         const auto r = Theme::key (g, getLocalBounds().toFloat(), over, down, Theme::keyRadius, enabled);
-        Theme::led (g, { r.getX() + 11.0f, r.getCentreY() }, 6.0f, led, getToggleState() ? 1.0f : 0.0f);
+        Theme::led (g, { r.getX() + 11.0f, r.getCentreY() }, 6.0f, led, getToggleState() ? (enabled ? 1.0f : 0.35f) : 0.0f);
         g.setFont (Theme::caps (9.5f, 0.08f));
         g.setColour (! enabled ? Theme::textFaint : (getToggleState() || over ? Theme::text : Theme::textDim));
         g.drawText (getButtonText(), r.withTrimmedLeft (20.0f).withTrimmedRight (4.0f), juce::Justification::centredLeft, false);
@@ -321,7 +380,7 @@ private:
 
 //==============================================================================
 /** A row of keys for a choice parameter (or a plain index with onChange): the selected key's LED is lit. */
-class ChoiceKeys : public juce::Component
+class ChoiceKeys : public juce::Component, public EditHooks
 {
 public:
     explicit ChoiceKeys (juce::StringArray legends) : names (std::move (legends))
@@ -368,7 +427,13 @@ public:
     {
         const int i = indexAt (e.position);
         if (i < 0 || ! isEnabled()) return;
-        if (attachment != nullptr) attachment->setValueAsCompleteGesture ((float) i);
+        if (attachment != nullptr)
+        {
+            editStarts();
+            attachment->setValueAsCompleteGesture ((float) i);
+            edited();
+            editEnds();
+        }
         else { selected = i; repaint(); }
         if (onChange) onChange (i);
     }
@@ -393,7 +458,7 @@ private:
 
 //==============================================================================
 /** A key that shows a choice parameter's current value and opens a menu of its choices. */
-class MenuKey : public juce::Button
+class MenuKey : public juce::Button, public EditHooks
 {
 public:
     explicit MenuKey (juce::String caption) : juce::Button (caption), legend (std::move (caption))
@@ -430,7 +495,11 @@ public:
         juce::Component::SafePointer<MenuKey> safe (this);
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this), [safe] (int r)
         {
-            if (safe != nullptr && r > 0 && safe->attachment != nullptr) safe->attachment->setValueAsCompleteGesture ((float) (r - 1));
+            if (safe == nullptr || r <= 0 || safe->attachment == nullptr) return;
+            safe->editStarts();
+            safe->attachment->setValueAsCompleteGesture ((float) (r - 1));
+            safe->edited();
+            safe->editEnds();
         });
     }
     std::function<void()> onMenu;
@@ -478,7 +547,8 @@ public:
         setMouseCursor (juce::MouseCursor::PointingHandCursor);
         setTitle (legend);
     }
-    void setLit (bool l) { lit = l; repaint(); }
+    void setLit (bool l) { if (l != lit) { lit = l; repaint(); } }
+    bool isLit() const noexcept { return lit; }
     void paintButton (juce::Graphics& g, bool over, bool down) override
     {
         const bool enabled = isEnabled();
@@ -489,5 +559,43 @@ public:
     }
 private:
     bool lit = false;
+};
+
+//==============================================================================
+/** A text key that tells a click from a hold: onPress as it goes down, onRelease (held) as it comes up, `held` when
+    it was down for longer than kHoldMs. A click from the keyboard or an accessibility client is a short one. */
+class HoldKey : public TextKey
+{
+public:
+    using TextKey::TextKey;
+    static constexpr double kHoldMs = 300.0;
+    std::function<void()> onPress;
+    std::function<void (bool held)> onRelease;
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        TextKey::mouseDown (e);
+        if (! isDown()) return;   // (disabled)
+        pressedAt = juce::Time::getMillisecondCounterHiRes();
+        if (onPress) onPress();
+    }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        TextKey::mouseUp (e);
+        if (pressedAt < 0.0) return;
+        const bool held = juce::Time::getMillisecondCounterHiRes() - pressedAt > kHoldMs;
+        pressedAt = -1.0;
+        if (onRelease) onRelease (held);
+    }
+    using juce::Button::clicked;
+    void clicked() override
+    {
+        if (pressedAt >= 0.0) return;   // a mouse press: its release decides (mouseUp, after this)
+        if (onPress) onPress();
+        if (onRelease) onRelease (false);
+    }
+
+private:
+    double pressedAt = -1.0;
 };
 } // namespace vctl

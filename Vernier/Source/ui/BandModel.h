@@ -150,6 +150,14 @@ public:
     }
 
     // ------------------------------------------------------------------ curves
+    /** The gain (dB) the engine gives a band: (gain + extraGainDb) times the gain scale, capped at +-30 dB (the
+        filters' limit, which a gain scale above 100 % or a dynamic range can reach). 0 for a shape without gain. */
+    static double effectiveGain (const Band& band, double gainScale, double extraGainDb = 0.0) noexcept
+    {
+        if (! vernier::dsp::usesGain (band.shape)) return 0.0;
+        return juce::jlimit (-vernier::dsp::kMaxGainDb, vernier::dsp::kMaxGainDb, ((double) band.gain + extraGainDb) * gainScale);
+    }
+
     /** dB response of one band at `freqs`, as the current processing mode realises it (zero latency: the
         digital filter actually running; natural: the analog response; linear: the zero-phase magnitude).
         extraGainDb is added to the band's gain (live dynamics). */
@@ -157,7 +165,7 @@ public:
                            const double* freqs, int n, float* outDb)
     {
         auto spec = band.spec();
-        if (vernier::dsp::usesGain (spec.shape)) spec.gainDb = (spec.gainDb + extraGainDb) * gainScale;
+        if (vernier::dsp::usesGain (spec.shape)) spec.gainDb = effectiveGain (band, gainScale, extraGainDb);
         if (mode == vernier::ProcMode::zeroLatency)
         {
             vernier::dsp::SectionList s;
