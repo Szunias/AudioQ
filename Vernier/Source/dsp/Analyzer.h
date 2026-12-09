@@ -14,8 +14,9 @@
 //
 // Sample rate. Every setting means the same at every host rate. From 128 kHz up the audio is decimated by
 // D = 2, 4, 8 .. to an analysis rate fa = fs / D in [64, 128) kHz (88.2 or 96 kHz at the usual rates) by a cascade
-// of half-band FIRs (Kaiser-windowed, 120 dB stopband, passband to 0.36 fa = 31.8 kHz at 88.2 kHz; a decimated
-// analysis reads the floor above that), and fftOrder is the frame length at 48 kHz: N = 2^(fftOrder + e) at fa,
+// of half-band FIRs (Kaiser-windowed, designed for 130 dB, passband to 0.36 fa = 31.8 kHz at 88.2 kHz; a decimated
+// analysis reads the floor above that and its smoothing bands end there, so that no ultrasonic tone reads more than
+// -120 dB inside it: measured), and fftOrder is the frame length at 48 kHz: N = 2^(fftOrder + e) at fa,
 // e = round (log2 (fa / 48 kHz)) (0 at 44.1 .. 64 kHz, 1 at 88.2 .. 120 kHz, -1 at 32 kHz). The bin width (5.4 ..
 // 5.9 Hz at order 13), the frame period, the calibration down to 20 Hz, the statistics of noise and the resonance
 // finder so do not depend on the rate; the cost per second is about 2.3 times the 48 kHz cost from 88.2 kHz up, where
@@ -69,14 +70,18 @@
 // the point's cell (half-way to its neighbours on a log axis), so a tone between sparse display points is not
 // missed; the display adds the tilt tiltDbPerOct * log2(f / 1 kHz).
 //
-// Resonances: a long-term power spectrum (exponential average, time constant 1 s: persistent peaks, not transients)
-// is read on a 1/48-octave grid with 1/24-octave smoothing, every 0.1 s of audio. Its own resolution does not depend
-// on the display order: below 2 kHz it comes from a low band, the audio decimated to fl = fa / 2^(3 + e) (6 kHz at
-// 48 and 96 kHz) by the same half-band cascade and analysed with 4096-point frames (1.35 .. 1.95 Hz bins, hop 1/8),
-// so room modes at 40 .. 120 Hz are resolved; above, from the display frames. Both are read as densities (power per
-// Hz, continuous across the crossover for noise) and bias-corrected for their start (Kingma and Ba's correction of
-// a zero-initialised exponential average, "Adam", ICLR 2015); the finder waits for 0.5 s of each. The baseline is a
-// running median over +-1 octave (a 2-octave smoothing that ignores the narrow peaks it is meant to measure). Peaks
+// Resonances: a long-term power spectrum (exponential averages: persistent peaks, not transients) is read on a
+// 1/48-octave grid with 1/24-octave smoothing, every 0.1 s of audio. Its resolution does not depend on the display
+// order. Above 2 kHz it is the display frames' power, averaged with a time constant of 1 s. Below, it comes from a
+// low band: the audio decimated to fl = fa / 2^(3 + e) (6 kHz at 48 and 96 kHz) by the same kind of half-band
+// cascade and analysed with 8192-point Hann frames (0.67 .. 0.98 Hz bins, hop 1/8), averaged over 3 s (a finer
+// resolution needs a longer look for the same statistical quality): room modes at 45 .. 250 Hz, a few Hz wide, are
+// resolved at any display order. Both are read as densities (power per Hz, continuous across the crossover for
+// noise) and bias-corrected for their start (the correction of a zero-initialised exponential average of Kingma and
+// Ba, "Adam", ICLR 2015); the finder waits for 0.5 s of frames full of audio in each. The baseline is a running
+// median over +-1 octave (a 2-octave smoothing that ignores the narrow peaks it is meant to measure; a wide bell
+// lifts it by part of its own skirt, so a +12 dB bell reads 9 .. 10 dB of prominence at Q 4, 10 .. 12 dB at Q 10).
+// Peaks
 // are local maxima of the prominence (level - baseline) whose half-prominence points lie within an octave on both
 // sides; their Q is sqrt(f_lo f_hi) / (f_hi - f_lo): for VERNIER's bell (u^2 + u A/Q + 1) / (u^2 + u / (A Q) + 1)
 // the half-gain points in dB satisfy |1/w - w| = 1/Q for any gain, so a bell with that Q covers the peak. Peaks
@@ -141,7 +146,7 @@ public:
             sumW += w;
         }
         lowNorm = 4.0 / (sumW * sumW);
-        lowAvgCoef = 1.0 - std::exp (-kLowHop / (lowRate * kResTauSeconds));
+        lowAvgCoef = 1.0 - std::exp (-kLowHop / (lowRate * kLowTauSeconds));
 
         // the display analysis, for every order up to maxOrder
         const size_t nMax = (size_t) 1 << internalOrder (maxOrder), bins = nMax / 2 + 1;
@@ -301,7 +306,7 @@ public:
 private:
     static constexpr float kMaxSample = 1.0e6f;
     // sample rate independence
-    static constexpr double kPassFraction = 0.36, kMainStopDb = 120.0;   // decimated analysis: valid up to 0.36 fa
+    static constexpr double kPassFraction = 0.36, kMainStopDb = 130.0;   // decimated analysis: valid up to 0.36 fa
     static constexpr int kMinInternalOrder = 6, kMaxInternalOrder = 20;
     // tonality (step 3): power ratios of a peak's 3-bin mean over its quietest one-sided ring (3 .. 8 or 9 .. 20 away)
     static constexpr int kRingInner = 3, kRingOuter = 8;
@@ -317,14 +322,15 @@ private:
     static constexpr double kResLowHz = 20.0, kResHighHz = 20000.0, kResSmoothingOct = 1.0 / 24.0;
     static constexpr double kResTauSeconds = 1.0, kResIntervalSeconds = 0.1, kResWarmupSeconds = 0.5;
     static constexpr double kMinCandidateDb = 3.0, kMinResonanceQ = 2.0, kPeakSeparationOct = 1.0 / 6.0;
-    static constexpr int kLowOrder = 12, kLowHop = (1 << kLowOrder) / 8;   // the low band's frames
+    static constexpr int kLowOrder = 13, kLowHop = (1 << kLowOrder) / 8;   // the low band's frames (0.73 Hz bins at 6 kHz)
+    static constexpr double kLowTauSeconds = 3.0;                          // its average: 2 .. 3 frame lengths
     static constexpr double kResCrossoverHz = 2000.0, kLowPassHz = 2200.0, kLowStopDb = 100.0;
 
     //==================================================================================================================
     /** Decimation by 2: a linear-phase half-band FIR, the ideal half-band (cutoff at a quarter of the input rate)
         under a Kaiser window. Every even tap but the centre one is zero, so it costs (L + 1) / 4 multiplies per
         output sample; it is symmetric about a quarter of the input rate (pass edge p, stop edge 0.5 - p) with equal
-        ripples, so its passband ripple is its stopband level (1e-6 at 120 dB: flat). */
+        ripples, so its passband ripple is its stopband level (3e-7 at 130 dB: flat). */
     struct HalfBand
     {
         std::vector<double> coef;   // the taps at odd offsets 1, 3, 5 .. from the centre (symmetric; centre 0.5)
@@ -426,6 +432,7 @@ private:
         hopSize = frameSize / 4;
         lastBin = frameSize / 2;
         binHz = fa / frameSize;
+        bandLast = std::min (lastBin, (int) std::floor (topHz / binHz));
         double sumW = 0.0, sumW2 = 0.0;
         for (int i = 0; i < frameSize; ++i)
         {
@@ -649,7 +656,8 @@ private:
         }
         prefixSum (residual, residualPrefix, lastBin);
 
-        // smoothing, and the ballistics in audio time
+        // smoothing (bands end at the analysis top: above it a decimated spectrum holds the transition band's
+        // aliases), and the ballistics in audio time
         const double halfRatio = std::exp2 (0.5 * active.smoothingOct);
         const float frameDrop = (float) (active.decayDbPerSec * hopSize / fa);
         bool any = false;
@@ -658,8 +666,8 @@ private:
             double lo, hi;
             band (k, halfRatio, lo, hi);
             const double nb = powerScale * nowMean[(size_t) k], w = tonal[(size_t) k];
-            const double energy = powerScale * bandMean (p, c, lo, hi, lastBin);
-            const double floorLevel = powerScale * bandMean (residual.data(), residualPrefix.data(), lo, hi, lastBin);
+            const double energy = powerScale * bandMean (p, c, lo, hi, bandLast);
+            const double floorLevel = powerScale * bandMean (residual.data(), residualPrefix.data(), lo, hi, bandLast);
             rawPower[(size_t) k] = (float) (energy + w * std::max (0.0, nb - energy));
 
             const float db = toDb (floorLevel + w * std::max (0.0, nb - floorLevel));
@@ -796,7 +804,7 @@ private:
 
     //==================================================================================================================
     double fs = 48000.0, fa = 48000.0, topHz = 24000.0, lowRate = 6000.0, binHz = 48000.0 / (1 << kMinOrder);
-    int orderOffset = 0, maxOrder = kMinOrder, frameSize = 1 << kMinOrder, hopSize = frameSize / 4, lastBin = frameSize / 2;
+    int orderOffset = 0, maxOrder = kMinOrder, frameSize = 1 << kMinOrder, hopSize = frameSize / 4, lastBin = frameSize / 2, bandLast = lastBin;
     bool prepared = false, displayActive = false;
     AnalyzerSettings requested, active;
     double norm = 0.0, powerScale = 0.0, avgCoef = 0.0, lag = 0.0;
