@@ -10,7 +10,8 @@ BandEditor::BandEditor (BandModel& m, EditorState& s) : model (m), state (s)
                                                                         &q, &thresh, &range, &ratio, &attack, &release, &autoKey })
         addAndMakeVisible (c);
     autoKey.setTooltip ("Auto threshold: play the track while AUTO is lit. The threshold settles where only the louder "
-                        "moments of this band cross it (ABOVE) or only the quieter ones (BELOW). Click again to keep it.");
+                        "moments of this band cross it (ABOVE) or only the quieter ones (BELOW). Click again to keep it; "
+                        "setting THRESH yourself also ends it.");
     autoKey.onToggle = [this] { setAutoLearning (autoBand < 0); };
     // turning THRESH takes the threshold back from the learn, before the knob's own gesture begins
     thresh.onEditStart = [this] { if (autoBand >= 0) setAutoLearning (false); };

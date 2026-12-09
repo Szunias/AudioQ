@@ -17,7 +17,7 @@ inline juce::Point<float> onCircle (juce::Point<float> c, float r, float a) noex
 //==============================================================================
 /** Knob: label, printed 11-tick scale, pointer, value text. Drag (Shift fine), wheel, double-click = default,
     click the value to type one, arrows / Page / Home / End when focused. A run of wheel / key steps is one
-    gesture (one undo step) until it pauses for a moment. */
+    gesture (one undo step) until it pauses for a moment, the mouse leaves the knob or the focus goes. */
 class Knob : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
 {
 public:
