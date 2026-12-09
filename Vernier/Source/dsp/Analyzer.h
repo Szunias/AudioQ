@@ -43,7 +43,8 @@
 //     Mourjopoulos, "Generalized fractional-octave smoothing of audio and acoustic responses", JAES 2000) keeps
 //     broadband levels but dilutes a tone by 3 / (band width in bins). So the spectrum is split as in a
 //     deterministic plus stochastic model (Serra and Smith, SMS, 1990): a tone is a local maximum of the 3-bin mean
-//     that stands above its surroundings, the quietest of four one-sided means: the bins 3 .. 8 away on either side
+//     (or of the bin power with a 2x dip towards its louder neighbour: a weaker tone 3 bins from a stronger one) that
+//     stands above its surroundings, the quietest of four one-sided means: the bins 3 .. 8 away on either side
 //     and the bins 9 .. 20 away on either side (a tone's 3-bin readings stay within +-2 bins; one quiet side keeps a
 //     neighbouring tone from hiding it, and a quiet far ring the symmetric sidebands of a tremolo or vibrato), by
 //     9.5 .. 15.5 dB on a short average of the power (3 frames) or by 17.5 .. 23.5 dB
@@ -51,11 +52,14 @@
 //     counts, and it covers the peak bin and 2 bins on each side (the tone's reading: flat over +-1 bin from the
 //     tone, tapering to 0 at +-2, and the peak bin is within half a bin of the tone). The local-maximum
 //     rule keeps a strong tone's own sidelobes (monotonic beyond the main lobe) from counting as tones. On
-//     Hann-windowed noise (neighbouring bins correlate by -2/3, so tails are heavy) a peak bin passes 9.5 dB on the
-//     short average with p = 1.4e-5 and 11.5 dB with p = 1e-6, and 17.5 dB in one frame with p = 4e-6 (measured: the
-//     unit test prints them), so noise keeps its band mean even where a display point spans a thousand bins. The
+//     Hann-windowed noise (neighbouring bins correlate by -2/3, so tails are heavy) a bin passes 9.5 dB on the short
+//     average with p = 7e-6 per bin and frame and 11.5 dB with p < 1e-7, and 17.5 dB in one frame with p = 5e-6
+//     (measured over 8.6e7 bin-frames at orders 13 and 15), so noise keeps its band mean even where a display point
+//     spans a thousand bins (the unit test measures the rate of visible spikes this leaves on white noise). The
 //     reading is band + w max(0, narrow - band): tones keep their calibrated level at any smoothing, also two equal
-//     tones 3 bins apart or a tone 26 dB under a neighbour 6 bins away (measured). renderRaw's band is the band's
+//     tones 3 bins apart, a tone 10 dB under a neighbour 3 bins away, 20 dB under one 4 bins away or 40 dB under one
+//     6 bins away (measured; closer, a much weaker tone lies under the stronger one's reading, which spans +-2.5 bins,
+//     and makes no maximum: the unit test prints where the limit lies). renderRaw's band is the band's
 //     whole power (a tone also lifts its band: what EQ match and collisions need); render's band is the residual:
 //     every bin within 8 bins of a tone (its main lobe and the Hann sidelobes down to -66 dB) is replaced, by the
 //     tone's weight, with the quieter of its two far surroundings (the bins 9 .. 20 away on each side; the quieter
@@ -310,6 +314,7 @@ private:
     static constexpr int kMinInternalOrder = 6, kMaxInternalOrder = 20;
     // tonality (step 3): power ratios of a peak's 3-bin mean over its quietest one-sided ring (3 .. 8 or 9 .. 20 away)
     static constexpr int kRingInner = 3, kRingOuter = 8;
+    static constexpr double kBinPeakDip = 2.0;         // a bin-power maximum counts with a 2x dip towards the louder side
     static constexpr int kToneHalfWidth = 2;           // a tone's reading: +-2 bins around its peak (the trapezoid)
     static constexpr int kSkirt = 8, kFarOuter = 20;   // a tone's skirt (+-8 bins) and its far surroundings (9 .. 20)
     static constexpr double kRecentCoef = 1.0 / 3.0;                         // the short average (about 3 frames)
@@ -619,12 +624,21 @@ private:
         {
             return (k == 0 || m[(size_t) k] >= m[(size_t) k - 1]) && (k == lastBin || m[(size_t) k] >= m[(size_t) k + 1]);
         };
+        // a weaker tone 3 bins from a stronger one makes no maximum of the 3-bin mean (the stronger one's 3-bin
+        // reading spans +-2.5 bins) but a maximum of the bin power with a dip of 2x towards the stronger one; a
+        // tone's own leakage falls monotonically and noise on it seldom makes such a dip (measured)
+        const auto isBinPeak = [this] (const std::vector<double>& q, const std::vector<double>& m, int k)
+        {
+            if (k == 0 || k == lastBin || q[(size_t) k] < q[(size_t) k - 1] || q[(size_t) k] < q[(size_t) k + 1]) return false;
+            const int towards = m[(size_t) k - 1] > m[(size_t) k + 1] ? k - 1 : k + 1;
+            return q[(size_t) k] >= kBinPeakDip * q[(size_t) towards];
+        };
         for (int k = 0; k <= lastBin; ++k)
         {
             double w = 0.0;
-            if (isPeak (recentMean, k))
+            if (isPeak (recentMean, k) || isBinPeak (recent, recentMean, k))
                 w = tonalWeight (recentMean[(size_t) k], surroundings (rc, k), kSteadyLow, kSteadyHigh);
-            if (w < 1.0 && isPeak (nowMean, k))
+            if (w < 1.0 && (isPeak (nowMean, k) || isBinPeak (power, nowMean, k)))
                 w = std::max (w, tonalWeight (nowMean[(size_t) k], surroundings (c, k), kInstantLow, kInstantHigh));
             peakWeight[(size_t) k] = (float) w;
         }

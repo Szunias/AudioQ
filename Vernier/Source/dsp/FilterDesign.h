@@ -21,15 +21,19 @@
 //   - the numerator solution is rearranged into a cancellation-free closed form;
 //   - a pole/zero section (bell, shelf) is realised in the orientation whose roots are sharper or lower: when
 //     the zeros are the better poles, the inverse section is designed and inverted (its matched numerator is
-//     minimum phase, so this is stable). A bell cut is then exactly the inverse of the digital boost, and a
-//     shelf never needs a pole above Nyquist (where z = exp (s T) would alias);
-//   - a section with a resonant pole pair and a resonant zero pair at a different frequency (a shelf with
-//     high Q) is split into two sections that each carry one resonance, so both are impulse-invariant;
+//     minimum phase, so this is stable). A bell cut is then exactly the inverse of the digital boost. A shelf's
+//     sections have a fixed orientation (lower roots as poles), so they never switch;
+//   - the resonant pair of a shelf (a resonant pole pair and a resonant zero pair at different frequencies) is
+//     split through a helper quadratic into two sections that each carry one resonance as impulse-invariant
+//     poles; a shelf root near or above Nyquist is moved below it smoothly (a soft cap that keeps the root's
+//     distance to the j-axis point it moves to), so shelves glide continuously past fs / 2;
 //   - high-pass sections keep their zeros exactly at DC, notch sections exactly on the unit circle;
-//   - the matched cascade is then refined where it misses the analog magnitude (see "Refinement" below).
+//   - designed for a band at rest, the matched cascade is then refined where it misses the analog magnitude
+//     (see "Refinement" below); a moving band runs the matched cascade alone (the motion design), which is a
+//     continuous function of the parameters slot by slot.
 //
-// Section count depends only on the shape and slope, never on gain, frequency or Q, so a band whose gain moves
-// through 0 dB keeps the same filter-state layout (a 0 dB bell is identity sections).
+// Section count depends only on the shape and slope, never on gain, frequency, Q or refinement, so a band
+// whose gain moves through 0 dB keeps the same filter-state layout (a 0 dB bell is identity sections).
 
 #include "Common.h"
 #include "Fft.h"
@@ -62,7 +66,7 @@ struct SectionList
 
 // Parameter limits (the APVTS ranges); every entry point clamps to them.
 constexpr double kMinFreqHz = 10.0, kMaxFreqHz = 30000.0, kMaxGainDb = 30.0, kMinQ = 0.025, kMaxQ = 40.0;
-// The digital design clamps the band frequency to this fraction of the sample rate.
+// Bells, cuts, notches and band passes are designed at no more than this fraction of fs (see designDigital).
 constexpr double kMaxDesignFraction = 0.49;
 // Q of a Butterworth second-order section: a cut's Q control is relative to it.
 constexpr double kButterworthQ = 0.70710678118654752440;
@@ -266,8 +270,9 @@ inline void addShelf (bool high, double gainDb, int order, double q, double f0, 
         const double hHigh = std::max (rz, rp);   // the higher roots' frequency, in units of f0
         const double qh = std::min (kShelfHelperQ, qk);
         const double h0 = hHigh * hHigh, h1 = hHigh / qh;
-        a.add (section2 (n0, n1, 1.0, h0, h1, 1.0, f0, f0, -1));   // N / H: poles from N
-        a.add (section2 (h0, h1, 1.0, d0, d1, 1.0, f0, f0, +1));   // H / D: poles from D
+        const double fmH = f0 * hHigh;   // both matched numerators approximate H: matched at its frequency
+        a.add (section2 (n0, n1, 1.0, h0, h1, 1.0, f0, fmH, -1));   // N / H: poles from N
+        a.add (section2 (h0, h1, 1.0, d0, d1, 1.0, f0, fmH, +1));   // H / D: poles from D
     }
 }
 
@@ -406,7 +411,7 @@ constexpr double kRootCapStart = 0.47, kRootCapEnd = 0.495;
 
 /** Impulse invariance: z = exp (s T) for the roots of d0 + d1 u + d2 u^2 (u = s / (2 pi f)).
     A complex pair near or above Nyquist cannot be mapped as it is (exp (s T) would alias it to a mirror
-    frequency). With softCap (the roots of a shelf's resonant pair, which glide past Nyquist with f0 and the
+    frequency). With softCap (the roots of every shelf section, which glide past Nyquist with f0 and the
     gain) its damped frequency w (rad/sample) saturates smoothly towards kRootCapEnd:
         w' = w0 + D tanh ((w - w0) / D)  above w0 = 2 pi kRootCapStart,  D = 2 pi (kRootCapEnd - kRootCapStart),
     and its damping grows so that its distance to j w' is the true root's: sigma' = sqrt (sigma^2 + (w - w')^2).
@@ -433,8 +438,8 @@ inline DPoles impulseInvariantPoles (double d0, double d1, double d2, double f, 
                 re = -std::sqrt (re * re + (im - capped) * (im - capped));
                 im = capped;
             }
-            // without the soft cap the damped frequency is below 0.49 fs for every section the band builders
-            // produce (their f0 <= 0.49 fs); the hard cap only guards against aliasing
+            // without the soft cap (bells, cuts, notches, band passes: designed at f0 <= 0.49 fs) the damped
+            // frequency is below 0.49 fs; the hard cap only guards against aliasing
             im = std::min (im, 0.995 * kPi);
             p.pair = true;
             p.r = std::exp (re);
@@ -629,7 +634,8 @@ inline Biquad matchSecondOrder (const ASection& a, double fs, bool& inverted) no
     inverted = false;
     if (a.n0 == a.d0 && a.n1 == a.d1 && a.n2 == a.d2)
     {
-        const DPoles p = impulseInvariantPoles (a.d0, a.d1, a.d2, a.f, fs);
+        // (with the same pole map as the oriented design it is the limit of, soft cap included)
+        const DPoles p = impulseInvariantPoles (a.d0, a.d1, a.d2, a.f, fs, a.orient != 0);
         Biquad q;
         q.b1 = q.a1 = p.a1;
         q.b2 = q.a2 = p.a2;
@@ -680,17 +686,21 @@ inline Biquad matchSecondOrder (const ASection& a, double fs, bool& inverted) no
 //     Levenberg-Marquardt inner solver, started from the matched design;
 //   - DC and Nyquist are probes like any other (DC to the spec's tolerance, Nyquist to ~1 dB): the fitted
 //     gains there are free, which is what lets a section near Nyquist be fitted at all;
-//   - every candidate is verified on a denser set of check points (1/3 octave down to ~8 Hz, fs/256 steps
-//     above fs/8, the fitted roots' own frequencies); missed maxima become probes and the fit is repeated
-//     (an exchange step, at most kFitRounds rounds), and a fit is kept only if it beats the matched cascade
-//     on the check points; a fit stuck in a local minimum above the tolerance is restarted from perturbed
-//     starts (deterministic) and the best result kept;
+//   - every candidate is verified on a denser set of check points (1/6 octave below fs/8, octaves down to
+//     0.1 Hz, fs/256 steps above fs/8, the fitted roots' own frequencies); missed maxima become probes and the
+//     fit is repeated (an exchange step, at most kFitRounds rounds), and a fit is kept only if it beats the
+//     matched cascade on the check points; a fit stuck in a local minimum is restarted from perturbed starts
+//     (deterministic) and the best result kept;
 //   - every root of a fitted section keeps at least half the distance from the unit circle of the band's
 //     sharpest analog root (a resonance parked between probes would be invisible to them), and a fitted real
-//     pole stays below z = exp (-2 pi 0.5 Hz / fs) unless the prototype has a lower one (no near-integrators).
-// The design is deterministic (fixed iteration counts, no randomness) and allocation-free. Below ~fs/16 the
-// matched design is already exact to a few thousandths of a dB and nothing is fitted (the correction is the
-// identity).
+//     pole stays below z = exp (-2 pi 4 Hz / fs) unless the prototype has a lower one (no near-integrators,
+//     no infrasonic bumps);
+//   - the work is bounded (kRefineWork, an operation count charged per model evaluation), so the worst case
+//     per call stays within a few milliseconds; a fit that misses the tolerance or only just meets it
+//     (kRestartAbove) is restarted, and no single fit may use more than kFitShare of the budget.
+// The design is deterministic (bounded iteration and operation counts, no randomness, no clocks) and
+// allocation-free. Below ~fs/16 the matched design is already exact to a few thousandths of a dB and nothing
+// is fitted (the correction is the identity).
 //
 // Parameterisation (cancellation-free, stability built in). With c = cos^2 (w/2), s = sin^2 (w/2):
 //     |A|^2 = (c x1 - s x2)^2 + 4 c s u^2,  x1 = A(1), x2 = A(-1), u = 1 - a2 = 2 - (x1 + x2) / 2
@@ -732,7 +742,7 @@ struct Probes
 
     static double weight (double hz, double fs) noexcept { return hz <= 0.405 * fs ? 1.0 : (hz <= 0.485 * fs ? 0.04 : 0.01); }
 
-    static bool inRange (double hz, double fs) noexcept { return hz > 0.0 && hz < 0.4985 * fs; }
+    static bool inRange (double hz, double fs) noexcept { return hz > 0.0 && hz < 0.4995 * fs; }
 
     void addPoint (double hz, double cc, double ss, double weightValue) noexcept
     {
@@ -1037,7 +1047,7 @@ constexpr int kLawsonPasses = 30, kIterationsPerPass = 20;
     call to a few milliseconds (unbounded, a few steep notches and band passes took ~5 ms), while a band with
     few parameters (a bell: 10) gets correspondingly more iterations; the typical band converges long before.
     Charging an operation count, not measured time, keeps the result deterministic. */
-constexpr double kRefineWork = 3.0e6;
+constexpr double kRefineWork = 2.0e6, kFitShare = 0.4;
 
 inline void fitModels (const Probes& p, RefineModel* m, int count, double& budget) noexcept
 {
@@ -1219,6 +1229,7 @@ struct CheckPoints
     repeated from the matched design (an exchange step, as in Remez-type design), at most kFitRounds times.
     A fit that stalls in a local minimum above the tolerance is restarted from perturbed starts (kRestarts). */
 constexpr int kFitRounds = 3, kRestarts = 2;
+constexpr double kRestartAbove = 0.8;   // normalised check error that triggers the restarts (1 = the tolerance)
 
 inline void refineBand (const ACascade& a, double fs, const SlotMap& map, bool correctionSlot, SectionList& out) noexcept
 {
@@ -1467,19 +1478,28 @@ inline void refineBand (const ACascade& a, double fs, const SlotMap& map, bool c
         return ok;
     };
 
+    // the work budget (kRefineWork); one fit may use at most kFitShare of it, so a fit that stalls still leaves
+    // work for a restart or an exchange round
     double budget = kRefineWork;
+    auto fit = [&] (RefineModel* models)
+    {
+        double slice = std::min (budget, kFitShare * kRefineWork);
+        const double given = slice;
+        fitModels (p, models, numModels, slice);
+        budget -= given - slice;
+    };
     for (int round = 0; round < kFitRounds && budget > 0.0; ++round)
     {
         RefineModel m[kMaxFitModels];
         for (int j = 0; j < numModels; ++j) m[j] = start[j];
-        fitModels (p, m, numModels, budget);
+        fit (m);
         if (! toBiquads (m, cand)) break;
         double candErr = checkError (cand);
-        // a fit that misses the tolerance on the check points may sit in a local minimum: restart it from the
-        // matched design pushed apart (consecutive models in opposite directions, 10 % and 20 % in A(1) /
-        // A(-1)) and keep the best
+        // a fit that misses (or only just meets) the tolerance on the check points may sit in a local minimum:
+        // restart it from the matched design pushed apart (consecutive models in opposite directions, 10 % and
+        // 20 % in A(1) / A(-1)) and keep the best
         bool restarted = false;
-        for (int attempt = 1; attempt <= kRestarts && normalisedError (candErr) > 1.0 && budget > 0.0; ++attempt)
+        for (int attempt = 1; attempt <= kRestarts && normalisedError (candErr) > kRestartAbove && budget > 0.0; ++attempt)
         {
             RefineModel alt[kMaxFitModels];
             for (int j = 0; j < numModels; ++j)
@@ -1490,7 +1510,7 @@ inline void refineBand (const ACascade& a, double fs, const SlotMap& map, bool c
                 alt[j].x2 /= push;
                 if (! alt[j].valid()) alt[j] = start[j];
             }
-            fitModels (p, alt, numModels, budget);
+            fit (alt);
             Biquad altSections[kMaxFitModels];
             if (! toBiquads (alt, altSections)) continue;
             restarted = true;
@@ -1695,20 +1715,25 @@ inline BandSpec aboveLimitStart (const BandSpec& b, double fDesign, const ACasca
 // ============================================================================================================
 
 /** Zero-latency filter: the analog-matched digital realisation of the band (see the top of this file).
-    Deterministic and allocation-free.
-    refine = false: the matched sections only (closed form, ~2 us, continuous in the parameters; the
-    correction slot is the identity). This is what a band runs while it moves (glides, dynamics): a numerical
-    refit is not continuous in the parameters (it can land in a different solution for a nearby setting), and
-    switching between such solutions every control step would pump energy into the filter states.
-    refine = true: then refined where it misses the analog magnitude (a numerical fit: ~40 us on average over
-    random bands, up to ~2 ms for the hardest, steep resonant bands near Nyquist) - for a band at rest.
-    A band above 0.49 fs (cut, shelf, tilt, bell) is matched at 0.49 fs with its resonance moved down
-    (see below) and, refined, fitted to the prototype at its own frequency; a notch or band pass above 0.49 fs
-    is designed at 0.49 fs. */
+    Deterministic, allocation-free, the same section count refined or not.
+    refine = false, the motion design: the matched sections only (closed form, ~1 us on average, ~2 us for a
+    flat tilt; the correction slot is the identity). Every slot is a continuous function of f0, gain and Q (no
+    branch switches a slot between structures), so a band that glides or is modulated by its dynamics can be
+    redesigned every control step and simply update its per-slot state-variable sections. A numerical refit
+    is not continuous in the parameters (it can land in a different solution for a nearby setting).
+    refine = true, the rest design: then refined where it misses the analog magnitude (a numerical fit: ~45 us
+    on average over random bands, its worst case bounded by kRefineWork to ~2-3 ms) - for a band at rest,
+    computed off the audio thread (it needs ~64 KB of stack; the motion design ~4 KB).
+    Above 0.49 fs (up to 30 kHz at any rate): a shelf or tilt shelf is designed at its own frequency (its roots
+    above Nyquist are moved below it by impulseInvariantPoles' soft cap); a cut or bell is matched at 0.49 fs
+    with its resonance moved down (aboveLimitStart) and, refined, fitted to the prototype at its own frequency;
+    a notch or band pass is designed at 0.49 fs. */
 inline void designDigital (const BandSpec& spec, double sampleRate, SectionList& out, bool refine) noexcept
 {
     const double fs = fdetail::sanitiseRate (sampleRate);
     const BandSpec b = fdetail::sanitise (spec);
+    // shelves (whose resonant pairs are realised so that none can alias) and the flat tilt (fixed shelf
+    // centres) are designed at their own frequency
     const bool shelf = b.shape == Shape::lowShelf || b.shape == Shape::highShelf || b.shape == Shape::tiltShelf;
     const double fDesign = b.shape == Shape::flatTilt || shelf ? b.freq : std::min (b.freq, kMaxDesignFraction * fs);
     fdetail::ACascade a;
@@ -1719,10 +1744,10 @@ inline void designDigital (const BandSpec& spec, double sampleRate, SectionList&
         fdetail::realise (a, fs, true, out, nullptr, refine);
         return;
     }
-    // A band above 0.49 fs. Its analog roots would alias, so the matched sections are designed at 0.49 fs and
-    // then refined against the prototype at the band's own frequency (what the display shows). Designed at
-    // 0.49 fs with its own Q and gain, a resonant cut or bell placed above Nyquist would ring there with its
-    // full resonance gain, so it starts from fdetail::aboveLimitStart.
+    // A bell or cut above 0.49 fs. Its resonant roots would alias, so the matched sections are designed at
+    // 0.49 fs and then refined against the prototype at the band's own frequency (what the display shows).
+    // Designed at 0.49 fs with its own Q and gain, a resonance placed above Nyquist would ring there with its
+    // full gain, so it starts from fdetail::aboveLimitStart.
     fdetail::ACascade target;
     fdetail::buildAnalog (b, b.freq, target);
     fdetail::buildAnalog (fdetail::aboveLimitStart (b, fDesign, target), fDesign, a);
@@ -1793,7 +1818,9 @@ inline std::complex<double> digitalResponse (const SectionList& list, double fre
 
 /** Side-chain filter of a dynamic band (the region it changes): Bell / Notch / Band Pass: 2nd-order band pass
     at f0 with the band's Q clamped to 0.3 .. 12; Low Shelf / Low Cut: 2nd-order low pass at f0; High Shelf /
-    High Cut: 2nd-order high pass at f0; Tilt Shelf / Flat Tilt: identity (n = 0). */
+    High Cut: 2nd-order high pass at f0; Tilt Shelf / Flat Tilt: identity (n = 0). f0 is clamped to 0.49 fs.
+    Bilinear designs prewarped at the region's edges (see fdetail::designRegion): exactly -3 dB at f0 or at the
+    band edges, never above 0 dB. */
 inline void designDetector (const BandSpec& spec, double sampleRate, SectionList& out) noexcept
 {
     const double fs = fdetail::sanitiseRate (sampleRate);

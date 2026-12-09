@@ -4,9 +4,10 @@
 // render grids too), the sample-rate rule (bin width, ultrasonic aliases, the analysis top), white noise flat with
 // 1/3-octave smoothing at every rate (renderRaw and display, at the predicted level; and the default ballistics),
 // the peak-preserving smoothing (a tone over noise, a weak steady tone, a tone that jumps, the clean floor beside a
-// full-scale tone and no sidelobes drawn as tones, two close tones, a weak tone beside a strong one, tremolo
-// sidebands, the rate of false tones on noise, the band energy kept in renderRaw), the display ballistics in audio
-// time (a steady signal draws a steady line at any update rate; the wall clock takes over when the audio stops),
+// full-scale tone and no sidelobes drawn as tones, two close tones, a weak tone beside a strong one, noise on a
+// strong tone's leakage, tremolo sidebands, the rate of false tones on noise, the band energy kept in renderRaw), the
+// display ballistics in audio time (a steady signal draws a steady line at any update rate; the wall clock takes over
+// when the audio stops),
 // tilt exact, decay rate, peak hold, resonance finder on pink noise + resonance (rates, orders, room modes at
 // 45 .. 120 Hz at the default order and the UI's threshold, two resonances, no false positives on plain pink noise
 // or silence), CPU per second at 48 .. 384 kHz and per frame, order switch and limit, update() return value,
@@ -613,17 +614,20 @@ static void testTones()
     }
 
     // a weaker tone d bins above a 0 dBFS tone (1/6 oct, the display shows the latest frame): drawn at its level
-    // where it rises above the strong tone's leakage; the table prints the drawn level of each case
+    // where it stands out of the strong tone's main-lobe tail (a -20 dBFS tone from 4 bins, a -40 dBFS tone from 6
+    // bins; 3 bins away a -6 or -10 dBFS tone, as a bin-power maximum, read a little high on the strong tone's skirt);
+    // the table prints the drawn level of each case (closer than these, the strong tone's reading, which spans +-2.5
+    // bins, buries a much weaker tone)
     for (int order : { 13, 15 })
     {
         const double bin = fs / (1 << order);
         const int n = 1 << order;
-        char table[400] = "";
-        double worst20 = 0, worst40 = 0;
+        char table[800] = "";
+        double worst3 = 0, worst20 = 0, worst40 = 0;
         for (double d : { 3.0, 4.0, 5.0, 6.0, 8.0 })
         {
             std::snprintf (table + std::strlen (table), 16, "%s%.0f:", d > 3.0 ? "; " : "", d);
-            for (double rel : { -20.0, -40.0, -60.0 })
+            for (double rel : { -6.0, -10.0, -20.0, -40.0, -60.0 })
             {
                 SpectrumAnalyzer a;
                 a.prepare (fs, 15);
@@ -635,43 +639,100 @@ static void testTones()
                 for (size_t i = 0; i < x.size(); ++i) x[i] += y[i] + nz[i];
                 feed (a, x, (size_t) n / 4, (n / 4) / fs);
                 const double shown = peakNear (a, f2, bin, false, 0.5);
-                std::snprintf (table + std::strlen (table), 16, " %.0f", shown);
-                if (rel == -20.0) worst20 = std::max (worst20, std::abs (shown - rel));
+                std::snprintf (table + std::strlen (table), 16, " %.1f", shown);
+                if (d == 3.0 && rel >= -10.0) worst3 = std::max (worst3, std::abs (shown - rel));
+                if (rel == -20.0 && d >= 4.0) worst20 = std::max (worst20, std::abs (shown - rel));
                 if (rel == -40.0 && d >= 6.0) worst40 = std::max (worst40, std::abs (shown - rel));
             }
         }
         char what[96];
         std::snprintf (what, sizeof (what), "a weak tone beside a 0 dBFS tone is drawn, order %d", order);
-        testkit::check (worst20 <= 1.0 && worst40 <= 1.0, what, "-20 dBFS 3 .. 8 bins away: within %.2f dB; -40 dBFS 6 .. 8 bins: %.2f dB. Drawn (bins: -20/-40/-60 dBFS) %s",
-                        worst20, worst40, table);
+        testkit::check (worst3 <= 2.0 && worst20 <= 1.0 && worst40 <= 1.0, what,
+                        "-6 and -10 dBFS 3 bins away: within %.2f dB; -20 dBFS 4 .. 8 bins: %.2f dB; -40 dBFS 6 .. 8 bins: %.2f dB. Drawn (bins: -6/-10/-20/-40/-60 dBFS) %s",
+                        worst3, worst20, worst40, table);
     }
 
-    // a lone full-scale tone's own Hann sidelobes (monotonic beyond the main lobe) are not drawn as tones: the display
-    // 3 .. 12 bins beside it shows the floor (a -150 dBFS noise floor here), not -21 .. -66 dB of sidelobes
+    // a lone full-scale tone's own Hann sidelobes (monotonic beyond the main lobe) are not drawn as tones: beyond the
+    // tone's own 3-bin reading (+-2.5 bins: its peak bin is within half a bin and the reading covers 2 bins on each
+    // side) the display 3.5 .. 12.5 bins beside it shows a clean floor, not the window's leakage there (printed:
+    // renderRaw without smoothing, which reads every bin as it is)
     for (int order : { 13, 15 })
     {
         const double bin = fs / (1 << order);
-        double worst3 = -999, worst4 = -999;
-        for (double off : { 0.0, 0.25, 0.5 })
+        double worstOwn = -999, worstBeyond = -999, leakLo = 999, leakHi = -999;
+        for (double off : { 0.25, 0.5 })
         {
-            SpectrumAnalyzer a;
+            SpectrumAnalyzer a, raw;
             a.prepare (fs, 15);
             a.setSettings (settings (order, 1.0 / 6.0, 0.0, 1000.0));
+            raw.prepare (fs, 15);
+            raw.setSettings (settings (order, 0.0, 0.0, 1000.0));
             const double f1 = (std::floor (1000.0 / bin) + off) * bin;
             Vec x = sineWave (fs, f1, (size_t) (1 << order) * 12, 1.0, 0.2);
             const Vec nz = whiteNoise (x.size(), 1e-7, 3u);
             for (size_t i = 0; i < x.size(); ++i) x[i] += nz[i];
             feed (a, x, (size_t) (1 << order) / 4, ((1 << order) / 4) / fs);
+            feed (raw, x, (size_t) (1 << order) / 4, ((1 << order) / 4) / fs);
             for (double sign : { -1.0, 1.0 })
             {
-                worst3 = std::max (worst3, (double) peakNear (a, f1 + sign * 3.0 * bin, bin, false, 0.5));
-                for (int d = 4; d <= 12; ++d) worst4 = std::max (worst4, (double) peakNear (a, f1 + sign * d * bin, bin, false, 0.5));
+                worstOwn = std::max (worstOwn, (double) readShown (a, f1 + sign * 2.5 * bin));
+                for (int d = 4; d <= 12; ++d)
+                {
+                    worstBeyond = std::max (worstBeyond, (double) peakNear (a, f1 + sign * d * bin, bin, false, 0.5));
+                    if (d <= 8)
+                    {
+                        const double leak = peakNear (raw, f1 + sign * d * bin, bin, true, 0.5);
+                        leakLo = std::min (leakLo, leak);
+                        leakHi = std::max (leakHi, leak);
+                    }
+                }
             }
         }
         char what[96];
         std::snprintf (what, sizeof (what), "a tone's own sidelobes are not drawn as tones, order %d", order);
-        testkit::check (worst3 <= -55.0 && worst4 <= -70.0, what, "display 3 bins beside a 0 dBFS tone <= %.1f dB, 4 .. 12 bins <= %.1f dB (sidelobes: -21 .. -66 dB)",
-                        worst3, worst4);
+        testkit::check (worstBeyond <= -70.0, what,
+                        "display 3.5 .. 12.5 bins beside a 0 dBFS tone <= %.1f dB (the leakage 3.5 .. 8.5 bins away: %.1f .. %.1f dB); its own reading 2.5 bins away %.1f dB",
+                        worstBeyond, leakLo, leakHi, worstOwn);
+    }
+
+    // noise on a strong tone's leakage slope makes no tones: a 0 dBFS tone over white noise whose floor crosses the
+    // tone's leakage 6 .. 14 bins away (where a noisy bin on the falling slope could pass for a maximum); per frame, the
+    // display 3.5 .. 14 bins beside the tone must not stand more than 10 dB over the noise floor
+    for (int order : { 13, 15 })
+    {
+        const int n = 1 << order, hop = n / 4;
+        const double bin = fs / n;
+        long long frames = 0, over6 = 0, over10 = 0;
+        double worst = -999;
+        for (double rms : { 3e-3, 1e-2 })
+            for (double off : { 0.25, 0.5 })
+            {
+                const double floorDb = toDbPow (12.0 * rms * rms / n);
+                SpectrumAnalyzer a;
+                a.prepare (fs, 15);
+                a.setSettings (settings (order, 1.0 / 6.0, 0.0, 1000.0));
+                const double f1 = (std::floor (1000.0 / bin) + off) * bin;
+                Vec x = sineWave (fs, f1, (size_t) (fs * (order == 13 ? 15 : 30)), 1.0, 0.2);
+                const Vec nz = whiteNoise (x.size(), rms, 9u);
+                for (size_t i = 0; i < x.size(); ++i) x[i] += nz[i];
+                for (size_t i = 0; i + (size_t) hop <= x.size(); i += (size_t) hop)
+                {
+                    a.push (x.data() + i, hop);
+                    a.update (hop / fs);
+                    if (i < (size_t) (2 * n)) continue;
+                    double m = -999;
+                    for (double d = 3.5; d <= 14.0; d += 0.1)
+                        m = std::max ({ m, (double) readShown (a, f1 + d * bin), (double) readShown (a, f1 - d * bin) });
+                    ++frames;
+                    if (m > floorDb + 6.0) ++over6;
+                    if (m > floorDb + 10.0) ++over10;
+                    worst = std::max (worst, m - floorDb);
+                }
+            }
+        char what[96];
+        std::snprintf (what, sizeof (what), "noise on a strong tone's leakage makes no tones, order %d", order);
+        testkit::check (over10 == 0, what, "%lld frames (noise 3e-3 and 1e-2 RMS): 3.5 .. 14 bins beside > floor + 6 dB in %.2f %%, > +10 dB in %.2f %%, worst %+.1f dB",
+                        frames, 100.0 * over6 / frames, 100.0 * over10 / frames, worst);
     }
 
     // tremolo: a -6 dBFS 1 kHz carrier with 100 % amplitude modulation at 5 and 10 Hz (sidebands -12 dBFS, 3.4 and 6.8

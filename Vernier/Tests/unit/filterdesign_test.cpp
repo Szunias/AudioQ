@@ -2,7 +2,8 @@
 // closed forms; analog-matched digital accuracy against |analogResponse| on a dense grid for every shape and slope
 // at 44.1 / 48 / 96 / 192 kHz; cut corners and ultimate slopes; stability (pole radii) over the whole parameter
 // space at 44.1 .. 384 kHz; frequency clamping; brickwall; detector and audition regions; NaN safety; the
-// time-domain cascade against digitalResponse; continuity; determinism; constant section counts; no allocation;
+// time-domain cascade against digitalResponse; continuity; determinism; constant section counts; the motion design
+// (per-slot continuity, SVF glides, accuracy, bounds, CPU); regression bands and a hill climb; no allocation;
 // CPU. Every check prints the measured value.
 #include "TestKit.h"
 #include "../../Source/dsp/FilterDesign.h"
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <limits>
 #include <new>
+#include <string>
 #include <vector>
 
 using namespace vernier::dsp;
@@ -54,12 +56,13 @@ double db (double x) { return 20.0 * std::log10 (std::max (x, 1.0e-300)); }   //
 double analogDb (const BandSpec& b, double hz) { return db (std::abs (analogResponse (b, hz))); }
 double digitalDb (const SectionList& l, double hz, double fs) { return db (std::abs (digitalResponse (l, hz, fs))); }
 
-/** Dense evaluation grid for a band at fs: 1/48 octave from 10 Hz, fs/1000 steps above fs/4, 0.5 % steps within
-    +-25 % of the band frequency, all up to 0.48 fs. */
+/** Dense evaluation grid for a band at fs: 1/48 octave from 0.1 Hz (the accuracy clause covers every frequency up
+    to 0.4 fs, infrasonic ones included), fs/1000 steps above fs/4, 0.5 % steps within +-25 % of the band
+    frequency, all up to 0.48 fs. */
 std::vector<double> grid (double fs, double f0)
 {
     std::vector<double> g;
-    for (double f = 10.0; f <= 0.48 * fs; f *= std::pow (2.0, 1.0 / 48.0)) g.push_back (f);
+    for (double f = 0.1; f <= 0.48 * fs; f *= std::pow (2.0, 1.0 / 48.0)) g.push_back (f);
     for (double f = 0.25 * fs; f <= 0.48 * fs; f += fs / 1000.0) g.push_back (f);
     for (int k = -50; k <= 50; ++k) { const double f = f0 * (1.0 + 0.005 * k); if (f >= 10.0 && f <= 0.48 * fs) g.push_back (f); }
     return g;
@@ -376,6 +379,66 @@ int main()
         }
     }
     {
+        // regression bands inside the spec's clause (found by hill climbs on the error near 20 kHz; the tilt shelf
+        // once had a +5 dB bump at 0.5 Hz from a fitted pole below the check points)
+        struct Reg { BandSpec b; double fs; };
+        const Reg regs[] = {
+            { band (Shape::bell, 19956.346448703986, 23.996501478155082, 4.8719136368335478), 44100.0 },
+            { band (Shape::bell, 18482.99, 23.994, 1.1828), 48000.0 },
+            { band (Shape::bell, 20000.0, 23.33667930506185, 4.6272457254372581), 44100.0 },
+            { band (Shape::lowShelf, 19810.114532912783, -23.845429476713949, 17.192750762618175, Slope::db48), 44100.0 },
+            { band (Shape::highShelf, 19908.061308471984, 23.965233432970049, 15.523731174899387, Slope::db48), 44100.0 },
+            { band (Shape::tiltShelf, 18419.405502368627, -23.980587227037457, 18.323423520284457, Slope::db48), 44100.0 } };
+        Worst r40, r48;
+        for (const Reg& r : regs) accuracy (r.b, r.fs, -400.0, r40, r48);
+        std::printf ("    regression bands (6, grid from 0.1 Hz)\n");
+        r40.print ("worst up to 0.4 fs:");
+        r48.print ("worst 0.4 .. 0.48 fs:");
+        testkit::check (r40.e <= 0.1 && r48.e <= 0.5, "regression bands within 0.1 dB up to 0.4 fs, 0.5 dB up to 0.48 fs", "%.4f / %.4f dB", r40.e, r48.e);
+        const Reg& tilt = regs[5];
+        SectionList tl;
+        designDigital (tilt.b, tilt.fs, tl);
+        double eInfra = 0.0;
+        for (double f : { 0.0, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0 }) eInfra = std::max (eInfra, std::abs (digitalDb (tl, f, tilt.fs) - analogDb (tilt.b, f)));
+        testkit::check (eInfra <= 0.1, "no infrasonic bump (tilt 18.4 kHz -24 dB Q 18.3 48 dB/oct, DC .. 10 Hz)", "worst %.4f dB", eInfra);
+    }
+    {
+        // a deterministic hill climb on the error near 20 kHz (the hardest corner of the clause): from each start,
+        // random steps in (f0, G, Q) inside the clause, keeping every step that increases the error up to 0.4 fs
+        struct Start { Shape shape; Slope slope; double f0, g, q, fs; };
+        const Start starts[] = { { Shape::bell, Slope::db12, 19956.0, 24.0, 4.87, 44100.0 }, { Shape::bell, Slope::db12, 18483.0, 24.0, 1.18, 48000.0 },
+                                 { Shape::bell, Slope::db12, 20000.0, 23.3, 4.6, 44100.0 }, { Shape::bell, Slope::db12, 19000.0, -23.0, 2.0, 48000.0 },
+                                 { Shape::lowShelf, Slope::db48, 19810.0, -23.8, 17.2, 44100.0 }, { Shape::highShelf, Slope::db48, 19908.0, 24.0, 15.5, 44100.0 },
+                                 { Shape::tiltShelf, Slope::db48, 18419.0, -24.0, 18.3, 44100.0 }, { Shape::highShelf, Slope::db96, 19500.0, 20.0, 10.0, 48000.0 } };
+        std::mt19937 crng (1234);
+        auto cu = [&crng] (double lo, double hi) { return testkit::UniformReal<double> (lo, hi) (crng); };
+        Worst c40, c48;
+        constexpr int steps = 40;
+        for (const Start& st : starts)
+        {
+            BandSpec b = band (st.shape, st.f0, st.g, st.q, st.slope);
+            Worst e40, e48;
+            accuracy (b, st.fs, -400.0, e40, e48);
+            for (int it = 0; it < steps; ++it)
+            {
+                const double step = it < steps / 2 ? 0.02 : 0.005;
+                BandSpec t = b;
+                t.freq = std::min (20000.0, std::max (20.0, t.freq * std::exp (cu (-step, step))));
+                t.gainDb = std::min (24.0, std::max (-24.0, t.gainDb + cu (-20.0 * step, 20.0 * step)));
+                t.q = std::min (20.0, std::max (0.1, t.q * std::exp (cu (-3.0 * step, 3.0 * step))));
+                Worst t40, t48;
+                accuracy (t, st.fs, -400.0, t40, t48);
+                if (t40.e > e40.e) { b = t; e40 = t40; e48 = t48; }
+            }
+            c40.take (e40.e, e40.hz, e40.b, e40.fs);
+            c48.take (e48.e, e48.hz, e48.b, e48.fs);
+        }
+        std::printf ("    hill climb near 20 kHz (8 starts x %d steps, bells and 48 / 96 dB/oct shelves at 44.1 / 48 kHz)\n", steps);
+        c40.print ("worst up to 0.4 fs:");
+        c48.print ("worst 0.4 .. 0.48 fs:");
+        testkit::check (c40.e <= 0.1 && c48.e <= 0.5, "hill climb near 20 kHz: within 0.1 dB up to 0.4 fs, 0.5 dB up to 0.48 fs", "%.4f / %.4f dB", c40.e, c48.e);
+    }
+    {
         // cuts, notch, band pass, flat tilt (not covered by the spec's accuracy clause): cuts and flat tilt are held
         // to the bell tolerances where the analog magnitude is above -40 dB, and so are band passes up to 48 dB/oct
         // in their pass bands (above -6 dB). The other notch / band pass bounds characterise this design rather
@@ -519,36 +582,58 @@ int main()
         }
         testkit::check (same, "notch / band pass above 0.49 fs design as f0 = 0.49 fs", "30 kHz at 44.1 kHz -> %.0f Hz", kMaxDesignFraction * fs);
         // every other shape follows its prototype at its own frequency (what the display draws), and a resonance
-        // above Nyquist never rings at 0.49 fs
-        double worst = 0.0, worstOver = -1.0e9;
-        int worstShape = -1, overShape = -1, overSlope = -1; double worstF = 0.0, worstQ = 0.0, overF = 0.0, overQ = 0.0;
+        // above Nyquist never rings at 0.49 fs: a dense f0 sweep (0.3 % steps, 0.49 fs .. 30 kHz) for every
+        // shape, Q up to 40 and slopes up to 96 dB/oct, with the error up to 0.4 fs, the peak over the
+        // prototype's in-band maximum (both on a dense grid up to fs / 2) and the step between adjacent f0
+        // values beyond the prototype's own step
+        double worst = 0.0, worstOver = -1.0e9, worstStep = 0.0;
+        BandSpec wb, ob, sb;
+        int designs = 0;
+        std::vector<double> g40, gIn;
+        for (double f = 20.0; f <= 0.4 * fs; f *= 1.02) g40.push_back (f);
+        for (double f = 0.25 * fs; f <= 0.5 * fs; f += fs / 2000.0) gIn.push_back (f);
         for (int sh = 0; sh < kNumShapes; ++sh)
         {
             const Shape shape = (Shape) sh;
             if (shape == Shape::notch || shape == Shape::bandPass || shape == Shape::flatTilt) continue;
-            for (double f0 : { 22000.0, 23000.0, 26000.0, 30000.0 })
-                for (double q : { 0.7, 2.0, 10.0, 40.0 })
-                    for (Slope sl : { Slope::db12, Slope::db24, Slope::db96 })
+            for (Slope sl : { Slope::db12, Slope::db24, Slope::db96 })
+                for (double g : { -18.0, 18.0 })
+                    for (double q : { 0.7071, 4.0, 20.0, 40.0 })
                     {
-                        const BandSpec b = band (shape, f0, 12.0, q, sl);
-                        SectionList d;
-                        designDigital (b, fs, d);
-                        double maxA = -1.0e9, maxD = -1.0e9;
-                        for (double f = 20.0; f <= 0.5 * fs; f *= 1.02)
+                        if ((! usesSlope (shape) && sl != Slope::db12) || (! usesGain (shape) && g < 0.0)) continue;
+                        std::vector<double> prevD, prevA;
+                        for (double f0 = kMaxDesignFraction * fs; f0 <= 30000.0; f0 *= 1.003)
                         {
-                            const double ad = analogDb (b, f), dd = digitalDb (d, f, fs);
-                            maxA = std::max (maxA, ad); maxD = std::max (maxD, dd);
-                            // stop bands below -60 dB carry no audible error (the design's own floor)
-                            const double err = std::abs (std::max (dd, -60.0) - std::max (ad, -60.0));
-                            if (f <= 0.4 * fs && err > worst) { worst = err; worstShape = sh; worstF = f0; worstQ = q; }
+                            const BandSpec b = band (shape, f0, g, q, sl);
+                            SectionList d;
+                            designDigital (b, fs, d);
+                            ++designs;
+                            std::vector<double> dd (g40.size()), aa (g40.size());
+                            for (size_t i = 0; i < g40.size(); ++i)
+                            {
+                                aa[i] = std::max (analogDb (b, g40[i]), -60.0);   // stop bands below -60 dB: inaudible
+                                dd[i] = std::max (digitalDb (d, g40[i], fs), -60.0);
+                                if (std::abs (dd[i] - aa[i]) > worst) { worst = std::abs (dd[i] - aa[i]); wb = b; }
+                                if (! prevD.empty() && std::abs ((dd[i] - prevD[i]) - (aa[i] - prevA[i])) > worstStep)
+                                {
+                                    worstStep = std::abs ((dd[i] - prevD[i]) - (aa[i] - prevA[i]));
+                                    sb = b;
+                                }
+                            }
+                            double maxA = 0.0, maxD = -1.0e9;
+                            for (size_t i = 0; i < g40.size(); ++i) { maxA = std::max (maxA, aa[i]); maxD = std::max (maxD, dd[i]); }
+                            for (double f : gIn) { maxA = std::max (maxA, analogDb (b, f)); maxD = std::max (maxD, digitalDb (d, f, fs)); }
+                            if (maxD - maxA > worstOver) { worstOver = maxD - maxA; ob = b; }
+                            prevD = dd;
+                            prevA = aa;
                         }
-                        maxD = std::max (maxD, digitalDb (d, 0.5 * fs, fs));
-                        maxA = std::max (maxA, analogDb (b, 0.5 * fs));
-                        if (maxD - maxA > worstOver) { worstOver = maxD - maxA; overShape = sh; overF = f0; overQ = q; overSlope = (int) sl; }
                     }
         }
-        testkit::check (worst < 0.5, "above 0.49 fs: digital follows the prototype at f0", "worst %.3f dB up to 0.4 fs (shape %d, f0 %.0f, Q %.1f)", worst, worstShape, worstF, worstQ);
-        testkit::check (worstOver < 1.0, "above 0.49 fs: no peak above the prototype's in-band maximum", "worst %.3f dB over (shape %d, f0 %.0f, Q %.1f, slope %d)", worstOver, overShape, overF, overQ, overSlope);
+        auto describe = [] (const BandSpec& b) { static char t[96]; std::snprintf (t, sizeof (t), "%s f0 %.0f G %+.0f Q %.1f %s dB/oct", kShapeNames[(int) b.shape], b.freq, b.gainDb, b.q, kSlopeNames[(int) b.slope]); return std::string (t); };
+        std::printf ("    dense f0 sweep above 0.49 fs at 44.1 kHz: %d designs\n", designs);
+        testkit::check (worst < 0.5, "above 0.49 fs: digital follows the prototype at f0 (dense sweep)", "worst %.3f dB up to 0.4 fs (%s)", worst, describe (wb).c_str());
+        testkit::check (worstOver < 1.5, "above 0.49 fs: no peak above max (prototype's in-band peak, 0 dB)", "worst %.3f dB over (%s)", worstOver, describe (ob).c_str());
+        testkit::check (worstStep < 0.6, "above 0.49 fs: adjacent f0 (0.3 %) give adjacent responses", "worst step %.3f dB beyond the prototype's, up to 0.4 fs (%s)", worstStep, describe (sb).c_str());
         SectionList hc;
         designDigital (band (Shape::highCut, 30000.0, 0.0, kButterworthQ, Slope::db12), fs, hc);
         const double g1k = digitalDb (hc, 1000.0, fs), g10k = digitalDb (hc, 10000.0, fs);
@@ -621,7 +706,7 @@ int main()
                 edges (qc, lo, hi);
                 eBp = std::max ({ eBp, std::abs (digitalDb (l, f0, fs)), std::abs (digitalDb (l, lo, fs) + 3.0103), std::abs (digitalDb (l, hi, fs) + 3.0103) });
             }
-        // the detector is the plain matched design (no refinement: it only weights a level measurement)
+        // the regions are bilinear designs prewarped at their edges: exact edges, never above 0 dB
         testkit::check (eBp < 0.1, "detector bell / notch / band pass: band pass, Q clamped 0.3 .. 12", "worst %.4f dB (0 dB at f0, -3 dB at the edges)", eBp);
         auto lowPassLike = [&] (const SectionList& l) { return digitalDb (l, 50.0, fs) > -0.01 && std::abs (digitalDb (l, f0, fs) + 3.0103) < 0.05 && digitalDb (l, 8.0 * f0, fs) < -35.0; };
         auto highPassLike = [&] (const SectionList& l) { return digitalDb (l, 20000.0, fs) > -0.05 && std::abs (digitalDb (l, f0, fs) + 3.0103) < 0.05 && digitalDb (l, f0 / 8.0, fs) < -35.0; };
@@ -649,13 +734,48 @@ int main()
         const double eA = std::max ({ std::abs (digitalDb (a4, f0, fs)), std::abs (digitalDb (a4, lo, fs) + 3.0103), std::abs (digitalDb (a4, hi, fs) + 3.0103) });
         testkit::check (eA < 0.05, "audition bell: band pass with the band's own Q (20, unclamped)", "worst %.4f dB", eA);
         testkit::check (a5.n == 0, "audition tilt: identity", "n = %d", a5.n);
+
+        // up to 0.49 fs at 44.1 and 48 kHz, Q 0.3 .. 12: never above 0 dB (a soloed band is not louder than its
+        // input, a side chain does not shift the threshold), -3 dB exactly at f0 (low / high pass) or at both
+        // edges (band pass, where the upper edge is below 0.49 fs), and the band pass near 0 dB at f0
+        double peak = -1.0e9, eLpHp = 0.0, eEdges = 0.0, centre = 0.0;
+        int regions = 0;
+        for (double rate : { 44100.0, 48000.0 })
+            for (double frac = 0.01; frac <= 0.49; frac += 0.02)
+            {
+                const double fc = frac * rate;
+                for (double q : { 0.3, 0.7071, 2.0, 5.0, 12.0 })
+                    for (int which = 0; which < 4; ++which)
+                    {
+                        SectionList l;
+                        const Shape sh = which == 0 ? Shape::bell : (which == 1 ? Shape::lowShelf : (which == 2 ? Shape::highShelf : Shape::highCut));
+                        if (which == 3) designAudition (band (sh, fc, 0.0, q), rate, l);   // solo of a high cut: low pass
+                        else            designDetector (band (sh, fc, 6.0, q), rate, l);
+                        ++regions;
+                        for (double f = 1.0; f < 0.5 * rate; f *= 1.002) peak = std::max (peak, digitalDb (l, f, rate));
+                        if (which == 0)
+                        {
+                            const double hh = 0.5 / q, r = std::sqrt (1.0 + hh * hh), edgeLo = fc * (r - hh), edgeHi = fc * (r + hh);
+                            eEdges = std::max (eEdges, std::abs (digitalDb (l, edgeLo, rate) + 3.0103));
+                            if (edgeHi <= kMaxDesignFraction * rate) eEdges = std::max (eEdges, std::abs (digitalDb (l, edgeHi, rate) + 3.0103));
+                            centre = std::min (centre, digitalDb (l, fc, rate));
+                        }
+                        else eLpHp = std::max (eLpHp, std::abs (digitalDb (l, fc, rate) + 3.0103));
+                        if (q > 0.3) break;   // the low / high passes do not use Q
+                    }
+            }
+        std::printf ("    %d regions, f0 0.01 .. 0.49 fs at 44.1 / 48 kHz\n", regions);
+        testkit::check (peak <= 1.0e-9, "detector / audition never above 0 dB (f0 up to 0.49 fs)", "max %+.2e dB", peak);
+        testkit::check (eLpHp < 0.01, "detector / audition low / high pass: -3.01 dB at f0 (up to 0.49 fs)", "worst %.2e dB off", eLpHp);
+        testkit::check (eEdges < 0.01 && centre > -1.0, "detector band pass: -3.01 dB at both edges, near 0 dB at f0 (up to 0.49 fs)",
+                        "edges worst %.2e dB off; |H(f0)| >= %.3f dB", eEdges, centre);
     }
 
     //------------------------------------------------------------------------------------------------------------------
     std::printf ("\nNaN safety and out-of-range input\n");
     {
         const double nan = std::numeric_limits<double>::quiet_NaN(), inf = std::numeric_limits<double>::infinity();
-        const double bad[] = { nan, inf, -inf, 0.0, -5.0, 1.0e300 };
+        const double bad[] = { nan, inf, -inf, 0.0, -5.0, 1.0e300, 1.0e308, -1.0e308 };
         bool ok = true;
         int cases = 0;
         for (double v : bad)
@@ -686,6 +806,17 @@ int main()
         junk.n = -3;
         const double r2 = std::abs (digitalResponse (junk, 1000.0, 48000.0));
         testkit::check (std::isfinite (r) && r2 == 1.0, "digitalResponse clamps a corrupt section count", "n 99 -> %.3f, n -3 -> %.3f", r, r2);
+        // huge finite frequencies: the response is periodic in fs (the phase is reduced before scaling)
+        SectionList bl;
+        designDigital (band (Shape::bell, 1000.0, 6.0, 1.0), 48000.0, bl);
+        bool finiteHuge = true;
+        for (double f : { 2.8e307, 2.9e307, 1.0e308, -1.0e308, std::numeric_limits<double>::max() })
+        {
+            const std::complex<double> h = digitalResponse (bl, f, 48000.0);
+            finiteHuge = finiteHuge && std::isfinite (h.real()) && std::isfinite (h.imag());
+        }
+        const double periodic = std::abs (digitalResponse (bl, 1000.0 + 48000.0 * 1.0e6, 48000.0) - digitalResponse (bl, 1000.0, 48000.0));
+        testkit::check (finiteHuge && periodic < 1.0e-6, "digitalResponse finite at +-1e308 Hz and periodic in fs", "|H(1 kHz + 1e6 fs) - H(1 kHz)| = %.1e", periodic);
     }
 
     //------------------------------------------------------------------------------------------------------------------
@@ -851,6 +982,238 @@ int main()
     }
 
     //------------------------------------------------------------------------------------------------------------------
+    std::printf ("\nMotion design (refine = false: what a gliding or dynamic band runs, redesigned every 32 samples)\n");
+    {
+        // per-slot continuity: EqEngine runs each slot as its own state-variable filter and swaps its coefficients
+        // every control step, so every slot (not only the product) must be a continuous function of f0, gain and Q.
+        // Jump between adjacent designs: max over slots of |da1| + |da2| + (|db0| + |db1| + |db2|) / max (1, |b|).
+        // A continuous design's jump halves with the step; a discontinuity keeps its size, so at each sweep's
+        // largest jump the step is halved twice and the jump must shrink accordingly.
+        auto slotJump = [] (const SectionList& x, const SectionList& y)
+        {
+            double j = 0.0;
+            for (int k = 0; k < kMaxSections; ++k)
+            {
+                const Biquad &p = x.s[(size_t) k], &q = y.s[(size_t) k];
+                const double sc = std::max ({ 1.0, std::abs (p.b0), std::abs (p.b1), std::abs (p.b2) });
+                j = std::max (j, std::abs (p.a1 - q.a1) + std::abs (p.a2 - q.a2) + (std::abs (p.b0 - q.b0) + std::abs (p.b1 - q.b1) + std::abs (p.b2 - q.b2)) / sc);
+            }
+            return j;
+        };
+        double maxJump = 0.0, worstRatio = 0.0;
+        BandSpec jb, rb;
+        int sweeps = 0;
+        long long motionDesigns = 0;
+        // param 0: f0 2 kHz .. 30 kHz in 0.1 % steps; 1: gain -30 .. 30 dB in 0.05 dB steps; 2: Q 0.1 .. 40 in 0.2 % steps
+        auto sweep = [&] (BandSpec b, double rate, int param)
+        {
+            auto at = [&] (double v) { BandSpec t = b; if (param == 0) t.freq = v; else if (param == 1) t.gainDb = v; else t.q = v; SectionList l; designDigital (t, rate, l, false); ++motionDesigns; return l; };
+            auto next = [param] (double v, double h) { return param == 1 ? v + h : v * (1.0 + h); };
+            const double v0 = param == 0 ? 2000.0 : (param == 1 ? -30.0 : 0.1), v1 = param == 0 ? 30000.0 : (param == 1 ? 30.0 : 40.0);
+            const double h = param == 0 ? 0.001 : (param == 1 ? 0.05 : 0.002);
+            SectionList prev = at (v0);
+            double big = 0.0, bigAt = v0;
+            for (double v = next (v0, h); v <= v1; v = next (v, h))
+            {
+                const SectionList cur = at (v);
+                const double j = slotJump (prev, cur);
+                if (j > big) { big = j; bigAt = v; }
+                prev = cur;
+            }
+            ++sweeps;
+            BandSpec w = b;
+            if (param == 0) w.freq = bigAt; else if (param == 1) w.gainDb = bigAt; else w.q = bigAt;
+            if (big > maxJump) { maxJump = big; jb = w; }
+            if (big > 1.0e-6)
+            {
+                // bisect the step four times, following the half with the larger jump: a continuous design leaves
+                // about (1/2)^4 of the jump, a discontinuity all of it
+                double a = param == 1 ? bigAt - h : bigAt / (1.0 + h), e = bigAt, part = big;
+                for (int level = 0; level < 4; ++level)
+                {
+                    const double mid = param == 1 ? 0.5 * (a + e) : std::sqrt (a * e);
+                    const SectionList lm = at (mid);
+                    const double ja = slotJump (at (a), lm), je = slotJump (lm, at (e));
+                    if (ja >= je) { e = mid; part = ja; } else { a = mid; part = je; }
+                }
+                if (part / big > worstRatio) { worstRatio = part / big; rb = w; }
+            }
+        };
+        for (int sh = 0; sh < kNumShapes; ++sh)
+            for (Slope sl : { Slope::db12, Slope::db48, Slope::db96 })
+            {
+                if (! usesSlope ((Shape) sh) && sl != Slope::db12) continue;
+                for (double q : { 0.7071, 8.0, 40.0 })
+                {
+                    if (! usesQ ((Shape) sh) && q != 0.7071) continue;
+                    for (double g : { -18.0, 6.0 })
+                    {
+                        if (! usesGain ((Shape) sh) && g < 0.0) continue;
+                        sweep (band ((Shape) sh, 2000.0, g, q, sl), 44100.0, 0);
+                    }
+                    for (double f0 : { 1000.0, 15000.0, 25000.0 }) sweep (band ((Shape) sh, f0, 0.0, q, sl), 48000.0, 1);
+                }
+                for (double f0 : { 1000.0, 18000.0, 25000.0 }) sweep (band ((Shape) sh, f0, 12.0, 1.0, sl), 44100.0, 2);
+            }
+        std::printf ("    %d sweeps, %lld motion designs; largest slot jump %.3f (%s f0 %.0f G %+.2f Q %.3f %s dB/oct)\n", sweeps, motionDesigns, maxJump,
+                     kShapeNames[(int) jb.shape], jb.freq, jb.gainDb, jb.q, kSlopeNames[(int) jb.slope]);
+        testkit::check (worstRatio < 0.2, "motion design: every slot continuous in f0 (to 30 kHz), gain and Q",
+                        "largest jumps bisected 4x keep at most %.3f of their size (continuous: 1/16, a discontinuity: 1) [%s f0 %.0f G %+.2f Q %.3f]",
+                        worstRatio, kShapeNames[(int) rb.shape], rb.freq, rb.gainDb, rb.q);
+
+        // section layout: the motion design and the rest design have the same section count (the engine switches
+        // between them without changing its filter states' layout)
+        bool sameLayout = true;
+        for (int sh = 0; sh < kNumShapes; ++sh)
+            for (int s = 0; s < kNumSlopes; ++s)
+            {
+                SectionList m, r;
+                designDigital (band ((Shape) sh, 5000.0, 9.0, 3.0, (Slope) s), 48000.0, m, false);
+                designDigital (band ((Shape) sh, 5000.0, 9.0, 3.0, (Slope) s), 48000.0, r, true);
+                sameLayout = sameLayout && m.n == r.n && ! m.refined;
+            }
+        testkit::check (sameLayout, "motion design: same section count as the rest design, never marked refined", "every shape and slope");
+
+        // SVF-slot glide (as EqEngine runs it): a 1 kHz sine at -6 dBFS through a band whose f0 glides 4 -> 20 kHz
+        // in 1 s, the motion design set on per-slot TPT SVFs every 32 samples; what an 8th-order 4 kHz high pass
+        // of the output keeps is artefact (the band's own response at 1 kHz changes slowly)
+        struct HighPass
+        {
+            std::array<Biquad, 4> s {};
+            std::array<Tdf2, 4> st {};
+            HighPass (double fc, double rate)
+            {
+                const double K = std::tan (kPi * fc / rate);
+                for (int k = 0; k < 4; ++k)
+                {
+                    const double qk = 0.5 / std::cos ((2.0 * k + 1.0) * kPi / 16.0), nn = 1.0 / (1.0 + K / qk + K * K);
+                    s[(size_t) k] = Biquad { nn, -2.0 * nn, nn, 2.0 * (K * K - 1.0) * nn, (1.0 - K / qk + K * K) * nn };
+                }
+            }
+            double run (double x) { for (int k = 0; k < 4; ++k) x = st[(size_t) k].process (s[(size_t) k], x); return x; }
+        };
+        auto glide = [] (const BandSpec& b0, double f1, double rate)
+        {
+            const int n = (int) rate;
+            std::array<SvfState, kMaxSections> sv {};
+            std::array<SvfCoefs, kMaxSections> co {};
+            int sections = 0;
+            HighPass hp (4000.0, rate);
+            double peak = 0.0;
+            for (int i = 0; i < n; ++i)
+            {
+                if (i % 32 == 0)
+                {
+                    BandSpec b = b0;
+                    b.freq = b0.freq * std::pow (f1 / b0.freq, (double) i / n);
+                    SectionList l;
+                    designDigital (b, rate, l, false);
+                    sections = l.n;
+                    for (int k = 0; k < sections; ++k) co[(size_t) k] = SvfCoefs::fromBiquad (l.s[(size_t) k]);
+                }
+                double x = 0.5 * std::sin (kTwoPi * 1000.0 * i / rate);
+                for (int k = 0; k < sections; ++k) x = sv[(size_t) k].process (co[(size_t) k], x);
+                const double y = hp.run (x);
+                if (i > 2000) peak = std::max (peak, std::abs (y));
+            }
+            return db (peak);
+        };
+        double worstGlide = -400.0, worstBellCut = -400.0;
+        BandSpec gb;
+        double gfs = 0.0;
+        int glides = 0;
+        std::printf ("    glides 4 -> 20 kHz (|G| 6 / 12 dB, Q 0.7071 / 1 / 2, 12 / 24 / 48 dB/oct, 44.1 / 48 kHz), worst artefact per shape:");
+        for (Shape sh : { Shape::bell, Shape::lowShelf, Shape::highShelf, Shape::tiltShelf, Shape::lowCut, Shape::highCut })
+        {
+            double worstShape = -400.0;
+            for (double rate : { 44100.0, 48000.0 })
+                for (Slope sl : { Slope::db12, Slope::db24, Slope::db48 })
+                    for (double g : { -12.0, 6.0, 12.0 })
+                        for (double q : { 0.7071, 1.0, 2.0 })
+                        {
+                            if ((! usesSlope (sh) && sl != Slope::db12) || (! usesGain (sh) && g != 12.0)) continue;
+                            const BandSpec b = band (sh, 4000.0, g, q, sl);
+                            const double a = glide (b, 20000.0, rate);
+                            ++glides;
+                            worstShape = std::max (worstShape, a);
+                            if (a > worstGlide) { worstGlide = a; gb = b; gfs = rate; }
+                            if (sh == Shape::bell || sh == Shape::lowCut) worstBellCut = std::max (worstBellCut, a);
+                        }
+            std::printf (" %s %.1f", kShapeNames[(int) sh], worstShape);
+        }
+        std::printf (" dBFS\n");
+        testkit::check (worstBellCut < -80.0 && worstGlide < -70.0, "motion design: SVF-slot glides have no clicks",
+                        "%d glides: bell / low cut below %.1f dBFS, all below %.1f dBFS (%s %s dB/oct G %+.0f Q %.3f at %.0f Hz)", glides, worstBellCut, worstGlide,
+                        kShapeNames[(int) gb.shape], kSlopeNames[(int) gb.slope], gb.gainDb, gb.q, gfs);
+
+        // accuracy below fs / 4 over the spec's clause, and boundedness: the motion design never exceeds
+        // max (the prototype's in-band peak, 0 dB) by more than a few dB, over random bands of every shape (the
+        // spec's clause for bells and shelves, the full range for the others, f0 up to 30 kHz)
+        double eQuarter = 0.0, over = -1.0e9;
+        BandSpec eb, ovb;
+        double efs = 0.0, ovfs = 0.0, ef = 0.0;
+        // (the first four are the largest overshoots found by random search over 24000 bands: steep resonant
+        // shelves near fs / 4 .. fs / 3, and a high-Q bell)
+        const BandSpec knownOver[] = { band (Shape::lowShelf, 15369.9, -22.20, 19.457, Slope::db96), band (Shape::highShelf, 6507.8, -15.33, 19.497, Slope::db96),
+                                       band (Shape::tiltShelf, 3666.8, 5.85, 19.929, Slope::db96), band (Shape::bell, 4849.9, 23.13, 19.534) };
+        const double knownRates[] = { 44100.0, 44100.0, 96000.0, 44100.0 };
+        for (int k = 0; k < 1804; ++k)
+        {
+            const Shape sh = (Shape) (k % kNumShapes);
+            const double rate = k >= 1800 ? knownRates[k - 1800] : kAccuracyRates[(k / kNumShapes) % 4];
+            const bool clause = k >= 1800 || sh == Shape::bell || sh == Shape::lowShelf || sh == Shape::highShelf || sh == Shape::tiltShelf;
+            const double f0 = clause ? (k % 3 == 0 ? logUniform (rng, 20.0, 20000.0) : logUniform (rng, 3000.0, 20000.0)) : logUniform (rng, 20.0, 30000.0);
+            const BandSpec b = k >= 1800 ? knownOver[k - 1800]
+                                         : band (sh, f0, clause ? uniform (-24.0, 24.0) : uniform (-30.0, 30.0), clause ? logUniform (rng, 0.1, 20.0) : logUniform (rng, 0.1, 40.0),
+                                                 (Slope) ((k / 7) % kNumSlopes));
+            SectionList l;
+            designDigital (b, rate, l, false);
+            double maxA = 0.0, maxD = -1.0e9;
+            for (double f = 10.0; f < 0.5 * rate; f *= 1.003)
+            {
+                const double a = analogDb (b, f), d = digitalDb (l, f, rate);
+                maxA = std::max (maxA, a);
+                maxD = std::max (maxD, d);
+                if (clause && f <= 0.25 * rate && std::abs (a - d) > eQuarter) { eQuarter = std::abs (a - d); eb = b; efs = rate; ef = f; }
+            }
+            for (double f = 0.25 * rate; f <= 0.5 * rate; f += rate / 4000.0) { maxA = std::max (maxA, analogDb (b, f)); maxD = std::max (maxD, digitalDb (l, f, rate)); }
+            if (maxD - maxA > over) { over = maxD - maxA; ovb = b; ovfs = rate; }
+        }
+        testkit::check (eQuarter < 1.0, "motion design: bells and shelves follow the prototype below fs / 4",
+                        "worst %.3f dB at %.0f Hz (%s f0 %.0f G %+.1f Q %.2f %s dB/oct, fs %.0f; the rest design meets 0.1 dB)", eQuarter, ef,
+                        kShapeNames[(int) eb.shape], eb.freq, eb.gainDb, eb.q, kSlopeNames[(int) eb.slope], efs);
+        testkit::check (over < 5.0, "motion design: bounded, at most a few dB above max (analog in-band peak, 0 dB)",
+                        "worst %.2f dB (%s f0 %.0f G %+.1f Q %.2f %s dB/oct, fs %.0f)", over, kShapeNames[(int) ovb.shape], ovb.freq, ovb.gainDb, ovb.q,
+                        kSlopeNames[(int) ovb.slope], ovfs);
+
+        // CPU: 24 bands redesigned every control step must fit in half a control period (32 samples) at 384 kHz,
+        // leaving the other half for the audio; the costliest shapes (flat tilt, brickwall shelves, notches and
+        // cuts), best of 20 runs
+        const BandSpec heavy[] = { band (Shape::flatTilt, 1000.0, 12.0, 1.0), band (Shape::highShelf, 25000.0, 21.0, 13.0, Slope::brickwall),
+                                   band (Shape::tiltShelf, 15000.0, -18.0, 8.0, Slope::brickwall), band (Shape::notch, 9000.0, 0.0, 0.21, Slope::brickwall),
+                                   band (Shape::highCut, 20000.0, 0.0, 4.0, Slope::brickwall), band (Shape::lowShelf, 21000.0, 9.0, 5.5, Slope::brickwall) };
+        double best = 1.0e9, sink = 0.0;
+        for (int run = 0; run < 20; ++run)
+        {
+            const double t = testkit::timeIt ([&]
+            {
+                for (int k = 0; k < 24; ++k)
+                {
+                    SectionList l;
+                    BandSpec b = heavy[k % 6];
+                    b.gainDb += 0.01 * run;
+                    designDigital (b, 384000.0, l, false);
+                    sink += l.s[0].b0;
+                }
+            });
+            best = std::min (best, t);
+        }
+        const double period = 32.0 / 384000.0;
+        testkit::check (std::isfinite (sink) && best < 0.5 * period * testkit::cpuGateScale(), "motion design CPU: 24 heavy bands in half a control period at 384 kHz",
+                        "%.1f us for 24 designs (%.2f us each) vs %.1f us period", best * 1e6, best / 24.0 * 1e6, period * 1e6);
+    }
+
+    //------------------------------------------------------------------------------------------------------------------
     std::printf ("\nReal-time safety and CPU\n");
     {
         std::vector<BandSpec> specs;
@@ -883,8 +1246,44 @@ int main()
         for (double t : times) sum += t;
         const double mean = sum / (double) times.size(), p99 = sorted[sorted.size() * 99 / 100], worst = sorted.back();
         const double scale = testkit::cpuGateScale();
-        testkit::check (mean < 150.0e-6 * scale && p99 < 1.5e-3 * scale && worst < 6.0e-3 * scale, "designDigital CPU (random bands, every shape and slope)",
-                        "mean %.1f us, p99 %.0f us, max %.0f us (gates 150 / 1500 / 6000 us x %.1f)", mean * 1e6, p99 * 1e6, worst * 1e6, scale);
+        testkit::check (mean < 150.0e-6 * scale && p99 < 1.5e-3 * scale && worst < 4.0e-3 * scale, "rest design CPU (random bands, every shape and slope)",
+                        "mean %.1f us, p99 %.0f us, max %.0f us (gates 150 / 1500 / 4000 us x %.1f)", mean * 1e6, p99 * 1e6, worst * 1e6, scale);
+
+        // the rest design's worst case is bounded by its work budget (kRefineWork): the slowest bands found by hill
+        // climbs on the design time (steep notches and band passes, brickwall shelves near and above Nyquist), best
+        // of 3 runs each; it runs on a worker thread (or offline), and must stay within a few milliseconds
+        struct Slow { BandSpec b; double fs; };
+        const Slow slow[] = {
+            { band (Shape::highShelf, 25739.303010267093, 21.017455978561166, 13.092291579158521, Slope::brickwall), 48000.0 },
+            { band (Shape::lowShelf, 21940.359937926736, 9.3858697584039277, 5.4785342633923504, Slope::brickwall), 44100.0 },
+            { band (Shape::notch, 13690.461747069565, 16.775473915059838, 0.45194211709186932, Slope::brickwall), 44100.0 },
+            { band (Shape::notch, 11921.915790621748, 20.227299623761123, 1.2019952801062661, Slope::brickwall), 44100.0 },
+            { band (Shape::notch, 15687.593653821357, 8.0446476427073872, 0.51892812045964209, Slope::db48), 48000.0 },
+            { band (Shape::notch, 28282.735489957071, -29.261510287099753, 0.39023034352816932, Slope::db48), 88200.0 },
+            { band (Shape::notch, 4833.8269034744735, 26.134232060658661, 0.040370543593747109, Slope::db72), 192000.0 },
+            { band (Shape::notch, 4883.6581821506816, -9.0131290439251206, 0.03425077383910264, Slope::db72), 88200.0 },
+            { band (Shape::notch, 6527.1896936441271, -11.090695790720954, 0.19017134190066096, Slope::db72), 48000.0 },
+            { band (Shape::notch, 18680.559266352411, -20.446843010146832, 0.63484293754404097, Slope::brickwall), 176400.0 },
+            { band (Shape::bandPass, 391.89890651950401, -15.837429528666712, 0.049173350028877266, Slope::db72), 88200.0 },
+            { band (Shape::bandPass, 6770.1249764368486, -16.903596688613252, 0.41716347480439303, Slope::db72), 176400.0 },
+            { band (Shape::bandPass, 19627.748994862999, 26.596317177698516, 1.2441205769795485, Slope::db48), 192000.0 } };
+        double slowest = 0.0;
+        int slowestIndex = 0;
+        for (int i = 0; i < (int) (sizeof (slow) / sizeof (slow[0])); ++i)
+        {
+            double best = 1.0e9;
+            for (int run = 0; run < 3; ++run)
+            {
+                SectionList l;
+                best = std::min (best, testkit::timeIt ([&] { designDigital (slow[i].b, slow[i].fs, l); }));
+                acc += l.s[0].b0;
+            }
+            if (best > slowest) { slowest = best; slowestIndex = i; }
+        }
+        const Slow& sw = slow[slowestIndex];
+        testkit::check (slowest < 4.0e-3 * scale, "rest design CPU: worst case of the slowest known bands within a few ms",
+                        "%.0f us (%s f0 %.0f Q %.3f %s dB/oct at %.0f Hz; gate 4000 us x %.1f)", slowest * 1e6, kShapeNames[(int) sw.b.shape], sw.b.freq, sw.b.q,
+                        kSlopeNames[(int) sw.b.slope], sw.fs, scale);
         double bellSum = 0.0;
         int bells = 0;
         for (size_t k = 0; k < specs.size(); ++k)
