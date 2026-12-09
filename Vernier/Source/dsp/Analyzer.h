@@ -45,13 +45,13 @@
 //     deterministic plus stochastic model (Serra and Smith, SMS, 1990): a tone is a local maximum of the 3-bin mean
 //     (or of the bin power with a 2x dip towards its louder neighbour: a weaker tone 3 bins from a stronger one) that
 //     stands above its surroundings, the quietest of four one-sided means: the bins 3 .. 8 away on either side
-//     and the bins 9 .. 20 away on either side (a tone's 3-bin readings stay within +-2 bins; one quiet side keeps a
-//     neighbouring tone from hiding it, and a quiet far ring the symmetric sidebands of a tremolo or vibrato), by
-//     9.5 .. 15.5 dB on a short average of the power (3 frames) or by 17.5 .. 23.5 dB
-//     in the current frame (a moving tone); the weight w fades in over each range (smoothstep), the larger one
-//     counts, and it covers the peak bin and 2 bins on each side (the tone's reading: flat over +-1 bin from the
-//     tone, tapering to 0 at +-2, and the peak bin is within half a bin of the tone). The local-maximum
-//     rule keeps a strong tone's own sidelobes (monotonic beyond the main lobe) from counting as tones. On
+//     and the bins 9 .. 20 away on either side (a tone's own 3-bin reading reaches 2.5 bins at most, -17 dB there;
+//     one quiet side keeps a neighbouring tone from hiding it, and a quiet far ring the symmetric sidebands of a
+//     tremolo or vibrato), by 9.5 .. 15.5 dB on a short average of the power (3 frames) or by 17.5 .. 23.5 dB in the
+//     current frame (a moving tone); the weight w fades in over each range (smoothstep), the larger one counts, and
+//     it covers the peak bin and 2 bins on each side (the tone's reading: -0.8 dB 1 bin from the tone, -7.8 dB 2 bins
+//     away, and the peak bin is within half a bin of the tone). The maximum rules keep a strong tone's own sidelobes
+//     (monotonic beyond the main lobe) from counting as tones. On
 //     Hann-windowed noise (neighbouring bins correlate by -2/3, so tails are heavy) a bin passes 9.5 dB on the short
 //     average with p = 7e-6 per bin and frame and 11.5 dB with p < 1e-7, and 17.5 dB in one frame with p = 5e-6
 //     (measured over 8.6e7 bin-frames at orders 13 and 15), so noise keeps its band mean even where a display point
@@ -85,9 +85,8 @@
 // Ba, "Adam", ICLR 2015); the finder waits for 0.5 s of frames full of audio in each. The baseline is a running
 // median over +-1 octave (a 2-octave smoothing that ignores the narrow peaks it is meant to measure; a wide bell
 // lifts it by part of its own skirt, so a +12 dB bell reads 9 .. 10 dB of prominence at Q 4, 10 .. 12 dB at Q 10).
-// Peaks
-// are local maxima of the prominence (level - baseline) whose half-prominence points lie within an octave on both
-// sides; their Q is sqrt(f_lo f_hi) / (f_hi - f_lo): for VERNIER's bell (u^2 + u A/Q + 1) / (u^2 + u / (A Q) + 1)
+// Peaks are local maxima of the prominence (level - baseline) whose half-prominence points lie within an octave on
+// both sides; their Q is sqrt(f_lo f_hi) / (f_hi - f_lo): for VERNIER's bell (u^2 + u A/Q + 1) / (u^2 + u / (A Q) + 1)
 // the half-gain points in dB satisfy |1/w - w| = 1/Q for any gain, so a bell with that Q covers the peak. Peaks
 // closer than 1/6 octave keep the more prominent one.
 

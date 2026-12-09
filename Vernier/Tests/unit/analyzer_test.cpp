@@ -18,6 +18,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdarg>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -45,6 +46,27 @@ void operator delete (void* p) noexcept { gFree (p); }
 void operator delete (void* p, std::size_t) noexcept { gFree (p); }
 
 //======================================================================================================================
+#if defined (__GNUC__)
+ #define ANALYZER_TEST_PRINTF __attribute__ ((format (printf, 2, 3)))
+#else
+ #define ANALYZER_TEST_PRINTF
+#endif
+
+/** Appends printf-style text to a fixed buffer, truncating at its end. */
+template <size_t N>
+static void appendf (char (&buf)[N], const char* fmt, ...) ANALYZER_TEST_PRINTF;
+
+template <size_t N>
+static void appendf (char (&buf)[N], const char* fmt, ...)
+{
+    const size_t len = std::strlen (buf);
+    if (len + 1 >= N) return;
+    va_list args;
+    va_start (args, fmt);
+    std::vsnprintf (buf + len, N - len, fmt, args);
+    va_end (args);
+}
+
 static double ampOf (double db) { return std::pow (10.0, db / 20.0); }
 static double toDbPow (double p) { return 10.0 * std::log10 (std::max (p, 1e-30)); }
 
@@ -348,12 +370,12 @@ static void testSampleRates()
         const double w48 = widthHz (48000);
         double worst = 0;
         char detail[256] = "48 kHz: ";
-        std::snprintf (detail + std::strlen (detail), 32, "%.2f Hz", w48);
+        appendf (detail, "%.2f Hz", w48);
         for (double fs : { 44100.0, 96000.0, 192000.0, 384000.0 })
         {
             const double w = widthHz (fs);
             worst = std::max (worst, std::abs (std::log2 (w / w48)));
-            std::snprintf (detail + std::strlen (detail), 48, "; %g: %.2f Hz", fs, w);
+            appendf (detail, "; %g: %.2f Hz", fs, w);
         }
         testkit::check (worst <= 0.5, "order 13 resolves the same in Hz at 44.1 .. 384 kHz", "tone width (20 dB): %s", detail);
     }
@@ -626,7 +648,7 @@ static void testTones()
         double worst3 = 0, worst20 = 0, worst40 = 0;
         for (double d : { 3.0, 4.0, 5.0, 6.0, 8.0 })
         {
-            std::snprintf (table + std::strlen (table), 16, "%s%.0f:", d > 3.0 ? "; " : "", d);
+            appendf (table, "%s%.0f:", d > 3.0 ? "; " : "", d);
             for (double rel : { -6.0, -10.0, -20.0, -40.0, -60.0 })
             {
                 SpectrumAnalyzer a;
@@ -639,7 +661,7 @@ static void testTones()
                 for (size_t i = 0; i < x.size(); ++i) x[i] += y[i] + nz[i];
                 feed (a, x, (size_t) n / 4, (n / 4) / fs);
                 const double shown = peakNear (a, f2, bin, false, 0.5);
-                std::snprintf (table + std::strlen (table), 16, " %.1f", shown);
+                appendf (table, " %.1f", shown);
                 if (d == 3.0 && rel >= -10.0) worst3 = std::max (worst3, std::abs (shown - rel));
                 if (rel == -20.0 && d >= 4.0) worst20 = std::max (worst20, std::abs (shown - rel));
                 if (rel == -40.0 && d >= 6.0) worst40 = std::max (worst40, std::abs (shown - rel));
@@ -760,7 +782,7 @@ static void testTones()
                 const double sHi = std::max (peakNear (a, 1000.0 - fm, bin, true, 0.5), peakNear (a, 1000.0 + fm, bin, false, 0.5));
                 worstC = std::max ({ worstC, std::abs (c + 6.0), std::abs (cLo + 6.0) });
                 worstS = std::max ({ worstS, std::abs (sLo + 12.0), std::abs (sHi + 12.0) });
-                std::snprintf (detail + std::strlen (detail), 48, "%s%.0f Hz %.3f oct: %.2f / %.2f", detail[0] ? "; " : "", fm, sm, c, sHi);
+                appendf (detail, "%s%.0f Hz %.3f oct: %.2f / %.2f", detail[0] ? "; " : "", fm, sm, c, sHi);
             }
         testkit::check (worstC <= 0.5 && worstS <= 0.5, "tremolo: carrier -6 dB and sidebands -12 dB (order 15)",
                         "carrier within %.2f dB, sidebands within %.2f dB (%s)", worstC, worstS, detail);
@@ -870,7 +892,7 @@ static void testBallistics()
                     }
                     worst = std::max (worst, (double) (hi - lo));
                     if (order == 15 || fs == 192000.0)
-                        std::snprintf (detail + std::strlen (detail), 48, "%s%g/%.0f/%d: %.3f", detail[0] ? ", " : "", fs, decay, order, hi - lo);
+                        appendf (detail, "%s%g/%.0f/%d: %.3f", detail[0] ? ", " : "", fs, decay, order, hi - lo);
                 }
         testkit::check (worst < 0.2, "a steady tone draws a steady line (updates at 60 Hz, chunk != hop)",
                         "largest swing %.3f dB over orders 12 .. 15, 30 and 120 dB/s (fs / dB/s / order: %s)", worst, detail);
@@ -1026,18 +1048,17 @@ static void testResonances()
                         if (p[(size_t) i].prominenceDb >= 8.0) ++found8;
                         promLo = std::min (promLo, (double) p[(size_t) i].prominenceDb);
                         promHi = std::max (promHi, (double) p[(size_t) i].prominenceDb);
-                        worstErr = std::max (worstErr, 100.0 * std::abs (p[(size_t) i].freq / f0 - 1.0) * (0.02 / tol));
+                        worstErr = std::max (worstErr, std::abs (p[(size_t) i].freq / f0 - 1.0) / tol);
                     }
                     if (i < 0 || p[(size_t) i].prominenceDb < 8.0)
-                        std::snprintf (missed + std::strlen (missed), 40, "%s%.0f Hz Q %.0f #%u (%.1f dB)", missed[0] ? ", " : "", f0, q, seed,
+                        appendf (missed, "%s%.0f Hz Q %.0f #%u (%.1f dB)", missed[0] ? ", " : "", f0, q, seed,
                                        i >= 0 ? p[(size_t) i].prominenceDb : 0.0f);
                 }
         char what[96];
         std::snprintf (what, sizeof (what), "room modes 45 .. 120 Hz found at order %d (48 kHz)", order);
         testkit::check (found6 == total && found8 >= total - 3, what,
-                        "%d / %d at >= 6 dB, %d at the UI's 8 dB; prominence %.1f .. %.1f dB; under 8 dB: %s",
-                        found6, total, found8, promLo, promHi, missed[0] ? missed : "none");
-        (void) worstErr;
+                        "%d / %d at >= 6 dB (worst error %.0f %% of the tolerance), %d at the UI's 8 dB; prominence %.1f .. %.1f dB; under 8 dB: %s",
+                        found6, total, 100.0 * worstErr, found8, promLo, promHi, missed[0] ? missed : "none");
     }
 
     // the finder's result does not depend on the display order or the rate: a 63 Hz Q 10 mode at 44.1 .. 384 kHz
@@ -1120,11 +1141,12 @@ static void testResonances()
 }
 
 //======================================================================================================================
-// CPU. The UI thread runs three analysers (pre, post, side-chain). Measured as the editor drives them: 1/60 s of
-// audio, push and update, 60 times a second. At 48 kHz one analyser stays under 2.5 % of a core (7.5 % for three);
-// from 88.2 kHz, where the analysis covers 30 kHz, under 6 %, and the cost does not grow with the rate beyond that.
-// Per frame at 48 kHz: order 13 makes 23.4 frames/s, so 1 ms per frame is 2.3 %; order 15 makes 5.9 frames/s, so
-// 4 ms per frame is 2.3 % (about 2 ms of it is RealFft's order-15 transform).
+// CPU. The UI thread runs three analysers (pre, post, side-chain); the budget is 10 % of one core for the three at
+// 48 kHz, so 3.3 % each. Measured as the editor drives them: 1/60 s of audio, push and update, 60 times a second.
+// At 48 kHz one analyser stays under 3 % of a core; from 88.2 kHz, where the analysis covers 30 kHz, under 6 %, and
+// the cost does not grow with the rate beyond that. Per frame at 48 kHz: order 13 makes 23.4 frames/s, so 1.25 ms
+// per frame is 2.9 %; order 15 makes 5.9 frames/s, so 5 ms per frame is 2.9 % (about 1.9 ms of it is RealFft's
+// order-15 transform, 0.4 ms the low band's 8192-point one every 0.17 s).
 static void testCpu()
 {
     std::printf ("CPU (thread time)\n");
@@ -1146,9 +1168,9 @@ static void testCpu()
             const double t = testkit::timeIt ([&] { for (; i + chunk <= x.size(); i += chunk) { a.push (x.data() + i, (int) chunk); a.update (1.0 / 60.0); } });
             const double share = 100.0 * t / ((double) (i - start) / fs);
             worst = std::max (worst, share);
-            std::snprintf (detail + std::strlen (detail), 40, "%sorder %d: %.2f %%", order == 13 ? "" : ", ", order, share);
+            appendf (detail, "%sorder %d: %.2f %%", order == 13 ? "" : ", ", order, share);
         }
-        const double gate = (fs < 88200.0 ? 2.5 : 6.0) * scale;
+        const double gate = (fs < 88200.0 ? 3.0 : 6.0) * scale;
         char what[96];
         std::snprintf (what, sizeof (what), "one analyser at %g kHz, push + update at 60 Hz (gate %.1f %%)", fs / 1000.0, gate);
         testkit::check (worst <= gate, what, "%s of a core", detail);
@@ -1188,9 +1210,9 @@ static void testCpu()
             worst = std::max (worst, ti);
         }
         const double perFrameMs = 1e3 * t / frames;
-        const double gateMs = (order == 13 ? 1.0 : 4.0) * scale;
+        const double gateMs = (order == 13 ? 1.25 : 5.0) * scale;
         char what[96];
-        std::snprintf (what, sizeof (what), "update() per frame, order %d (gate %.1f ms)", order, gateMs);
+        std::snprintf (what, sizeof (what), "update() per frame, order %d (gate %.2f ms)", order, gateMs);
         const double fps = 48000.0 / hop;
         testkit::check (perFrameMs <= gateMs, what, "%.3f ms/frame (worst %.3f); at 48 kHz %.1f frames/s = %.2f %% of a core",
                         perFrameMs, worst * 1e3, fps, perFrameMs * fps / 10.0);

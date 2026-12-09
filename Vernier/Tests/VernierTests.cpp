@@ -50,13 +50,6 @@ double threadSeconds()
    #endif
 }
 
-void pump (double seconds)
-{
-    const auto end = juce::Time::getMillisecondCounterHiRes() + seconds * 1000.0;
-    while (juce::Time::getMillisecondCounterHiRes() < end)
-        juce::MessageManager::getInstance()->runDispatchLoopUntil (10);
-}
-
 using Vec = std::vector<float>;
 
 /** A processor driven like a host (stereo in / out, no side-chain unless asked). */

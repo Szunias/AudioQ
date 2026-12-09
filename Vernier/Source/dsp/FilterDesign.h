@@ -146,7 +146,7 @@ struct ASection
     double fm = 1000.0;   // matching frequency, Hz
     int orient = 0;       // digital realisation: 0 chooses (see matchSecondOrder), +1 poles from d, -1 poles from n
 
-    int order() const noexcept { return d2 != 0.0 || n2 != 0.0 ? 2 : (d1 != 0.0 || n1 != 0.0 ? 1 : 0); }
+    int order() const noexcept { return ! same (d2, 0.0) || ! same (n2, 0.0) ? 2 : (! same (d1, 0.0) || ! same (n1, 0.0) ? 1 : 0); }
 
     cd at (double hz) const noexcept
     {
@@ -423,7 +423,7 @@ inline DPoles impulseInvariantPoles (double d0, double d1, double d2, double f, 
 {
     DPoles p;
     const double k = kTwoPi * f / fs;   // s T = k u
-    if (d2 != 0.0)
+    if (! same (d2, 0.0))
     {
         p.order = 2;
         const double disc = d1 * d1 - 4.0 * d0 * d2;
@@ -459,7 +459,7 @@ inline DPoles impulseInvariantPoles (double d0, double d1, double d2, double f, 
             p.a2 = p.z1 * p.z2;
         }
     }
-    else if (d1 != 0.0)
+    else if (! same (d1, 0.0))
     {
         p.order = 1;
         const double u1 = -d0 / d1;
@@ -584,7 +584,7 @@ inline Biquad matchDirect (const ASection& a, double fs, double wMax) noexcept
     const double wm = matchW (a.fm, fs, wMax);
     const double h0 = a.mag (0.0), hN = a.mag (0.5 * fs), hm = a.mag (fs * wm / kTwoPi);
 
-    if (a.n0 == 0.0 && a.n1 == 0.0)
+    if (same (a.n0, 0.0) && same (a.n1, 0.0))
     {
         // high pass (double zero at s = 0): keep the double zero at z = 1, so the stop band falls at exactly
         // 12 dB/oct down to DC; the remaining gain matches the third point (the corner).
@@ -593,7 +593,7 @@ inline Biquad matchDirect (const ASection& a, double fs, double wMax) noexcept
         Biquad q; q.b0 = g; q.b1 = -2.0 * g; q.b2 = g; q.a1 = p.a1; q.a2 = p.a2;
         return q;
     }
-    if (a.n1 == 0.0 && a.n0 > 0.0 && a.n2 > 0.0)
+    if (same (a.n1, 0.0) && a.n0 > 0.0 && a.n2 > 0.0)
     {
         // notch (zeros on the jw axis): zeros exactly on the unit circle at the analog zero frequency, the gain
         // matches DC.
@@ -632,7 +632,7 @@ inline Biquad matchSecondOrder (const ASection& a, double fs, bool& inverted) no
 {
     const double wMax = 0.995 * kPi;
     inverted = false;
-    if (a.n0 == a.d0 && a.n1 == a.d1 && a.n2 == a.d2)
+    if (same (a.n0, a.d0) && same (a.n1, a.d1) && same (a.n2, a.d2))
     {
         // (with the same pole map as the oriented design it is the limit of, soft cap included)
         const DPoles p = impulseInvariantPoles (a.d0, a.d1, a.d2, a.f, fs, a.orient != 0);
@@ -1139,9 +1139,9 @@ inline NumKind numeratorKind (const ASection& a, double fs, double& czOverSz) no
     czOverSz = 0.0;
     if (a.order() == 2)
     {
-        if (a.n0 == 0.0 && a.n1 == 0.0) return NumKind::dcDoubleZero;
-        if (a.n0 == 0.0) return NumKind::dcZero;
-        if (a.n1 == 0.0 && a.n2 > 0.0)
+        if (same (a.n0, 0.0) && same (a.n1, 0.0)) return NumKind::dcDoubleZero;
+        if (same (a.n0, 0.0)) return NumKind::dcZero;
+        if (same (a.n1, 0.0) && a.n2 > 0.0)
         {
             const double wz = std::min (0.999 * kPi, kTwoPi * a.f * naturalFreq (a.n0, a.n2) / fs);
             const double sz = std::sin (0.5 * wz), cz = std::cos (0.5 * wz);
@@ -1149,7 +1149,7 @@ inline NumKind numeratorKind (const ASection& a, double fs, double& czOverSz) no
             return NumKind::unitCircle;
         }
     }
-    else if (a.order() == 1 && a.n0 == 0.0) return NumKind::dcZero;
+    else if (a.order() == 1 && same (a.n0, 0.0)) return NumKind::dcZero;
     return NumKind::general;
 }
 
@@ -1184,7 +1184,7 @@ template <typename Fn> inline void digitalRootFrequencies (const Biquad& q, doub
         fn (theta * fs / kTwoPi, std::abs (1.0 - r) * fs / kTwoPi);
     };
     pair (q.a1, q.a2);
-    if (q.b0 != 0.0) pair (q.b1 / q.b0, q.b2 / q.b0);
+    if (! same (q.b0, 0.0)) pair (q.b1 / q.b0, q.b2 / q.b0);
 }
 
 /** The band's sharpest analog root as 1 - r^2 of its impulse-invariant image: for a quadratic c0 + c1 u + c2 u^2
@@ -1303,7 +1303,7 @@ inline void refineBand (const ACascade& a, double fs, const SlotMap& map, bool c
         {
             const size_t l = (size_t) groupLead[(size_t) j];
             const Biquad& o = out.s[l];
-            if (o.b0 == q.b0 && o.b1 == q.b1 && o.b2 == q.b2 && o.a1 == q.a1 && o.a2 == q.a2
+            if (same (o.b0, q.b0) && same (o.b1, q.b1) && same (o.b2, q.b2) && same (o.a1, q.a1) && same (o.a2, q.a2)
                 && map.kind[l] == map.kind[(size_t) k] && map.inverted[l] == map.inverted[(size_t) k])
                 g = j;
         }
@@ -1447,7 +1447,7 @@ inline void refineBand (const ACascade& a, double fs, const SlotMap& map, bool c
         for (int i = 0; i < j; ++i)
         {
             const Biquad& other = out.s[(size_t) groupLead[(size_t) chosen[i]]];
-            if (other.a1 == out.s[k].a1 && other.a2 == out.s[k].a2)
+            if (same (other.a1, out.s[k].a1) && same (other.a2, out.s[k].a2))
             {
                 start[j].x1 *= 1.0 + 0.02 * j;
                 start[j].x2 *= 1.0 - 0.02 * j;
@@ -1561,7 +1561,7 @@ inline void refineBand (const ACascade& a, double fs, const SlotMap& map, bool c
 
 inline bool sameSection (const ASection& x, const ASection& y) noexcept
 {
-    return x.n0 == y.n0 && x.n1 == y.n1 && x.n2 == y.n2 && x.d0 == y.d0 && x.d1 == y.d1 && x.d2 == y.d2 && x.f == y.f && x.fm == y.fm
+    return same (x.n0, y.n0) && same (x.n1, y.n1) && same (x.n2, y.n2) && same (x.d0, y.d0) && same (x.d1, y.d1) && same (x.d2, y.d2) && same (x.f, y.f) && same (x.fm, y.fm)
         && x.orient == y.orient;
 }
 
