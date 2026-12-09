@@ -94,6 +94,7 @@ void ToolsPanel::pickInstance (bool forMatch)
     if (list.empty()) m.addItem (-1, "No other VERNIER in this session", false);
     for (const auto& e : list)
         m.addItem (e.id + 1, juce::String (e.name), true, e.id == (forMatch ? matchInstance : collideWith));
+    m.setLookAndFeel (&getLookAndFeel());
     juce::Component::SafePointer<ToolsPanel> safe (this);
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (forMatch ? (juce::Component*) &instanceKey : (juce::Component*) &otherKey),
                      [safe, forMatch, list] (int r)

@@ -17,18 +17,9 @@ BandTable::BandTable (BandModel& m, EditorState& s) : model (m), state (s)
     addChildComponent (editor);
     editor.setFont (Theme::font (12.0f));
     editor.setJustification (juce::Justification::centred);
-    editor.onReturnKey = [this]
-    {
-        if (auto* p = paramFor (editBand, editCol))
-        {
-            p->beginChangeGesture();
-            p->setValueNotifyingHost (p->convertTo0to1 (p->getValueForText (editor.getText())));
-            p->endChangeGesture();
-        }
-        editor.setVisible (false);
-    };
-    editor.onEscapeKey = [this] { editor.setVisible (false); };
-    editor.onFocusLost = [this] { editor.setVisible (false); };
+    editor.onReturnKey = [this] { commit(); };
+    editor.onEscapeKey = [this] { editor.setVisible (false); };   // cancels (hidden, the focus loss that follows commits nothing)
+    editor.onFocusLost = [this] { commit(); };
     state.addChangeListener (this);
 }
 
@@ -49,6 +40,7 @@ void BandTable::resized()
         colW[(size_t) c] = avail * kWeights[c] / total;
         x += colW[(size_t) c];
     }
+    clampScroll();
 }
 
 void BandTable::rebuildRows()
@@ -56,6 +48,23 @@ void BandTable::rebuildRows()
     rows.clear();
     for (int b = 0; b < vparams::kNumBands; ++b) if (shown[(size_t) b].used) rows.push_back (b);
     std::sort (rows.begin(), rows.end(), [this] (int a, int b) { return shown[(size_t) a].freq < shown[(size_t) b].freq; });
+    clampScroll();   // fewer rows (undo, a preset): never scrolled past the last one
+}
+
+void BandTable::clampScroll()
+{
+    const float content = (float) rows.size() * kRowH, view = (float) getHeight() - kHeadH;
+    scroll = juce::jlimit (0.0f, juce::jmax (0.0f, content - view), scroll);
+}
+
+void BandTable::commit()
+{
+    if (! editor.isVisible()) return;
+    editor.setVisible (false);
+    const auto text = editor.getText().trim();
+    // getValueForText gives the normalised value; setParam takes the plain one
+    if (auto* p = paramFor (editBand, editCol); p != nullptr && text.isNotEmpty())
+        BandModel::setParam (*p, p->convertFrom0to1 (p->getValueForText (text)));
 }
 
 void BandTable::refresh()
@@ -185,6 +194,9 @@ void BandTable::paint (juce::Graphics& g)
 
 void BandTable::mouseDown (const juce::MouseEvent& e)
 {
+    // a click elsewhere in the table ends the entry being typed, as focus loss would: the table takes no focus, so
+    // the field keeps it through the click
+    commit();
     int row = 0, col = 0;
     dragging = false;
     dragBand = -1;
@@ -202,17 +214,24 @@ void BandTable::mouseDown (const juce::MouseEvent& e)
         juce::PopupMenu m;
         const int cur = (int) std::lround (p->convertFrom0to1 (p->getValue()));
         for (int i = 0; i < names.size(); ++i) m.addItem (i + 1, names[i], true, i == cur);
+        m.setLookAndFeel (&getLookAndFeel());
         juce::Component::SafePointer<BandTable> safe (this);
-        m.showMenuAsync (juce::PopupMenu::Options().withTargetScreenArea (localAreaToGlobal (cell (row, col).toNearestInt())),
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withTargetScreenArea (localAreaToGlobal (cell (row, col).toNearestInt())),
                          [safe, b, col] (int r) { if (safe != nullptr && r > 0) BandModel::setParam (*safe->paramFor (b, col), (float) (r - 1)); });
         return;
     }
     if (auto* p = paramFor (b, col))
     {
         dragBand = b; dragCol = col;
-        dragStartValue = p->getValue();
-        dragStartY = e.position.y;
+        anchorDrag (*p, e);
     }
+}
+
+void BandTable::anchorDrag (juce::RangedAudioParameter& p, const juce::MouseEvent& e)
+{
+    dragStartValue = p.getValue();
+    dragStartY = e.position.y;
+    dragFine = e.mods.isShiftDown();
 }
 
 void BandTable::mouseDrag (const juce::MouseEvent& e)
@@ -220,10 +239,11 @@ void BandTable::mouseDrag (const juce::MouseEvent& e)
     if (dragBand < 0) return;
     auto* p = paramFor (dragBand, dragCol);
     if (p == nullptr) return;
+    if (e.mods.isShiftDown() != dragFine) anchorDrag (*p, e);   // Shift pressed / released: on from here at the new rate, no jump
     const float dy = dragStartY - e.position.y;
     if (! dragging && std::abs (dy) < 3.0f) return;
     if (! dragging) { dragging = true; p->beginChangeGesture(); }
-    p->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, dragStartValue + dy / (e.mods.isShiftDown() ? 1500.0f : 200.0f)));
+    p->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, dragStartValue + dy / (dragFine ? 1500.0f : 200.0f)));
 }
 
 void BandTable::mouseUp (const juce::MouseEvent&)
@@ -237,6 +257,7 @@ void BandTable::mouseUp (const juce::MouseEvent&)
 
 void BandTable::mouseDoubleClick (const juce::MouseEvent& e)
 {
+    commit();   // (the entry open before goes in before the field moves to this cell)
     int row = 0, col = 0;
     if (! hit (e.position, row, col)) return;
     const int b = rows[(size_t) row];
@@ -250,11 +271,9 @@ void BandTable::mouseDoubleClick (const juce::MouseEvent& e)
     editor.selectAll();
 }
 
-void BandTable::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
+void BandTable::mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& w)
 {
-    const float content = (float) rows.size() * kRowH, view = (float) getHeight() - kHeadH;
-    if (content <= view) { scroll = 0.0f; return; }
-    juce::ignoreUnused (e);
-    scroll = juce::jlimit (0.0f, content - view, scroll - w.deltaY * 60.0f);
+    scroll -= w.deltaY * 60.0f;
+    clampScroll();
     repaint();
 }

@@ -48,10 +48,12 @@ struct EngineParams
     int soloBand = -1;                // 0..23 to audition that band's region
 };
 
-/** Kernel length of a FIR mode at a sample rate (power of two; scales with the rate so the resolution in Hz holds). */
+/** Kernel length of a FIR mode at a sample rate (power of two; scales with the rate so the resolution in Hz holds,
+    up to kMaxFirKernel). */
+constexpr int kMaxFirKernel = 65536;   // FirEngine's longest kernel
 inline int firKernelLength (ProcMode m, double sampleRate) noexcept
 {
-    int base = 8192;   // natural phase
+    int base = 0;
     switch (m)
     {
         case ProcMode::linearLow:      base = 2048;  break;
@@ -59,14 +61,22 @@ inline int firKernelLength (ProcMode m, double sampleRate) noexcept
         case ProcMode::linearHigh:     base = 8192;  break;
         case ProcMode::linearVeryHigh: base = 16384; break;
         case ProcMode::linearMax:      base = 32768; break;
-        case ProcMode::natural:        base = 8192;  break;
+        // Natural's latency is a fixed pre-delay, so its length costs CPU and design time, not latency. It sets how
+        // long a resonance may ring (and the bin spacing): 16384 at 48 kHz brings a +12 dB 30 Hz Q 4 bell within
+        // 0.35 dB (8192: 1 dB short). 32768 would be exact, but one kernel then takes 32 ms to design, longer than
+        // the 21 ms between target commits, so dynamics and moving bands would update the sound less often (16384:
+        // 11 ms for one kernel, 16 ms for two), and with dynamics acting it costs a third more CPU (measured, 8
+        // bells + 2 dynamic: 4.5 / 6.1 % of a core at 48 kHz, 7.4 / 10.3 % at 96 kHz).
+        case ProcMode::natural:        base = 16384; break;
         case ProcMode::zeroLatency:
         case ProcMode::numModes:       return 0;
     }
     const double scale = std::max (0.5, sampleRate / 48000.0);
     int len = base;
     while ((double) len < (double) base * scale * 0.999) len *= 2;
-    return std::min (len, 131072);
+    // above the longest kernel a mode keeps that length (Linear Maximum at 176.4 kHz and up has Very High's
+    // resolution) instead of asking for one FirEngine would quietly cut down
+    return std::min (len, kMaxFirKernel);
 }
 
 /** Runs the numerically refined band designs (dsp::designDigital with refinement: up to a few milliseconds each)
@@ -161,13 +171,13 @@ public:
         dry.assign ((size_t) numCh, std::vector<float> ((size_t) maxBlockSize, 0.0f));
         history.assign ((size_t) kNumBands * 2 * kHistory, 0.0f);
         scratchIn.assign ((size_t) 2, std::vector<double> ((size_t) maxBlockSize, 0.0));
-        soloBuf.assign ((size_t) numCh, std::vector<float> ((size_t) maxBlockSize, 0.0f));
 
         // at least two host blocks, so the worker always gets a whole block period, whatever the block size
         refineDelay = (int) std::ceil (std::max (kRefineDelaySeconds * sr, 2.0 * maxBlockSize + kControl) / kControl) * kControl;
         refineSpacing = (int) std::ceil (kRefineSlotSeconds * sr / kControl) * kControl;
         worker.stop();   // no job in flight may carry the old rate
         for (auto& b : bands) b = BandState {};
+        agInputs = AutoGainInputs {};   // evaluated at the old rate
         for (auto& d : dyn) { d.prepare (sr); d.reset(); }
         if (! synchronousRefine) worker.start();
 
@@ -231,12 +241,12 @@ public:
             b.mix = b.mixTarget = 0.0;
         }
         for (auto& st : soloState) for (auto& s : st) s.reset();
+        soloDesigned = -1;
         for (auto& d : dyn) d.reset();
         for (auto& line : delayLine) std::fill (line.begin(), line.end(), 0.0f);
         delayWrite = 0;
         if (fir) fir->reset();
         firstBlock = true;
-        controlCountdown = 0;
         firCountdown = 0;
         targetDirty = true;
         for (auto& v : telemetryOffset) v.store (0.0f, std::memory_order_relaxed);
@@ -359,6 +369,7 @@ private:
         SvfList detCoefs;
         SvfStates detState {};
         double detFreq = -1.0, detQ = -1.0; int detShape = -1;
+        bool dynamic = false;                   // the dynamic offset is added to the gain (see runDetectors)
         double lastDesignedGain = 1.0e9, lastDesignedFreq = -1.0, lastDesignedQ = -1.0;
         dsp::BandSpec designSpec;               // what `design` was designed for (gain = effective gain)
         int still = 0;                          // control steps since the design inputs last changed
@@ -369,7 +380,38 @@ private:
         // FIR target cache
         bool gridValid = false;
         dsp::BandSpec gridSpec;
-        bool gridDynamic = false;
+    };
+
+    /** What autoGainCompensation reads, as last evaluated (only the tonal bands count). */
+    struct AutoGainInputs
+    {
+        struct Band { bool tonal = false; dsp::BandSpec spec; Placement place = Placement::stereo; };
+        std::array<Band, kNumBands> bands {};
+        double gainScale = 0.0;
+        bool valid = false;
+
+        /** Takes p's inputs; true when they differ from the ones held (or none were). */
+        bool take (const EngineParams& p) noexcept
+        {
+            bool changed = ! valid || ! dsp::same (gainScale, p.gainScale);
+            valid = true;
+            gainScale = p.gainScale;
+            for (int b = 0; b < kNumBands; ++b)
+            {
+                const auto& bp = p.bands[(size_t) b];
+                auto& h = bands[(size_t) b];
+                const bool tonal = bp.used && bp.on && dsp::usesGain (bp.spec.shape);
+                if (tonal != h.tonal) changed = true;
+                else if (tonal)
+                    changed = changed || bp.spec.shape != h.spec.shape || bp.spec.slope != h.spec.slope || bp.place != h.place
+                              || ! dsp::same (bp.spec.freq, h.spec.freq) || ! dsp::same (bp.spec.gainDb, h.spec.gainDb)
+                              || ! dsp::same (bp.spec.q, h.spec.q);
+                h.tonal = tonal;
+                h.spec = bp.spec;
+                h.place = bp.place;
+            }
+            return changed;
+        }
     };
 
 
@@ -427,7 +469,11 @@ private:
                 // continuous parameters glide (see stepSmoothing); remember the target
                 s.pendingSpec = target;
             }
-            dyn[(size_t) b].setSettings (bp.dyn);
+            // with its dynamics switched off a band's detector has no range, so an offset left over returns to 0
+            // (see runDetectors)
+            auto ds = bp.dyn;
+            if (! bp.dynamic) ds.rangeDb = 0.0;
+            dyn[(size_t) b].setSettings (ds);
         }
     }
 
@@ -488,12 +534,16 @@ private:
         }
     }
 
-    double effectiveGain (int b, const EngineParams& p) const noexcept
+    /** The gain band b is designed with: its running gain plus the dynamic offset, times the gain scale. The
+        designs top out at +-dsp::kMaxGainDb, so that is where a gain scale above 100 % or a dynamic range on top of
+        the gain ends. 0 for the shapes that have no gain (cuts, notch, band pass). */
+    double effectiveGain (int b) const noexcept
     {
         const auto& s = bands[(size_t) b];
-        double g = s.cur.gainDb;
-        if (p.bands[(size_t) b].dynamic) g += dyn[(size_t) b].offsetDb();
-        return dsp::usesGain (s.cur.shape) ? dsp::clampd (g * gainScaleCur, -60.0, 60.0) : g;
+        if (! dsp::usesGain (s.cur.shape)) return 0.0;
+        // a static band's offset is 0, except while one whose dynamics were switched off returns (runDetectors)
+        const double g = s.cur.gainDb + dyn[(size_t) b].offsetDb();
+        return dsp::clampd (g * gainScaleCur, -dsp::kMaxGainDb, dsp::kMaxGainDb);
     }
 
     /** Keeps band b's filter on its running parameters. While they move, the band runs the closed-form matched
@@ -513,11 +563,11 @@ private:
     static constexpr double kRefineDelaySeconds = 0.05;
     static constexpr double kRefineSlotSeconds = 0.006;   // above the costliest refined design (steep, near Nyquist)
 
-    void updateCoefficients (int b, const EngineParams& p, int pos, int numPaths) noexcept
+    void updateCoefficients (int b, int pos, int numPaths) noexcept
     {
         auto& s = bands[(size_t) b];
         if (s.crossfade > 0) return;
-        const double g = effectiveGain (b, p);
+        const double g = effectiveGain (b);
         if (std::abs (g - s.lastDesignedGain) < 0.01 && dsp::same (s.cur.freq, s.lastDesignedFreq) && dsp::same (s.cur.q, s.lastDesignedQ))
         {
             pollRefinement (b, pos, numPaths);
@@ -693,11 +743,21 @@ private:
         {
             auto& s = bands[(size_t) b];
             const auto& bp = p.bands[(size_t) b];
-            if (! bp.used || ! bp.on || ! bp.dynamic)
+            // dynamics move the gain, so a shape without one (cut, notch, band pass) is static whatever its
+            // switch says: no detector, no offset to report. The running shape decides: a band fading out of a
+            // shape change keeps the dynamics it had until it is silent.
+            const bool dynamic = bp.dynamic && dsp::usesGain (s.cur.shape);
+            s.dynamic = dynamic;
+            // switched off while acting (and audible): the detector runs on with no range (applyBandChanges), so
+            // the offset returns to 0 at the band's release, within the range glide (kRangeGlideSeconds), instead
+            // of snapping there. Switched back on meanwhile, the dynamics carry on from that offset: an offset
+            // folded into the running gain would add to the fresh one and go past the range.
+            const bool returning = ! dynamic && s.mix > 0.0 && std::abs (dyn[(size_t) b].offsetDb()) > 0.0;
+            if (! bp.used || ! bp.on || ! (dynamic || returning))
             {
                 // a static band has no offset; a band that is out (faded to silence) starts its detector afresh
                 // when it comes back, instead of from whatever offset it held under its old settings
-                if (! bp.dynamic || s.mix <= 0.0) { dyn[(size_t) b].reset(); for (auto& st : s.detState) st.reset(); }
+                if (! (dynamic || returning) || s.mix <= 0.0) { dyn[(size_t) b].reset(); for (auto& st : s.detState) st.reset(); }
                 telemetryOffset[(size_t) b].store (0.0f, std::memory_order_relaxed);
                 telemetryLevel[(size_t) b].store (-120.0f, std::memory_order_relaxed);
                 continue;
@@ -727,7 +787,7 @@ private:
             }
             for (int k = 0; k < s.detCoefs.n; ++k) s.detState[(size_t) k].sanitise();
             telemetryOffset[(size_t) b].store ((float) dyn[(size_t) b].offsetDb(), std::memory_order_relaxed);
-            telemetryLevel[(size_t) b].store ((float) dyn[(size_t) b].levelDb(), std::memory_order_relaxed);
+            telemetryLevel[(size_t) b].store (dynamic ? (float) dyn[(size_t) b].levelDb() : -120.0f, std::memory_order_relaxed);
         }
     }
 
@@ -745,7 +805,7 @@ private:
             {
                 auto& s = bands[(size_t) b];
                 if (s.mix <= 0.0 && s.mixTarget <= 0.0) continue;
-                updateCoefficients (b, p, pos, ch > 1 ? 2 : 1);
+                updateCoefficients (b, pos, ch > 1 ? 2 : 1);
                 runBand (b, s, io, ch, pos, len);
             }
             pos += len;
@@ -827,7 +887,7 @@ private:
     // ------------------------------------------------------------------ natural / linear phase
     void buildGridTables()
     {
-        const int N = firKernelLength (procMode, sr);
+        const int N = fir->kernelLength();   // the kernel actually built: bin k is k * sr / N
         const int bins = N / 2 + 1;
         gridFreq.assign ((size_t) kGrid, 0.0);
         const double fLo = 1.0, fHi = 0.5 * sr;
@@ -846,6 +906,7 @@ private:
         }
         bandGrid.assign ((size_t) kNumBands, std::vector<std::complex<double>> ((size_t) kGrid, { 1.0, 0.0 }));
         matLL.assign ((size_t) kGrid, {}); matLR.assign ((size_t) kGrid, {}); matRL.assign ((size_t) kGrid, {}); matRR.assign ((size_t) kGrid, {});
+        gridMag.assign ((size_t) kGrid, 0.0); gridPhase.assign ((size_t) kGrid, 0.0); gridDir.assign ((size_t) kGrid, {});
         for (auto& b : bands) b.gridValid = false;
         targetDirty = true;
     }
@@ -863,7 +924,7 @@ private:
         }
         firCountdown -= n;
         const bool due = firCountdown <= 0;
-        if (refreshGrid (p, due) && (due || firstBlock))
+        if (refreshGrid (due) && (due || firstBlock))
         {
             commitFirTarget (p);
             firCountdown = std::max (512, (int) (0.021 * sr));   // at most every ~21 ms
@@ -872,7 +933,7 @@ private:
     }
 
     /** Re-evaluates the cached responses of bands that changed. Returns true when the target changed. */
-    bool refreshGrid (const EngineParams& p, bool allowDynamic) noexcept
+    bool refreshGrid (bool allowDynamic) noexcept
     {
         bool changed = targetDirty;
         const bool natural = procMode == ProcMode::natural;
@@ -883,8 +944,8 @@ private:
             if (! contributes) { if (s.gridValid) { s.gridValid = false; changed = true; } continue; }
             if (! dsp::same (s.mix, s.committedMix)) changed = true;   // a fade in progress (or just finished)
             auto spec = s.cur;
-            spec.gainDb = effectiveGain (b, p);
-            const bool isDyn = p.bands[(size_t) b].dynamic;
+            spec.gainDb = effectiveGain (b);
+            const bool isDyn = s.dynamic;
             const bool same = s.gridValid && spec.shape == s.gridSpec.shape && spec.slope == s.gridSpec.slope
                               && dsp::same (spec.freq, s.gridSpec.freq) && dsp::same (spec.q, s.gridSpec.q)
                               && std::abs (spec.gainDb - s.gridSpec.gainDb) < (isDyn ? 0.1 : 1.0e-6);
@@ -950,29 +1011,49 @@ private:
         const bool natural = procMode == ProcMode::natural;
         auto interp = [&] (const std::vector<std::complex<double>>& m, std::vector<std::complex<double>>& out)
         {
+            // natural: magnitude and phase separately (phase along the shorter arc), so steep phase turns stay
+            // round. The polar form of each grid point is taken once here, not per bin (a long kernel has tens of
+            // thousands of bins per commit, a few per grid interval)
+            if (natural)
+                for (int g = 0; g < kGrid; ++g)
+                {
+                    const auto v = m[(size_t) g];
+                    const double mag = std::sqrt (std::norm (v));
+                    gridMag[(size_t) g] = mag;
+                    gridPhase[(size_t) g] = std::arg (v);
+                    gridDir[(size_t) g] = mag > 0.0 ? v / mag : std::complex<double> (1.0, 0.0);   // exp (j arg v)
+                }
             for (int k = 0; k < bins && k < (int) out.size(); ++k)
             {
-                const int i0 = binIndex[(size_t) k];
+                const auto i0 = (size_t) binIndex[(size_t) k];
                 const double fr = binFrac[(size_t) k];
-                const auto a = m[(size_t) i0], b = m[(size_t) i0 + 1];
                 if (! natural)
-                    out[(size_t) k] = std::complex<double> (a.real() + (b.real() - a.real()) * fr, 0.0);
-                else
                 {
-                    // magnitude and phase separately (phase along the shorter arc), so steep phase turns stay round
-                    const double ma = std::abs (a), mb = std::abs (b);
-                    double pa = std::arg (a), pb = std::arg (b);
-                    double dp = pb - pa;
-                    while (dp > dsp::kPi) dp -= dsp::kTwoPi;
-                    while (dp < -dsp::kPi) dp += dsp::kTwoPi;
-                    out[(size_t) k] = std::polar (ma + (mb - ma) * fr, pa + dp * fr);
+                    const double a = m[i0].real(), b = m[i0 + 1].real();
+                    out[(size_t) k] = std::complex<double> (a + (b - a) * fr, 0.0);
+                    continue;
                 }
+                double dp = gridPhase[i0 + 1] - gridPhase[i0];
+                if (dp > dsp::kPi) dp -= dsp::kTwoPi;
+                else if (dp < -dsp::kPi) dp += dsp::kTwoPi;
+                const double mag = gridMag[i0] + (gridMag[i0 + 1] - gridMag[i0]) * fr;
+                out[(size_t) k] = gridDir[i0] * unitRotation (dp * fr) * mag;   // = polar (mag, arg + dp fr)
             }
         };
         interp (matLL, t.ll);
         if (! identical) interp (matRR, t.rr);
         if (! diagonal) { interp (matLR, t.lr); interp (matRL, t.rl); }
         fir->commitTarget();
+    }
+
+    /** exp (j x) without trigonometry where |x| <= pi / 4 (Taylor polynomials, error below 4e-7), std::polar
+        beyond: most bins of a commit turn by a small fraction of a radian from their grid point. */
+    static std::complex<double> unitRotation (double x) noexcept
+    {
+        if (std::abs (x) > 0.25 * dsp::kPi) return std::polar (1.0, x);
+        const double x2 = x * x;
+        return { 1.0 - x2 / 2.0 * (1.0 - x2 / 12.0 * (1.0 - x2 / 30.0 * (1.0 - x2 / 56.0))),
+                 x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0))) };
     }
 
     // ------------------------------------------------------------------ output stage
@@ -997,38 +1078,58 @@ private:
 
     void finish (float* const* io, int ch, int n, const EngineParams& p) noexcept
     {
-        // auto gain (static curve), smoothed; computed when the curve may have changed, at most every ~10 ms
+        // auto gain (static curve), smoothed; looked at every ~10 ms (at once when switched on) and re-evaluated
+        // only when one of its inputs changed: it costs up to ~2 ms with costly shapes (48 points x 24 analog
+        // responses), too much to spend on a curve that stands still
         if (p.autoGain)
         {
             agCountdown -= n;
             if (agCountdown <= 0 || firstBlock)
             {
-                agTarget = autoGainCompensation (p, sr);
+                if (agInputs.take (p)) agValue = autoGainCompensation (p, sr);
                 agCountdown = (int) (0.010 * sr);
             }
+            agTarget = agValue;
         }
-        else agTarget = 0.0;
-
-        // solo: the soloed band's audition filter on the aligned dry
-        const int solo = p.soloBand >= 0 && p.soloBand < kNumBands && p.bands[(size_t) p.soloBand].used ? p.soloBand : -1;
-        if (solo != soloDesigned || (solo >= 0 && ! dsp::same (bands[(size_t) solo].cur.freq, soloFreq)) || (solo >= 0 && ! dsp::same (bands[(size_t) solo].cur.q, soloQ)))
+        else
         {
-            if (solo >= 0)
-            {
-                dsp::designAudition (bands[(size_t) solo].cur, sr, soloDesign);
-                soloCoefs.set (soloDesign);
-                soloFreq = bands[(size_t) solo].cur.freq; soloQ = bands[(size_t) solo].cur.q;
-            }
-            if (solo != soloDesigned) for (auto& st : soloState) for (auto& s : st) s.reset();
+            agTarget = 0.0;
+            agCountdown = 0;
+        }
+
+        // solo: the soloed band's audition filter on the aligned dry. Another band or shape is a discrete change:
+        // the audition fades out (20 ms) on its last design and state, and only then takes the new one and fades
+        // in, so neither un-soloing nor switching jumps between the audition and the mix. Frequency and Q glide,
+        // and the design follows them in place. (designAudition does not depend on the slope.)
+        const int solo = p.soloBand >= 0 && p.soloBand < kNumBands && p.bands[(size_t) p.soloBand].used ? p.soloBand : -1;
+        const auto auditioning = [this] (int b)
+        {
+            return b >= 0 && b == soloDesigned && bands[(size_t) b].cur.shape == soloSpec.shape;
+        };
+        const auto designSolo = [this] (int b)
+        {
+            soloSpec = bands[(size_t) b].cur;
+            dsp::designAudition (soloSpec, sr, soloDesign);
+            soloCoefs.set (soloDesign);
+        };
+        if (soloDesigned >= 0 && ! auditioning (solo) && soloMix <= 0.0) soloDesigned = -1;   // faded out
+        if (soloDesigned < 0 && solo >= 0)
+        {
+            designSolo (solo);
+            for (auto& st : soloState) for (auto& s : st) s.reset();
             soloDesigned = solo;
         }
+        else if (auditioning (solo) && (! dsp::same (bands[(size_t) solo].cur.freq, soloSpec.freq) || ! dsp::same (bands[(size_t) solo].cur.q, soloSpec.q)))
+            designSolo (solo);
 
         const double outTarget = dsp::dbToGain (p.outGainDb + agTarget) * (p.polarity ? -1.0 : 1.0);
-        const double pan = dsp::clampd (p.outPan, -1.0, 1.0);
+        // pan balances two channels: one channel has nothing to balance against (a mono instance given a stereo
+        // track's state keeps its level)
+        const double pan = ch > 1 ? dsp::clampd (p.outPan, -1.0, 1.0) : 0.0;
         const double panL = pan > 0.0 ? 1.0 - pan : 1.0, panR = pan < 0.0 ? 1.0 + pan : 1.0;
         const double gStep = 1.0 - std::exp (-1.0 / (0.020 * sr));
         const double fadeStep = 1.0 / (0.020 * sr);
-        const double soloTarget = solo >= 0 ? 1.0 : 0.0, deltaTarget = p.delta ? 1.0 : 0.0, bypassTarget = p.bypass ? 1.0 : 0.0;
+        const double soloTarget = auditioning (solo) ? 1.0 : 0.0, deltaTarget = p.delta ? 1.0 : 0.0, bypassTarget = p.bypass ? 1.0 : 0.0;
         if (firstBlock) { outGain = outTarget; gainL = panL; gainR = panR; soloMix = soloTarget; deltaMix = deltaTarget; bypassMix = bypassTarget; agShown = agTarget; }
 
         for (int i = 0; i < n; ++i)
@@ -1071,14 +1172,14 @@ private:
     ProcMode procMode = ProcMode::zeroLatency;
     int latency = 0;
     bool firstBlock = true, targetDirty = true, scAvailable = false;
-    int controlCountdown = 0, firCountdown = 0, agCountdown = 0;
+    int firCountdown = 0, agCountdown = 0;
 
     std::array<BandState, kNumBands> bands {};
     std::array<dsp::DynamicBand, kNumBands> dyn {};
     std::array<std::atomic<float>, kNumBands> telemetryOffset {}, telemetryLevel {};
     std::atomic<float> autoGainShown { 0.0f };
 
-    std::vector<std::vector<float>> dry, soloBuf;
+    std::vector<std::vector<float>> dry;
     std::vector<std::vector<double>> scratchIn;
     std::vector<std::vector<float>> delayLine;
     int delayLen = 1, delayWrite = 0;
@@ -1089,20 +1190,24 @@ private:
     std::vector<float> binFrac;
     std::vector<std::vector<std::complex<double>>> bandGrid;
     std::vector<std::complex<double>> matLL, matLR, matRL, matRR;
+    std::vector<double> gridMag, gridPhase;           // natural: one matrix entry in polar form (commitFirTarget)
+    std::vector<std::complex<double>> gridDir;
 
     dsp::SectionList soloDesign;
     SvfList soloCoefs;
     std::array<SvfStates, 2> soloState {};
-    int soloDesigned = -1;
-    double soloFreq = -1.0, soloQ = -1.0;
+    int soloDesigned = -1;                  // the band whose audition soloDesign is (-1: none)
+    dsp::BandSpec soloSpec;                 // what soloDesign was designed for
 
     double outGain = 1.0, gainL = 1.0, gainR = 1.0, soloMix = 0.0, deltaMix = 0.0, bypassMix = 0.0;
     double agTarget = 0.0, agShown = 0.0;
-    double gainScaleCur = 1.0;
+    double agValue = 0.0;                   // autoGainCompensation of agInputs
+    AutoGainInputs agInputs;
+    double gainScaleCur = 1.0;              // the gain scale as running (glides toward EngineParams::gainScale)
     bool synchronousRefine = false;
     int refineDelay = 2400;              // samples from a refinement request to its switch (kRefineDelaySeconds)
     int refineSpacing = 288;             // samples between switches scheduled together (kRefineSlotSeconds)
-    RefineWorker worker;   // the gain scale as running (glides toward EngineParams::gainScale)
+    RefineWorker worker;
     std::vector<float> history;  // [band][path][kHistory] ring of each band's filter input (zero-latency path)
     uint64_t historyBase = 0;    // ring position of sample 0 of the current block
 };

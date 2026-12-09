@@ -246,6 +246,7 @@ void HeaderBar::showPresetMenu()
     m.addSeparator();
     m.addItem (10001, "Save preset...");
     m.addItem (10002, "Open preset folder");
+    m.setLookAndFeel (&getLookAndFeel());
     juce::Component::SafePointer<HeaderBar> safe (this);
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&presetKey), [safe] (int r)
     {
@@ -291,6 +292,7 @@ void HeaderBar::showMainMenu()
     m.addSubMenu ("Interface size", sizes);
     m.addSeparator();
     m.addItem (3, "About VERNIER");
+    m.setLookAndFeel (&getLookAndFeel());
     juce::Component::SafePointer<HeaderBar> safe (this);
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (menuKey.get()), [safe] (int r)
     {

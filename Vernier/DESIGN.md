@@ -13,7 +13,8 @@ Parity:
 - Frequency 10 Hz - 30 kHz, gain +-30 dB, Q 0.025 - 40.
 - Processing: Zero Latency (analog-matched: no cramping near Nyquist), Natural Phase (analog magnitude and
   phase, small latency), Linear Phase (Low / Medium / High / Very High / Maximum resolution).
-- Dynamic EQ per band: threshold, range (signed), internal or external side-chain, attack / release.
+- Dynamic EQ per band: threshold, range (signed), internal or external side-chain, attack / release. Dynamics
+  move the band's gain, so they apply to bells, shelves and tilts (a cut, notch or band pass has no gain).
 - Placement per band: Stereo, Left, Right, Mid, Side.
 - Analyser: pre / post / side-chain, range, speed, tilt, resolution, freeze, peak hold, spectrum grab.
 - EQ Match against the side-chain or another instance, with amount and number of bands.

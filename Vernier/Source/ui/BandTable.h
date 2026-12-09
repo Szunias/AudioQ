@@ -30,6 +30,9 @@ private:
     bool hit (juce::Point<float>, int& row, int& col) const;
     juce::RangedAudioParameter* paramFor (int band, int col) const;
     void rebuildRows();
+    void clampScroll();
+    void commit();   // the typed value (Return or focus loss), once
+    void anchorDrag (juce::RangedAudioParameter&, const juce::MouseEvent&);
 
     BandModel& model;
     EditorState& state;
@@ -42,7 +45,7 @@ private:
     // editing
     int dragBand = -1, dragCol = -1;
     float dragStartValue = 0.0f, dragStartY = 0.0f;
-    bool dragging = false;
+    bool dragging = false, dragFine = false;
     juce::TextEditor editor;
     int editBand = -1, editCol = -1;
 

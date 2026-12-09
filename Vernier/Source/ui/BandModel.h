@@ -84,9 +84,21 @@ public:
         p.endChangeGesture();
     }
 
-    /** A multi-parameter edit (a drag, a menu action) that undoes as one step. */
+    /** Sets one band parameter (plain value) inside a gesture the caller holds open for the whole edit (AUTO's
+        threshold learn): one gesture for the edit, not one per write, so the host's Touch automation is written
+        once. */
+    void setInGesture (int b, const char* id, float plain)
+    {
+        auto* p = param (b, id);
+        if (p == nullptr) return;
+        const float v = juce::jlimit (0.0f, 1.0f, p->convertTo0to1 (plain));
+        if (std::abs (v - p->getValue()) >= 1.0e-7f) p->setValueNotifyingHost (v);
+    }
+
+    /** A multi-parameter edit (a drag, a menu action) that undoes as one step. continueLast: the edit continues
+        the last step instead, if that is still the same run's (ParamUndo::endCompound). */
     void beginEdit() { proc.getParamUndo().beginCompound(); }
-    void endEdit (const juce::String& name) { proc.getParamUndo().endCompound (name); }
+    void endEdit (const juce::String& name, bool continueLast = false) { proc.getParamUndo().endCompound (name, continueLast); }
 
     int firstFreeSlot() const
     {
@@ -118,9 +130,11 @@ public:
         return b;
     }
 
-    /** All of a band's parameters back to their defaults (used = false). */
+    /** All of a band's parameters back to their defaults (used = false). A solo on the band ends with it: the slot
+        may be refilled within the same edit (sketch, EQ match, a new band), and a new band is not auditioned unasked. */
     void resetBand (int b)
     {
+        if (proc.getSoloBand() == b) proc.setSoloBand (-1);
         static const char* const all[] = { vparams::ids::used, vparams::ids::on, vparams::ids::shape, vparams::ids::freq,
             vparams::ids::gain, vparams::ids::q, vparams::ids::slope, vparams::ids::place, vparams::ids::dyn,
             vparams::ids::range, vparams::ids::thresh, vparams::ids::ratio, vparams::ids::attack, vparams::ids::release,

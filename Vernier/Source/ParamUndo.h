@@ -13,7 +13,10 @@
       - a UI gesture (begin/endChangeGesture from a knob drag, a click, a typed value) on a tracked
         parameter becomes one step, "Change <name>";
       - node drags, band creation / deletion, EQ match and preset loads are wrapped in beginCompound()/endCompound(name), so the
-        whole edit is one step with that name.
+        whole edit is one step with that name;
+      - a quick run of wheel turns or arrow presses on the display: each is a compound edit of its own, recorded
+        at once, which continues the run's step while that is still the last one (endCompound's continueLast).
+        No compound stays open between two events, so nothing else can be folded into it.
 
     Host automation sets values without gestures on the plugin side, so it is never recorded. Message
     thread only (gestures from other threads are ignored).
@@ -51,8 +54,14 @@ public:
         }
     }
 
-    /** Ends the edit; records one step named `name` if anything changed. */
-    void endCompound (const juce::String& name)
+    /** Ends the edit; records one step named `name` if anything changed.
+
+        continueLast: the edit is folded into the last step instead, when that step was made by an edit of the
+        same name and nothing has been recorded, undone or redone since. A quick run of wheel turns or arrow
+        presses undoes as one step this way, while each one is still recorded at once: an edit made anywhere
+        between two of them stays a step of its own, and the run goes on as a new step after it. The caller
+        decides where a run ends (it passes false for the run's first edit). */
+    void endCompound (const juce::String& name, bool continueLast = false)
     {
         if (compoundDepth == 0 || --compoundDepth > 0) return;
         std::vector<Change> changes;
@@ -62,7 +71,12 @@ public:
             if (std::abs (now - t.before) > 1.0e-6f) changes.push_back ({ t.param, t.before, now });
             if (t.inGesture) t.gestureBefore = now;   // the rest of an open gesture starts from here
         }
-        record (std::move (changes), name);
+        const bool continues = continueLast && continuableSerial == serial && continuableName == name;
+        const bool recorded = ! changes.empty();
+        record (std::move (changes), name, continues);
+        // the step this edit made or continued can be continued in turn, while it stays the last one
+        if (recorded || continues) { continuableSerial = serial; continuableName = name; }
+        else continuableSerial = -1;
     }
 
     /** Undo / redo for the UI: an open gesture is recorded (and closed) first, so the click undoes it. */
@@ -101,6 +115,24 @@ private:
         bool undo() override { owner.apply (changes, false); return true; }
         int getSizeInUnits() override { return 16 + 12 * (int) changes.size(); }
 
+        /** The next edit of a run (endCompound's continueLast; the manager asks only then, as no new transaction
+            was opened for it): one action, each parameter from where the run found it to where the edit left it. */
+        juce::UndoableAction* createCoalescedAction (juce::UndoableAction* next) override
+        {
+            auto* n = dynamic_cast<Action*> (next);
+            if (n == nullptr || &n->owner != &owner) return nullptr;
+            auto merged = changes;
+            for (const auto& c : n->changes)
+            {
+                auto it = std::find_if (merged.begin(), merged.end(), [&c] (const Change& m) { return m.param == c.param; });
+                if (it != merged.end()) it->to = c.to;
+                else merged.push_back (c);
+            }
+            auto* a = new Action (owner, std::move (merged));
+            a->firstPerform = false;   // it joins the history as it is (never performed): its next perform is a redo
+            return a;
+        }
+
     private:
         ParamUndo& owner;
         std::vector<Change> changes;
@@ -124,10 +156,18 @@ private:
             }
     }
 
-    void record (std::vector<Change> changes, const juce::String& name)
+    /** continuesLast: endCompound found the last step is this run's (nothing recorded, undone or redone since):
+        no new transaction, so the manager folds the action into that step's (Action::createCoalescedAction). */
+    void record (std::vector<Change> changes, const juce::String& name, bool continuesLast = false)
     {
         if (changes.empty()) return;
         ++serial;
+        continuableSerial = -1;   // (endCompound sets it again for its own step)
+        if (continuesLast)
+        {
+            manager.perform (new Action (*this, std::move (changes)), name);
+            return;
+        }
         // perform (action, name) only renames the current transaction: open a new one so every edit is its own step
         manager.beginNewTransaction (name);
         manager.perform (new Action (*this, std::move (changes)));
@@ -177,6 +217,9 @@ private:
     std::vector<Tracked> tracked;
     int compoundDepth = 0, serial = 0;
     bool applying = false;
+    // the last step, when endCompound made it and it is still the last (serial unchanged): a run may continue it
+    int continuableSerial = -1;
+    juce::String continuableName;
 
     JUCE_DECLARE_NON_COPYABLE (ParamUndo)
 };

@@ -12,6 +12,8 @@ BandEditor::BandEditor (BandModel& m, EditorState& s) : model (m), state (s)
     autoKey.setTooltip ("Auto threshold: play the track while AUTO is lit. The threshold settles where only the louder "
                         "moments of this band cross it (ABOVE) or only the quieter ones (BELOW). Click again to keep it.");
     autoKey.onToggle = [this] { setAutoLearning (autoBand < 0); };
+    // turning THRESH takes the threshold back from the learn, before the knob's own gesture begins
+    thresh.onEditStart = [this] { if (autoBand >= 0) setAutoLearning (false); };
 
     soloKey.setTooltip ("Listen to this band's region only (S). Click again to stop.");
     deleteKey.setTooltip ("Remove this band (Delete).");
@@ -35,8 +37,7 @@ BandEditor::BandEditor (BandModel& m, EditorState& s) : model (m), state (s)
         const int b = state.selected;
         model.beginEdit();
         model.resetBand (b);
-        model.endEdit ("Delete band " + juce::String (b + 1));
-        if (model.processor().getSoloBand() == b) model.processor().setSoloBand (-1);
+        model.endEdit ("Delete band " + juce::String (b + 1));   // (a solo on it ends with it: BandModel::resetBand)
         state.select (-1);
     };
     auto step = [this] (int dir)
@@ -67,8 +68,13 @@ BandEditor::~BandEditor()
 void BandEditor::setAutoLearning (bool on)
 {
     if (on && (state.selected < 0 || ! model.get (state.selected).dynamic)) on = false;
-    if (! on && autoBand >= 0)
-        model.endEdit ("Auto threshold, band " + juce::String (autoBand + 1));
+    // the learn is one gesture on the threshold (the host sees it touched, the undo history records one step for
+    // it), not a compound edit: that would fold every other edit made meanwhile into the same step
+    if (auto* p = std::exchange (autoParam, nullptr))
+    {
+        p->removeListener (this);   // (first: its own end is not another edit)
+        p->endChangeGesture();
+    }
     autoBand = -1;
     autoLevels.clear();
     autoFrames = 0;
@@ -76,9 +82,20 @@ void BandEditor::setAutoLearning (bool on)
     {
         autoBand = state.selected;
         autoLevels.reserve (60 * 120);
-        model.beginEdit();
+        autoParam = model.param (autoBand, ids::thresh);
+        autoParam->beginChangeGesture();
+        autoParam->addListener (this);   // (after its own begin)
     }
     autoKey.setToggleState (on, juce::dontSendNotification);
+}
+
+/** Another gesture starts on the threshold being learned (the table, undo / redo, a preset, A / B, EQ match): the
+    learn ends at once. Listeners hear a gesture newest first, so the learn's gesture ends before the undo history
+    and the host hear the new one begin: the two never overlap, and each is its own undo step. */
+void BandEditor::parameterGestureChanged (int, bool starting)
+{
+    if (starting && autoParam != nullptr && juce::MessageManager::existsAndIsCurrentThread())
+        setAutoLearning (false);
 }
 
 void BandEditor::learnThreshold()
@@ -92,7 +109,7 @@ void BandEditor::learnThreshold()
     auto sorted = autoLevels;
     const auto k = (size_t) ((double) (sorted.size() - 1) * (band.below ? 0.2 : 0.8));
     std::nth_element (sorted.begin(), sorted.begin() + (long) k, sorted.end());
-    model.set (autoBand, ids::thresh, juce::jlimit (-80.0f, 0.0f, std::round (sorted[k] * 2.0f) * 0.5f));
+    model.setInGesture (autoBand, ids::thresh, juce::jlimit (-80.0f, 0.0f, std::round (sorted[k] * 2.0f) * 0.5f));   // the learn's gesture
 }
 
 void BandEditor::bind()

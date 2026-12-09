@@ -27,17 +27,29 @@
 //      overlap are coupled, and one-band-at-a-time steps zig-zag between them.
 //   3. Repeat 1-2 until the RMS residual is below toleranceDb, maxBands are used, or a new band no longer pays
 //      for itself (it gains under 0.002 dB + 0.2 % RMS: dropped, and step 1 is retried once with every candidate
-//      at its least-squares gain too). Then a joint polish of every band, and a simplification pass: a band
+//      at its least-squares gain too). Then a joint polish of every band and the simplification. First twins
+//      are merged: two bands of one kind within kTwinOct octave, Q within a factor kTwinQRatio, which the display
+//      shows as one band (stacked at the Q bound for a peak narrower than maxQ allows, or splitting a gain, which
+//      the gain penalty favours) are replaced by one (the sum of the gains at the mean log frequency and log Q,
+//      refined alone) if the RMS residual grows by less than kTwinRmsDb and kTwinRmsRel of itself. Then a band
 //      stacked within half an octave of another (or under 0.5 dB) is removed if, after its neighbours are refined
-//      again, the RMS residual grows by less than 0.005 dB.
+//      again, the RMS residual grows by less than 0.005 dB, and twins that this made are merged.
 //   4. Refill: if that left bands unused and the residual above toleranceDb (a band removed, or a greedy stop that
-//      the joint polish has moved past), one more round of 1-3 on a quarter more budget.
+//      the joint polish has moved past), one more round of 1-2 on a quarter more budget, and the twin merge again.
+//   5. Second start: greedy picking is myopic, and it misses a shelf whose step a bell near the end hides (a -16 dB
+//      bell at 13 kHz under a +12 dB high shelf at 700 Hz leaves a third of the plateau at the edge) or whose
+//      plateau a wide bell fits better at first (shelves hidden by bells next to their corners). The fit then ends
+//      in a local minimum, a Q 0.3 bell standing in for the shelf. So if the fit misses toleranceDb, and by
+//      kSecondStartDb at least (a structural miss: below that a fit is within the analyser's own accuracy, and a
+//      second start seldom pays for itself), and shelves are allowed, steps 1-4 run again on half the budget from
+//      seeds: the low shelf, the high shelf or both, at the corners (scanned every kShelfSeedOct) and least-squares
+//      gains that fit the target best. The fit with the lower cost is kept.
 // Jacobians are forward differences of the band responses (stepping inward at a bound); steps are projected into
 // the box of limits. Bands come back sorted by frequency.
 // Deterministic (no randomness, a fixed order of operations), allocation-free (~100 KB of stack at most: the
 // working grid and the joint normal equations, accumulated over chunks of points) and bounded: the work stops at
-// a budget of band evaluations proportional to maxBands (at most ~25 ms for 12 bands on 256 points on a desktop
-// core, ~50 ms for 24). A UI-thread tool, not for the audio thread.
+// a budget of band evaluations proportional to maxBands, and the second start at half of it again (at most ~35 ms
+// for 12 bands on 256 points on a desktop core, ~70 ms for 24). A UI-thread tool, not for the audio thread.
 
 #include "Common.h"
 #include "FilterDesign.h"
@@ -46,6 +58,7 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <limits>
 
 namespace vernier::dsp
 {
@@ -76,9 +89,19 @@ constexpr int kBlock = 6;
 /** A shelf is proposed at an end only where the residual's lobe there is at least this fraction of its peak at the
     edge itself. */
 constexpr double kShelfLikeRatio = 0.6;
-/** Work budget, in band evaluations (one band at every point): kBudgetBase + kBudgetPerBand * maxBands, and a
-    quarter of that more for the refill round. */
-constexpr long long kBudgetBase = 500, kBudgetPerBand = 250;
+/** Work budget of a start, in band evaluations (one band at every point): kBudgetBase + kBudgetPerBand * maxBands,
+    and a quarter of that more for its refill round; the second start has half of that. */
+constexpr long long kBudgetBase = 450, kBudgetPerBand = 225;
+/** Twins (merged into one band): one kind, centres within kTwinOct octave, Qs within a factor kTwinQRatio; merged if
+    the RMS residual grows by less than kTwinRmsDb (ten times what a removal may cost: the pair reads as one band)
+    and less than kTwinRmsRel of itself, after kTwinRefine Levenberg-Marquardt steps on the merged band. */
+constexpr double kTwinOct = 0.01, kTwinQRatio = 1.3, kTwinRmsDb = 0.05, kTwinRmsRel = 0.2;
+constexpr int kTwinRefine = 4;
+/** The second start runs only if the first fit misses toleranceDb and this RMS residual (dB). */
+constexpr double kSecondStartDb = 0.1;
+/** Corner spacing (octaves) of the shelf seeds of the second start, and the most corners scanned per kind. */
+constexpr double kShelfSeedOct = 1.0;
+constexpr int kMaxSeedCorners = 32;
 /** Forward-difference steps of p (octave, dB, ln Q): small against any feature a band can have at Q <= 40. */
 constexpr std::array<double, 3> kFdStep { 1.0e-4, 1.0e-3, 1.0e-4 };
 /** Largest change of p in one step (a trust region against wild Gauss-Newton steps far from the minimum). */
@@ -483,6 +506,75 @@ inline Band shelfFromEdge (const Work& w, bool high) noexcept
     return b;
 }
 
+/** Seeds of the second start (step 5): the low shelf, the high shelf, or both (the low corner below the high one),
+    at corners every kShelfSeedOct across the grid and Q 0.7071, with the least-squares gains that lower the cost
+    most: the normal equations (S^T S + rho kSeedRef^2 I) x = S^T r of the shelves' responses S at a reference gain
+    (a shelf's dB response is close to proportional to its gain) with the gain penalty, whose solution gains b^T x.
+    The pair matters: where both ends move the same way, the best single shelf is a broadband offset (a high shelf
+    at the bottom of the range), not either end. Writes 0 .. min (2, maxSeeds) bands to out, returns their count. */
+inline int shelfSeeds (Work& w, int maxSeeds, std::array<Band, 2>& out) noexcept
+{
+    constexpr double kSeedRef = 6.0;   // reference gain (dB)
+    const int m = w.m;
+    const double span = w.lf[(size_t) m - 1] - w.lf[0];
+    const int nc = std::min (kMaxSeedCorners, std::max (2, (int) std::ceil (span / kShelfSeedOct) + 1));
+    const bool useL = ! w.haveShelf[kLowShelf] && maxSeeds > 0, useH = ! w.haveShelf[kHighShelf] && maxSeeds > 0;
+    const auto shelfAt = [&w, span, nc] (int kind, int c) {
+        Band b;
+        b.kind = kind;
+        b.p = w.clampP (kind, { w.lf[0] + span * c / (nc - 1), kSeedRef, std::log (kButterworthQ) });
+        return b;
+    };
+    const auto dot = [m] (const double* a, const double* b) {
+        double d = 0.0;
+        for (int i = 0; i < m; ++i) d += a[i] * b[i];
+        return d;
+    };
+    const double reg = w.rho * kSeedRef * kSeedRef;
+    double best = 0.0;
+    int n = 0;
+    const auto take = [&] (double gained, int count, const Band* b, const double* x) {
+        if (! (gained > best)) return;
+        best = gained;
+        n = count;
+        for (int k = 0; k < count; ++k)
+        {
+            out[(size_t) k] = b[k];
+            out[(size_t) k].p = w.clampP (b[k].kind, { b[k].p[0], kSeedRef * x[k], b[k].p[2] });
+        }
+    };
+    // the high shelves alone (their S^T S and S^T r kept for the pairs)
+    std::array<double, kMaxSeedCorners> hh {}, rh {};
+    for (int j = 0; j < nc && useH; ++j)
+    {
+        const Band bh = shelfAt (kHighShelf, j);
+        w.eval (bh, w.rb.data());
+        hh[(size_t) j] = dot (w.rb.data(), w.rb.data()) + reg;
+        rh[(size_t) j] = dot (w.r.data(), w.rb.data());
+        const double x = rh[(size_t) j] / hh[(size_t) j];
+        take (rh[(size_t) j] * x, 1, &bh, &x);
+    }
+    // each low shelf alone, and with each high shelf above it (the 2 x 2 system, by Cramer's rule)
+    for (int i = 0; i < nc && useL; ++i)
+    {
+        const Band bl = shelfAt (kLowShelf, i);
+        w.eval (bl, w.trial.data());
+        const double ll = dot (w.trial.data(), w.trial.data()) + reg, rl = dot (w.r.data(), w.trial.data());
+        const double x = rl / ll;
+        take (rl * x, 1, &bl, &x);
+        for (int j = i + 1; j < nc && useH && maxSeeds >= 2; ++j)
+        {
+            const Band pair[2] { bl, shelfAt (kHighShelf, j) };
+            w.eval (pair[1], w.rb.data());
+            const double lh = dot (w.trial.data(), w.rb.data()), det = ll * hh[(size_t) j] - lh * lh;
+            if (! (det > 1.0e-9 * ll * hh[(size_t) j])) continue;
+            const double xs[2] { (hh[(size_t) j] * rl - lh * rh[(size_t) j]) / det, (ll * rh[(size_t) j] - lh * rl) / det };
+            take (rl * xs[0] + rh[(size_t) j] * xs[1], 2, pair, xs);
+        }
+    }
+    return n;
+}
+
 /** Inserts band b at index bi (its response comes out of the residual). */
 inline void insertBand (Work& w, int bi, const Band& b) noexcept
 {
@@ -588,6 +680,58 @@ inline bool addBand (Work& w, bool lsGains) noexcept
     return true;
 }
 
+/** Twin merge (step 3): two bands of one kind within kTwinOct octave of each other with Qs within a factor
+    kTwinQRatio read as one band. They come from stacking at the Q bound (a narrower peak than maxQ allows) or from
+    the gain penalty, which a gain split over identical bands lowers (k bands of G / k pay G^2 / k). The closest such
+    pair is replaced by one band (the sum of the gains at the mean log frequency and log Q; coincident bands' dB
+    responses add, but a band's shape changes with its gain, so the merged band is refined alone); the merge stays if
+    the RMS residual grows by less than kTwinRmsDb and kTwinRmsRel of itself, else the pair stays as it was. Bounded
+    rather than budgeted (it runs after the budget is spent): at most 2 kMaxFitBands tries of ~30 band evaluations. */
+inline void mergeTwins (Work& w) noexcept
+{
+    std::array<bool, kMaxFitBands * kMaxFitBands> keep {};   // pairs (a, b), a < b, tried and left apart
+    const double qSpread = std::log (kTwinQRatio);
+    for (int tries = 0; tries < 2 * kMaxFitBands; ++tries)
+    {
+        int ia = -1, ib = -1;
+        double closest = 0.0;
+        for (int a = 0; a < w.nb; ++a)
+            for (int b = a + 1; b < w.nb; ++b)
+            {
+                const Band& x = w.band[(size_t) a];
+                const Band& y = w.band[(size_t) b];
+                const double d = std::abs (x.p[0] - y.p[0]);
+                if (x.kind != y.kind || d > kTwinOct || std::abs (x.p[2] - y.p[2]) > qSpread || keep[(size_t) (a * kMaxFitBands + b)]) continue;
+                if (ia < 0 || d < closest) { closest = d; ia = a; ib = b; }
+            }
+        if (ia < 0) return;
+        const auto savedBands = w.band;
+        const auto savedR = w.r;
+        const int savedN = w.nb;
+        const bool savedShelf[3] { w.haveShelf[0], w.haveShelf[1], w.haveShelf[2] };
+        const double before = w.rms();
+        const Band x = w.band[(size_t) ia], y = w.band[(size_t) ib];
+        Band one;
+        one.kind = x.kind;
+        one.p = w.clampP (x.kind, { 0.5 * (x.p[0] + y.p[0]), x.p[1] + y.p[1], 0.5 * (x.p[2] + y.p[2]) });
+        removeBand (w, ib);   // (ib > ia: ia keeps its index)
+        removeBand (w, ia);
+        insertBand (w, w.nb, one);
+        w.budget = std::max (w.budget, 8LL * kTwinRefine * w.m);   // (a refinement needs budget left)
+        refineBand (w, w.nb - 1, kTwinRefine);
+        if (w.rms() < before + std::min (kTwinRmsDb, kTwinRmsRel * before))
+        {
+            keep = {};   // (the indices moved)
+            continue;
+        }
+        w.band = savedBands;
+        w.r = savedR;
+        w.nb = savedN;
+        for (int k = 0; k < 3; ++k) w.haveShelf[k] = savedShelf[k];
+        keep[(size_t) (ia * kMaxFitBands + ib)] = true;
+    }
+}
+
 /** Simplification: a fit can end with redundant bands (two or three bells stacked where one would do, reached
     from different greedy starts). Each band with another within half an octave, or under 0.5 dB, is tried for
     removal, smallest gain first: its neighbours are refined again and the removal stays if the RMS residual
@@ -631,7 +775,8 @@ inline void simplify (Work& w) noexcept
 
 /** Fits bells (and a low / high shelf at the ends) to a target curve: targetDb at freqs (Hz, log-spaced; any
     order; points that are not finite, not positive or at / above Nyquist are ignored; with fewer than 3 valid
-    points nothing is fitted). Band magnitudes are FilterDesign's analog responses. Every band stays within the
+    points nothing is fitted). sampleRate sets Nyquist only (the rate clamped to 8 kHz .. 1.536 MHz); a rate that
+    is not finite or not positive is unknown (e.g. not prepared yet) and drops no point. Band magnitudes are FilterDesign's analog responses. Every band stays within the
     options: |gain| <= maxGainDb, Q in minQ .. maxQ (shelves at most kFitShelfMaxQ), bells inside the target's
     frequency range and shelves up to an octave beyond it, all within 10 Hz .. 30 kHz; shelves are 12 dB/oct.
     Writes the bands to `out`, sorted by frequency, and returns their count (0 .. min (maxBands, kMaxFitBands)). */
@@ -647,7 +792,8 @@ inline int fitCurve (const double* freqs, const double* targetDb, int numPoints,
     double qLo = clampd (orDefault (options.minQ, def.minQ), kMinQ, kMaxQ), qHi = clampd (orDefault (options.maxQ, def.maxQ), kMinQ, kMaxQ);
     if (qLo > qHi) std::swap (qLo, qHi);
     const double tol = std::max (0.0, orDefault (options.toleranceDb, def.toleranceDb));
-    const double nyquist = 0.5 * (std::isfinite (sampleRate) ? std::min (1536000.0, std::max (8000.0, sampleRate)) : 48000.0);
+    const double nyquist = std::isfinite (sampleRate) && sampleRate > 0.0 ? 0.5 * std::min (1536000.0, std::max (8000.0, sampleRate))
+                                                                         : std::numeric_limits<double>::infinity();
     if (maxBands == 0 || ! (gMax > 0.0)) return 0;
 
     cfit::Work w;
@@ -684,10 +830,9 @@ inline int fitCurve (const double* freqs, const double* targetDb, int numPoints,
     if (! options.allowShelves) w.haveShelf[cfit::kLowShelf] = w.haveShelf[cfit::kHighShelf] = true;   // (never proposed)
     w.rho = cfit::kGainPenalty * w.m;
 
-    // the budget: half for adding bands, the rest for the joint polish (down to a fifth) and the simplification;
-    // a quarter more for a refill round
+    // the budget of a start: half for adding bands, the rest for the joint polish (down to a fifth) and the
+    // simplification; a quarter more for a refill round
     const long long total = (cfit::kBudgetBase + cfit::kBudgetPerBand * maxBands) * w.m;
-    w.budget = total;
     // greedy: adds the best candidate and refines its neighbourhood while the budget is above `reserve`. A band
     // that gains (almost) nothing is not worth showing: it is dropped, the step is tried once more with every
     // candidate at its least-squares gain too, then the round stops.
@@ -711,17 +856,53 @@ inline int fitCurve (const double* freqs, const double* targetDb, int numPoints,
             rms = after;
         }
     };
-    grow (total / 2);
-    cfit::refineAll (w, 40, total / 5);
-    cfit::simplify (w);
-    // refill: the polish and the simplification can leave room for more (a band removed; a greedy stop the joint
-    // polish has since moved past, which happens with Q ranges narrower than the target's features)
-    if (w.nb < maxBands && w.rms() >= tol)
+    // one start (steps 1-4) from the bands in w, on `budget`
+    const auto start = [&w, &grow, maxBands, tol] (long long budget) noexcept {
+        w.budget = budget;
+        grow (budget / 2);
+        cfit::refineAll (w, 40, budget / 5);
+        cfit::mergeTwins (w);
+        cfit::simplify (w);
+        cfit::mergeTwins (w);   // (refining the neighbours of a removed band can make twins)
+        // refill: the polish and the simplification can leave room for more (a band removed; a greedy stop the
+        // joint polish has since moved past, which happens with Q ranges narrower than the target's features)
+        if (w.nb < maxBands && w.rms() >= tol)
+        {
+            const int before = w.nb;
+            w.budget = std::max (0LL, w.budget) + budget / 4;
+            grow (budget / 8);
+            if (w.nb > before)
+            {
+                cfit::refineAll (w, 20, 0);
+                cfit::mergeTwins (w);
+            }
+        }
+    };
+    start (total);
+
+    // step 5, the second start from shelf seeds, if the first misses the tolerance (and kSecondStartDb); the fit with
+    // the lower cost stays
+    if (options.allowShelves && w.rms() >= std::max (tol, cfit::kSecondStartDb))
     {
-        const int before = w.nb;
-        w.budget = std::max (0LL, w.budget) + total / 4;
-        grow (total / 8);
-        if (w.nb > before) cfit::refineAll (w, 20, 0);
+        const auto firstBands = w.band;
+        const auto firstR = w.r;
+        const int firstN = w.nb;
+        const double firstCost = w.cost();
+        w.nb = 0;
+        w.r = w.t;
+        w.haveShelf[cfit::kLowShelf] = w.haveShelf[cfit::kHighShelf] = false;
+        w.budget = total / 2;
+        std::array<cfit::Band, 2> seeds {};
+        const int ns = cfit::shelfSeeds (w, maxBands, seeds);
+        for (int k = 0; k < ns; ++k) cfit::insertBand (w, w.nb, seeds[(size_t) k]);
+        if (ns > 0) cfit::refineAll (w, 8, 0);
+        start (std::max (0LL, w.budget));
+        if (! (w.cost() < firstCost))
+        {
+            w.band = firstBands;
+            w.r = firstR;
+            w.nb = firstN;   // (haveShelf is not used past this point)
+        }
     }
 
     // sorted by frequency (bands numbered left to right)
@@ -745,9 +926,11 @@ inline int fitCurve (const double* freqs, const double* targetDb, int numPoints,
     Smoothing: a local linear fit (in dB over log2 f) to the points within +-smoothingOct / 2 of each point. Where
     the window lies inside the grid and the points are evenly spaced in log f this is exactly the fractional-octave
     moving average; at the ends, where the window is cut, the linear term keeps a slope from bending (local
-    regression, Cleveland 1979, with a rectangular kernel). freqs ascending. A point whose spectra are not finite
-    takes no part (its output is 0 dB, as is that of a point whose window holds no valid value); a level difference
-    beyond +-120 dB counts as +-120 dB; amount is clamped to +-4, maxDb to 0 .. 120. */
+    regression, Cleveland 1979, with a rectangular kernel). freqs in any order: ascending or descending grids take
+    O(n) (a sliding window), any other order O(n^2) (direct sums). A point whose frequency is not finite and
+    positive, or whose spectra are not finite, takes no part (its output is 0 dB, as is that of a point whose
+    window holds no valid value); a level difference beyond +-120 dB counts as +-120 dB; amount is clamped to +-4,
+    maxDb to 0 .. 120. */
 inline void matchTarget (const double* freqs, const float* currentDb, const float* referenceDb, int numPoints,
                          double smoothingOct, double amount, double maxDb, double* outTargetDb) noexcept
 {
@@ -760,7 +943,9 @@ inline void matchTarget (const double* freqs, const float* currentDb, const floa
     const double width = std::isfinite (smoothingOct) ? std::min (10.0, std::max (0.0, smoothingOct)) : 0.0;
     const double gain = std::isfinite (amount) ? std::min (4.0, std::max (-4.0, amount)) : 0.0;
     const double limit = std::isfinite (maxDb) ? std::min (120.0, std::max (0.0, maxDb)) : 0.0;
-    const auto lfOf = [freqs] (int i) { return std::isfinite (freqs[i]) && freqs[i] > 1.0e-3 ? std::log2 (freqs[i]) : -10.0; };
+    const double half = 0.5 * width + 1.0e-9;
+    constexpr double kMissing = 1.0e300;   // marks a point that takes no part, or whose window held no valid value
+    const auto validF = [freqs] (int i) { return std::isfinite (freqs[i]) && freqs[i] > 0.0; };
     const auto diff = [currentDb, referenceDb] (int i, double& d) {
         const double c = currentDb[i], r = referenceDb[i];
         if (! std::isfinite (c) || ! std::isfinite (r)) return false;
@@ -768,27 +953,75 @@ inline void matchTarget (const double* freqs, const float* currentDb, const floa
         return true;
     };
 
-    // Both window edges only move up as i rises, so two indices and running sums (of 1, x, x^2, y, x y with
-    // x = log2 f relative to the first point) give every point's regression in O(n).
-    const double x0 = lfOf (0);
-    int lo = 0, hi = -1;
+    // the order of the valid frequencies (equal neighbours count as both)
+    int first = -1;
+    bool ascending = true, descending = true;
+    for (int i = 0, prev = -1; i < numPoints; ++i)
+        if (validF (i))
+        {
+            if (prev >= 0)
+            {
+                ascending = ascending && freqs[i] >= freqs[prev];
+                descending = descending && freqs[i] <= freqs[prev];
+            }
+            if (first < 0) first = i;
+            prev = i;
+        }
+    if (first < 0)
+    {
+        std::fill (outTargetDb, outTargetDb + numPoints, 0.0);
+        return;
+    }
+
+    // running sums of 1, x, x^2, y, x y over a window (x = log2 f relative to the first valid point, for conditioning)
+    // and the local line's value at xi
+    const double x0 = std::log2 (freqs[first]);
     double s0 = 0.0, s1 = 0.0, s2 = 0.0, sy = 0.0, sxy = 0.0;
     const auto accumulate = [&] (int j, double sign) {
         double d;
-        if (! diff (j, d)) return;
-        const double x = lfOf (j) - x0;
+        if (! validF (j) || ! diff (j, d)) return;
+        const double x = std::log2 (freqs[j]) - x0;
         s0 += sign; s1 += sign * x; s2 += sign * x * x; sy += sign * d; sxy += sign * x * d;
     };
-    constexpr double kMissing = 1.0e300;   // marks a point whose window held no valid value
-    for (int i = 0; i < numPoints; ++i)
-    {
-        const double xi = lfOf (i) - x0, half = 0.5 * width + 1.0e-9;
-        while (hi + 1 < numPoints && lfOf (hi + 1) - x0 <= xi + half) accumulate (++hi, 1.0);
-        while (lo <= hi && lfOf (lo) - x0 < xi - half) accumulate (lo++, -1.0);
-        if (s0 < 0.5) { s0 = s1 = s2 = sy = sxy = 0.0; outTargetDb[i] = kMissing; continue; }   // (no drift)
+    const auto lineAt = [&] (double xi) {
+        if (s0 < 0.5) return kMissing;
         const double xb = s1 / s0, yb = sy / s0, sxx = s2 - s0 * xb * xb, sxyc = sxy - s0 * xb * yb;
         const double slope = sxx > 1.0e-9 * s0 * (half * half + 1.0e-12) ? sxyc / sxx : 0.0;
-        outTargetDb[i] = gain * (yb + slope * (xi - xb));
+        return gain * (yb + slope * (xi - xb));
+    };
+
+    if (ascending || descending)
+    {
+        // Sorted (a descending grid is swept through a reversed index view): both window edges only move up as the
+        // swept position k rises, so two indices and the running sums give every point's line in O(n). A point with
+        // an invalid frequency is passed over by both edges (it adds nothing).
+        const bool reversed = ! ascending;
+        const auto at = [numPoints, reversed] (int k) { return reversed ? numPoints - 1 - k : k; };
+        const auto xAt = [&] (int k) { return std::log2 (freqs[at (k)]) - x0; };
+        int lo = 0, hi = -1;
+        for (int k = 0; k < numPoints; ++k)
+        {
+            const int i = at (k);
+            if (! validF (i)) { outTargetDb[i] = kMissing; continue; }
+            const double xi = std::log2 (freqs[i]) - x0;
+            while (hi + 1 < numPoints && (! validF (at (hi + 1)) || xAt (hi + 1) <= xi + half)) accumulate (at (++hi), 1.0);
+            while (lo <= hi && (! validF (at (lo)) || xAt (lo) < xi - half)) accumulate (at (lo++), -1.0);
+            outTargetDb[i] = lineAt (xi);
+            if (s0 < 0.5) s0 = s1 = s2 = sy = sxy = 0.0;   // (an empty window: no drift carried on)
+        }
+    }
+    else
+    {
+        // any other order: the window of each point summed directly
+        for (int i = 0; i < numPoints; ++i)
+        {
+            if (! validF (i)) { outTargetDb[i] = kMissing; continue; }
+            const double xi = std::log2 (freqs[i]) - x0;
+            s0 = s1 = s2 = sy = sxy = 0.0;
+            for (int j = 0; j < numPoints; ++j)
+                if (validF (j) && std::abs (std::log2 (freqs[j]) - x0 - xi) <= half) accumulate (j, 1.0);
+            outTargetDb[i] = lineAt (xi);
+        }
     }
 
     // Level alignment with the limit: find c with mean over the alignment range of clip (x - c) = 0. That mean

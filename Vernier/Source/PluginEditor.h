@@ -49,7 +49,7 @@ private:
     void layoutCanvas();
     void saveUiState();
     void loadUiState();
-    void showAnalyzerMenu();
+    void showAnalyzerMenu (juce::Component& target);
 
     VernierAudioProcessor& proc;
     VernierLookAndFeel lnf;

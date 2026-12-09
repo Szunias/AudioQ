@@ -62,8 +62,10 @@ public:
     void redo();
     PresetManager& getPresets() noexcept { return *presets; }
 
-    /** Editor UI state (analyser settings, display range, size ...), saved with the session. */
-    juce::ValueTree getUiState();
+    /** Editor UI state (analyser settings, display range, size ...), saved with the session. Any thread: it is
+        kept apart from the APVTS state, under its own lock (a host may save while the editor writes). */
+    void setUiProperty (const juce::Identifier& name, const juce::var& value);
+    juce::var getUiProperty (const juce::Identifier& name, const juce::var& defaultValue) const;
 
     double getSampleRateForUi() const noexcept { return currentSampleRate; }
     vernier::ProcMode getEngineMode() const noexcept { return (vernier::ProcMode) engineMode.load(); }
@@ -94,10 +96,17 @@ public:
             a large host buffer must not make the spectrum flicker). */
         bool hasSignal (Source s) const noexcept { return silentFor[(size_t) s] < kSignalHoldSeconds; }
         static constexpr double kSignalHoldSeconds = 0.5;
-        /** Display settings shared by all three analysers (message thread). */
+        /** Display settings shared by all three analysers (message thread). Stored within the analysers' own
+            limits, so what the menu shows and the session saves is what they use. */
         const vernier::dsp::AnalyzerSettings& getSettings() const noexcept { return settings; }
-        void setSettings (const vernier::dsp::AnalyzerSettings& s)
+        void setSettings (vernier::dsp::AnalyzerSettings s)
         {
+            using SA = vernier::dsp::SpectrumAnalyzer;
+            const vernier::dsp::AnalyzerSettings d;
+            s.fftOrder = juce::jlimit (SA::kMinOrder, SA::kMaxOrder, s.fftOrder);
+            s.tiltDbPerOct = std::isfinite (s.tiltDbPerOct) ? juce::jlimit (-12.0, 12.0, s.tiltDbPerOct) : d.tiltDbPerOct;
+            s.smoothingOct = std::isfinite (s.smoothingOct) ? juce::jlimit (0.0, 2.0, s.smoothingOct) : d.smoothingOct;
+            s.decayDbPerSec = std::isfinite (s.decayDbPerSec) ? juce::jlimit (0.0, 2000.0, s.decayDbPerSec) : d.decayDbPerSec;
             settings = s;
             for (auto& a : analyzers) a.setSettings (s);
         }
@@ -188,6 +197,9 @@ private:
     juce::CriticalSection abLock;                 // abStates (getStateInformation may run on another thread)
     std::array<juce::ValueTree, 2> abStates;
     std::atomic<int> abSlot { 0 };
+
+    juce::CriticalSection uiLock;                 // uiState: the editor writes it, getStateInformation may read it on another thread
+    juce::ValueTree uiState { "UI" };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (VernierAudioProcessor)
 };

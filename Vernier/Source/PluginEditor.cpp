@@ -1,5 +1,15 @@
 #include "PluginEditor.h"
 
+namespace
+{
+    // the analyser menu's choices (a saved speed is snapped to one of them)
+    constexpr int kAnalyserRanges[] = { 60, 90, 120 };
+    constexpr double kDecays[] = { 10.0, 30.0, 60.0, 120.0 };
+    const char* const kDecayNames[] = { "Slow", "Medium", "Fast", "Very fast" };
+    constexpr int kFftOrders[] = { 12, 13, 14, 15 };
+    constexpr double kTilts[] = { 0.0, 3.0, 4.5, 6.0 };
+}
+
 //==============================================================================
 /** The row above the display: range, analyser and the tool keys. */
 class VernierAudioProcessorEditor::Toolbar : public juce::Component
@@ -27,7 +37,7 @@ public:
         toggleView (postKey, &EqDisplay::AnalyzerView::post);
         toggleView (scKey, &EqDisplay::AnalyzerView::sidechain);
         toggleView (freezeKey, &EqDisplay::AnalyzerView::freeze);
-        settingsKey.onClick = [this] { owner.showAnalyzerMenu(); };
+        settingsKey.onClick = [this] { owner.showAnalyzerMenu (settingsKey); };
         tableKey.onToggle = [this]
         {
             owner.tableShown = ! owner.tableShown;
@@ -37,12 +47,10 @@ public:
         };
         matchKey.onToggle = [this] { setTool (owner.tools.getTool() == ToolsPanel::Tool::match ? ToolsPanel::Tool::none : ToolsPanel::Tool::match); };
         collideKey.onToggle = [this] { setTool (owner.tools.getTool() == ToolsPanel::Tool::collisions ? ToolsPanel::Tool::none : ToolsPanel::Tool::collisions); };
-        sketchKey.onToggle = [this]
-        {
-            owner.display.setSketchMode (! owner.display.isSketchMode());
-            sketchKey.setToggleState (owner.display.isSketchMode(), juce::dontSendNotification);
-        };
-        owner.display.onSketchApplied = [this] { owner.display.setSketchMode (false); sketchKey.setToggleState (false, juce::dontSendNotification); };
+        sketchKey.onToggle = [this] { owner.display.setSketchMode (! owner.display.isSketchMode()); };
+        // the key follows the mode, whoever changes it (this key, Escape on the display, an applied sketch)
+        owner.display.onSketchModeChanged = [this] (bool active) { sketchKey.setToggleState (active, juce::dontSendNotification); };
+        owner.display.onSketchApplied = [this] { owner.display.setSketchMode (false); };
 
         preKey.setTooltip ("Analyser: the input (before the EQ), filled");
         postKey.setTooltip ("Analyser: the output (after the EQ), line");
@@ -132,7 +140,7 @@ VernierAudioProcessorEditor::VernierAudioProcessorEditor (VernierAudioProcessor&
     setConstrainer (constrainer.get());
     setResizable (true, true);
 
-    const float s = (float) (double) proc.getUiState().getProperty ("scale", 1.0);
+    const float s = (float) (double) proc.getUiProperty ("scale", 1.0);
     setSize (juce::roundToInt (kDesignW * juce::jlimit (0.75f, 2.0f, s)), juce::roundToInt (kDesignH * juce::jlimit (0.75f, 2.0f, s)));
     layoutCanvas();
     proc.setEditorIsOpen (true);
@@ -146,6 +154,8 @@ VernierAudioProcessorEditor::~VernierAudioProcessorEditor()
     stopTimer();
     saveUiState();
     proc.setEditorIsOpen (false);
+    proc.setSoloBand (-1);   // an audition ends with the window it was started from
+    juce::PopupMenu::dismissAllActiveMenus();   // an open menu draws with lnf, which goes with this editor
     setLookAndFeel (nullptr);
 }
 
@@ -160,7 +170,7 @@ void VernierAudioProcessorEditor::resized()
     const float s = (float) getWidth() / (float) kDesignW;
     canvas.setBounds (0, 0, kDesignW, kDesignH);
     canvas.setTransform (juce::AffineTransform::scale (s));
-    proc.getUiState().setProperty ("scale", s, nullptr);
+    proc.setUiProperty ("scale", s);
 }
 
 void VernierAudioProcessorEditor::showTable (bool shown)
@@ -177,15 +187,16 @@ void VernierAudioProcessorEditor::layoutCanvas()
     header.setBounds (0, 0, kDesignW, 48);
     toolbar->setBounds (0, 50, kDesignW, 28);
     const juce::Rectangle<int> graph (12, 80, kDesignW - 24, 420);
-    auto area = graph;
+    // the tools sheet keeps the graph's full height (its MATCH rows need it); the table and the display share the rest
+    tools.setBounds (graph.withTrimmedLeft (graph.getWidth() - 300));
+    auto area = tools.isVisible() ? graph.withTrimmedRight (306) : graph;
     table.setVisible (tableShown);
     if (tableShown)
     {
         table.setBounds (area.removeFromBottom (190));
         area.removeFromBottom (6);
     }
-    tools.setBounds (graph.getRight() - 300, area.getY(), 300, area.getHeight());
-    display.setBounds (tools.isVisible() ? area.withTrimmedRight (306) : area);
+    display.setBounds (area);
     bandEditor.setBounds (12, 508, 810, 180);
     output.setBounds (830, 508, kDesignW - 842, 180);
 }
@@ -210,29 +221,33 @@ void VernierAudioProcessorEditor::frame()
 }
 
 //==============================================================================
-void VernierAudioProcessorEditor::showAnalyzerMenu()
+void VernierAudioProcessorEditor::showAnalyzerMenu (juce::Component& target)
 {
+    // item ids: 1, 2 the toggles; then one block of 100 per submenu, base + the choice's index
+    enum { rangeIds = 100, speedIds = 200, resolutionIds = 300, tiltIds = 400 };
     auto v = display.getAnalyzerView();
     juce::PopupMenu m, ranges;
-    for (int r : { 60, 90, 120 })
-        ranges.addItem (100 + r, juce::String (r) + " dB", true, (int) v.rangeDb == r);
+    for (int i = 0; i < (int) std::size (kAnalyserRanges); ++i)
+        ranges.addItem (rangeIds + i, juce::String (kAnalyserRanges[i]) + " dB", true, (int) v.rangeDb == kAnalyserRanges[i]);
     m.addSubMenu ("Analyser range", ranges);
     m.addItem (1, "Resonance markers", true, v.resonances);
     m.addSeparator();
     const auto settings = proc.getAnalysis().getSettings();
     juce::PopupMenu speed, res, tilt;
-    static const double decays[] = { 10.0, 30.0, 60.0, 120.0 };
-    static const char* const decayNames[] = { "Slow", "Medium", "Fast", "Very fast" };
-    for (int i = 0; i < 4; ++i) speed.addItem (200 + i, decayNames[i], true, std::abs (settings.decayDbPerSec - decays[i]) < 0.5);
-    for (int o : { 12, 13, 14, 15 }) res.addItem (300 + o, juce::String (1 << o) + " points", true, settings.fftOrder == o);
-    for (double t : { 0.0, 3.0, 4.5, 6.0 }) tilt.addItem (400 + (int) (t * 10), juce::String (t, 1) + " dB/oct", true, std::abs (settings.tiltDbPerOct - t) < 0.01);
+    for (int i = 0; i < (int) std::size (kDecays); ++i)
+        speed.addItem (speedIds + i, kDecayNames[i], true, std::abs (settings.decayDbPerSec - kDecays[i]) < 0.5);
+    for (int i = 0; i < (int) std::size (kFftOrders); ++i)
+        res.addItem (resolutionIds + i, juce::String (1 << kFftOrders[i]) + " points", true, settings.fftOrder == kFftOrders[i]);
+    for (int i = 0; i < (int) std::size (kTilts); ++i)
+        tilt.addItem (tiltIds + i, juce::String (kTilts[i], 1) + " dB/oct", true, std::abs (settings.tiltDbPerOct - kTilts[i]) < 0.01);
     m.addSubMenu ("Speed", speed);
     m.addSubMenu ("Resolution", res);
     m.addSubMenu ("Tilt", tilt);
     m.addItem (2, "Peak hold", true, settings.peakHold);
+    m.setLookAndFeel (&getLookAndFeel());
 
     juce::Component::SafePointer<VernierAudioProcessorEditor> safe (this);
-    m.showMenuAsync (juce::PopupMenu::Options(), [safe] (int r)
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target), [safe] (int r)
     {
         if (safe == nullptr || r == 0) return;
         auto view = safe->display.getAnalyzerView();
@@ -243,12 +258,14 @@ void VernierAudioProcessorEditor::showAnalyzerMenu()
             change (st);
             hub.setSettings (st);
         };
+        // the index of r in the block starting at `base` holding `choices`, or -1
+        auto choice = [r] (int base, const auto& choices) { return r >= base && r - base < (int) std::size (choices) ? r - base : -1; };
         if (r == 1) view.resonances = ! view.resonances;
         else if (r == 2) apply ([] (vernier::dsp::AnalyzerSettings& st) { st.peakHold = ! st.peakHold; });
-        else if (r >= 400) { const double t = (r - 400) / 10.0; apply ([t] (vernier::dsp::AnalyzerSettings& st) { st.tiltDbPerOct = t; }); }
-        else if (r >= 300) { const int o = r - 300; apply ([o] (vernier::dsp::AnalyzerSettings& st) { st.fftOrder = o; }); }
-        else if (r >= 200) { static const double d[] = { 10.0, 30.0, 60.0, 120.0 }; const double decay = d[r - 200]; apply ([decay] (vernier::dsp::AnalyzerSettings& st) { st.decayDbPerSec = decay; }); }
-        else if (r >= 100) view.rangeDb = (float) (r - 100);
+        else if (const int ri = choice (rangeIds, kAnalyserRanges); ri >= 0) view.rangeDb = (float) kAnalyserRanges[ri];
+        else if (const int di = choice (speedIds, kDecays); di >= 0) apply ([di] (vernier::dsp::AnalyzerSettings& st) { st.decayDbPerSec = kDecays[di]; });
+        else if (const int oi = choice (resolutionIds, kFftOrders); oi >= 0) apply ([oi] (vernier::dsp::AnalyzerSettings& st) { st.fftOrder = kFftOrders[oi]; });
+        else if (const int ti = choice (tiltIds, kTilts); ti >= 0) apply ([ti] (vernier::dsp::AnalyzerSettings& st) { st.tiltDbPerOct = kTilts[ti]; });
         safe->display.setAnalyzerView (view);
         safe->saveUiState();
     });
@@ -256,39 +273,40 @@ void VernierAudioProcessorEditor::showAnalyzerMenu()
 
 void VernierAudioProcessorEditor::saveUiState()
 {
-    auto ui = proc.getUiState();
     const auto v = display.getAnalyzerView();
-    ui.setProperty ("range", display.getRangeDb(), nullptr);
-    ui.setProperty ("aPre", v.pre, nullptr);
-    ui.setProperty ("aPost", v.post, nullptr);
-    ui.setProperty ("aSc", v.sidechain, nullptr);
-    ui.setProperty ("aRange", v.rangeDb, nullptr);
-    ui.setProperty ("aRes", v.resonances, nullptr);
-    ui.setProperty ("table", tableShown, nullptr);
+    proc.setUiProperty ("range", display.getRangeDb());
+    proc.setUiProperty ("aPre", v.pre);
+    proc.setUiProperty ("aPost", v.post);
+    proc.setUiProperty ("aSc", v.sidechain);
+    proc.setUiProperty ("aRange", v.rangeDb);
+    proc.setUiProperty ("aRes", v.resonances);
+    proc.setUiProperty ("table", tableShown);
     const auto st = proc.getAnalysis().getSettings();
-    ui.setProperty ("aOrder", st.fftOrder, nullptr);
-    ui.setProperty ("aTilt", st.tiltDbPerOct, nullptr);
-    ui.setProperty ("aDecay", st.decayDbPerSec, nullptr);
-    ui.setProperty ("aHold", st.peakHold, nullptr);
+    proc.setUiProperty ("aOrder", st.fftOrder);
+    proc.setUiProperty ("aTilt", st.tiltDbPerOct);
+    proc.setUiProperty ("aDecay", st.decayDbPerSec);
+    proc.setUiProperty ("aHold", st.peakHold);
 }
 
 void VernierAudioProcessorEditor::loadUiState()
 {
-    auto ui = proc.getUiState();
-    display.setRangeDb ((float) (double) ui.getProperty ("range", 12.0));
+    display.setRangeDb ((float) (double) proc.getUiProperty ("range", 12.0));
     EqDisplay::AnalyzerView v;
-    v.pre = ui.getProperty ("aPre", true);
-    v.post = ui.getProperty ("aPost", true);
-    v.sidechain = ui.getProperty ("aSc", true);
-    v.rangeDb = (float) (double) ui.getProperty ("aRange", 90.0);
-    v.resonances = ui.getProperty ("aRes", true);
+    v.pre = proc.getUiProperty ("aPre", true);
+    v.post = proc.getUiProperty ("aPost", true);
+    v.sidechain = proc.getUiProperty ("aSc", true);
+    v.rangeDb = (float) (double) proc.getUiProperty ("aRange", 90.0);
+    v.resonances = proc.getUiProperty ("aRes", true);
     display.setAnalyzerView (v);
-    tableShown = ui.getProperty ("table", false);
+    tableShown = proc.getUiProperty ("table", false);
     vernier::dsp::AnalyzerSettings st;
-    st.fftOrder = juce::jlimit (12, 15, (int) ui.getProperty ("aOrder", 13));
-    st.tiltDbPerOct = (double) ui.getProperty ("aTilt", 4.5);
-    st.decayDbPerSec = (double) ui.getProperty ("aDecay", 30.0);
-    st.peakHold = ui.getProperty ("aHold", false);
+    st.fftOrder = juce::jlimit (12, 15, (int) proc.getUiProperty ("aOrder", 13));
+    st.tiltDbPerOct = (double) proc.getUiProperty ("aTilt", 4.5);
+    // one of the menu's speeds (sessions saved by the overlapping menu ids hold garbage here)
+    const auto decay = (double) proc.getUiProperty ("aDecay", 30.0);
+    st.decayDbPerSec = 30.0;
+    for (const double d : kDecays) if (std::abs (decay - d) < 0.5) st.decayDbPerSec = d;
+    st.peakHold = proc.getUiProperty ("aHold", false);
     proc.getAnalysis().setSettings (st);
 }
 

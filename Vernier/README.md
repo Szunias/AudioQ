@@ -14,14 +14,14 @@ of where your track collides with the others. VST3, AU (macOS) and standalone, b
     runs the closed-form matched design, which follows any modulation without clicks. When it comes to rest, a
     numerical fit to the analog curve, made on a background thread, fades in over 64 samples. The audio thread
     never waits for a fit. Bands set above Nyquist (up to 30 kHz) keep their analog tail in the audible range.
-  - *Natural Phase*: the analog filters' magnitude and phase, as a short FIR with a few milliseconds of latency.
+  - *Natural Phase*: the analog filters' magnitude and phase, as an FIR with a few milliseconds of latency.
   - *Linear Phase* (Low, Medium, High, Very High, Maximum): no phase shift at all; more resolution in the
     lows costs more latency. The header shows the latency of the current mode in milliseconds.
-- **Dynamic EQ on any band**: threshold, range (cut or boost), ratio, attack, release, above or below the
-  threshold, from the band's own frequencies or an external side-chain. The display shows the range and where
-  the band is right now; the band panel shows the detector level against the threshold. **AUTO** sets the
-  threshold for you: play the track while it is lit and the threshold settles where only the louder moments
-  of that band cross it (or only the quieter ones, in BELOW mode).
+- **Dynamic EQ on any bell, shelf or tilt**: threshold, range (cut or boost), ratio, attack, release, above or
+  below the threshold, from the band's own frequencies or an external side-chain. The display shows the range
+  and where the band is right now; the band panel shows the detector level against the threshold. **AUTO**
+  sets the threshold for you: play the track while it is lit and the threshold settles where only the louder
+  moments of that band cross it (or only the quieter ones, in BELOW mode).
 - **Placement per band**: Stereo, Left, Right, Mid or Side. Bands in other placements draw their own dashed
   curve, labelled L / R / M / S.
 - **Analyser**: input (filled), output (line) and side-chain, range, speed, resolution, tilt, freeze and peak

@@ -12,15 +12,17 @@
     placements), dynamic bands' live curves and ranges, and the band nodes.
 
     Mouse: double-click empty space adds a band (a cut near the ends of the range); drag a node to move it
-    (Shift fine, Alt drags Q, on cuts and notches the vertical drag is Q); wheel = Q; double-click a node turns
-    it on / off; right-click a node for its menu; drag on empty space selects a group (then drag any selected
-    node to move them all); click a resonance marker to drop a cut on it. With Sketch on, draw the curve you
-    want and VERNIER fits bands to it. Keys: arrows move the selected band (Shift fine), Delete removes it,
-    S solos it, Escape deselects. Every edit is one undo step.
+    (Shift fine, Alt drags Q, on cuts and notches the vertical drag is Q); wheel over a node = Q; double-click a
+    node turns it on / off; right-click a node for its menu; drag on empty space selects a group (then drag any
+    selected node to move them all); click a resonance marker to drop a cut on it (the marker hides while a cut
+    sits on it). With Sketch on, draw the curve you want and VERNIER fits bands to it. Keys: arrows move the
+    selected band (Shift fine), Delete removes it, S solos it, Escape deselects. Every edit is one undo step (a
+    run of wheel turns or arrow presses too).
 */
 class EqDisplay : public juce::Component,
                   public juce::TooltipClient,
-                  private juce::ChangeListener
+                  private juce::ChangeListener,
+                  private juce::Timer
 {
 public:
     EqDisplay (BandModel&, EditorState&);
@@ -36,8 +38,10 @@ public:
     void setAnalyzerView (const AnalyzerView& v) { analyzerView = v; repaint(); }
     const AnalyzerView& getAnalyzerView() const noexcept { return analyzerView; }
 
-    void setSketchMode (bool on) { sketchMode = on; sketchPoints.clear(); setMouseCursor (on ? juce::MouseCursor::CrosshairCursor : juce::MouseCursor::NormalCursor); repaint(); }
+    /** Sketch mode on / off (also Escape turns it off); onSketchModeChanged reports every change, for the SKETCH key. */
+    void setSketchMode (bool on);
     bool isSketchMode() const noexcept { return sketchMode; }
+    std::function<void (bool active)> onSketchModeChanged;
     std::function<void()> onSketchApplied;
 
     /** Collision overlay: severity 0..1 per registry bin (empty = none) and the other track's name. */
@@ -63,6 +67,7 @@ public:
     void mouseDoubleClick (const juce::MouseEvent&) override;
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
     bool keyPressed (const juce::KeyPress&) override;
+    void focusLost (FocusChangeType) override;
     juce::String getTooltip() override;
 
 private:
@@ -70,6 +75,7 @@ private:
     static constexpr double kMinHz = 10.0, kMaxHz = 30000.0;
 
     void changeListenerCallback (juce::ChangeBroadcaster*) override { repaint(); }
+    void timerCallback() override { endRun(); }
 
     // mapping
     float xForFreq (double f) const noexcept;
@@ -81,9 +87,17 @@ private:
 
     // model / curves
     void updateCurves (bool force);
+    static double curveAt (const float* db, double f) noexcept;
+    void dropGoneBands();
     juce::Point<float> nodePosition (int b) const;
     int nodeAt (juce::Point<float>) const;
+    bool isCut (double hz) const;
     int resonanceAt (juce::Point<float>) const;
+    void startNodeDrag (const juce::MouseEvent&);
+    void setDragged (int band, const char* id, float plain);
+    void endNodeDrag();
+    void endRunEdit (const juce::String& name);
+    void endRun();
     void showBandMenu (int b);
     void deleteSelected();
     void addBandAt (juce::Point<float>);
@@ -140,7 +154,10 @@ private:
     bool mouseInside = false, dragFine = false, dragQ = false;
     struct Start { int band; float freq, gain, q; };
     std::vector<Start> dragStartValues;
+    std::vector<juce::RangedAudioParameter*> dragGestures;   // opened as the drag moves them, held until mouse up
     juce::String pendingEditName;   // an edit opened by a spectrum grab, closed on mouse up
+    bool resonanceGrabbed = false;  // the last press cut a resonance: the second press of a double-click is ignored
+    juce::String runName;           // the run of wheel turns / arrow presses going on, one undo step ("" = none)
     juce::Rectangle<float> box;
     bool sketchMode = false;
     std::vector<juce::Point<float>> sketchPoints;

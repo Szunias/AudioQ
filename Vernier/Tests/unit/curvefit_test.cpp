@@ -1,17 +1,20 @@
 // CurveFit.h: the fitter's band model equals FilterDesign's analogResponse; single bands are recovered exactly;
 // the spec's accuracy targets (a curve made by 4 known bands matched with RMS error < 0.3 dB using <= 6 bands, on a
-// fixed curve and on 200 random ones, also with shelves; a pink-to-white tilt matched within 0.75 dB RMS, from the
-// analytic spectra and from real pink and white noise through the SpectrumAnalyzer); readable fits (the total gain
-// of a fit stays close to the known bands'); the limits (maxBands with no write past the count, gain limit, Q
-// range, shelf Q, shelves off, frequency range, Nyquist); the tolerance; input order and dense grids; fit time
-// (12 bands on 256 points under 50 ms of thread CPU, scaled); matchTarget (exact difference, local-linear
-// fractional-octave smoothing against a brute-force reference, slopes kept at the ends, amount, limit and level
-// alignment holding together, missing values); NaN / inf / null safety; determinism; no allocation; stack use.
-// Every check prints the measured value.
+// fixed curve and on random ones: 4 bells, shelves + bells, and over the default option ranges - bells Q 0.3 .. 12
+// at +-18 dB, shelves at the ends, one shelf, shelf corners anywhere - and two curves whose shelf a greedy start
+// misses; a pink-to-white tilt matched within 0.75 dB RMS, from the analytic spectra and from real pink and white
+// noise through the SpectrumAnalyzer); readable fits (the total gain of a fit stays close to the known bands'; no
+// twin bands in sketches with steps); the limits (maxBands with no write past the count, gain limit, Q range,
+// shelf Q, shelves off, frequency range, Nyquist, unknown sample rates); the tolerance; input order and dense
+// grids; fit time (12 bands on 256 points under 50 ms of thread CPU, scaled); matchTarget (exact difference,
+// local-linear fractional-octave smoothing against a brute-force reference, slopes kept at the ends, amount, limit
+// and level alignment holding together, missing values, descending / shuffled / invalid frequencies); NaN / inf /
+// null safety; determinism; no allocation; stack use. Every check prints the measured value.
 #include "TestKit.h"
 #include "../../Source/dsp/CurveFit.h"
 #include "../../Source/dsp/Analyzer.h"   // the end-to-end EQ match check
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdlib>
@@ -290,6 +293,193 @@ void testFourBands()
                         "worst ratio %.3f", worstRatio);
         testkit::check (unsorted == 0, "  bands sorted by frequency", "%d unsorted fits", unsorted);
     }
+
+    // the default option ranges (bells Q 0.3 .. 12 at +-18 dB, shelves Q 0.4 .. 1 at +-18 dB): wider than the
+    // families above, where a greedy start can miss a shelf (hidden by a bell near its corner or at the end)
+    struct Family { const char* name; unsigned seed; Bands (*make) (Rng&); };
+    const Family families[] = {
+        { "300 random curves: 4 bells (Q 0.3 .. 12, +-18 dB)", 101, [] (Rng& rng) { return randomBells (rng, 4, 40.0, 16000.0, 18.0, 0.3, 12.0); } },
+        { "300 random curves: low shelf 40 Hz .. 1 kHz + 2 bells + high shelf 1 .. 16 kHz", 102, [] (Rng& rng) {
+              Bands k = randomBells (rng, 4, 40.0, 16000.0, 18.0, 0.3, 12.0);
+              k[0] = randomBand (rng, Shape::lowShelf, 40.0, 1000.0, 18.0, 0.4, 1.0, false);
+              k[3] = randomBand (rng, Shape::highShelf, 1000.0, 16000.0, 18.0, 0.4, 1.0, false);
+              return k; } },
+        { "300 random curves: one shelf (at its end) + 3 bells", 103, [] (Rng& rng) {
+              Bands k = randomBells (rng, 4, 40.0, 16000.0, 18.0, 0.3, 12.0);
+              const bool high = uniform (rng, 0.0, 1.0) < 0.5;
+              k[0] = high ? randomBand (rng, Shape::highShelf, 1000.0, 16000.0, 18.0, 0.4, 1.0, false)
+                          : randomBand (rng, Shape::lowShelf, 40.0, 1000.0, 18.0, 0.4, 1.0, false);
+              return k; } },
+        // beyond the model (shelves at the ends): corners anywhere, so a low shelf at 8 kHz or a high shelf at 60 Hz,
+        // and inverted pairs (the low corner above the high one: a broad bump or dip on an offset, which the fit
+        // builds from other bands). Measured with a bound on the misses: at most 1 %, none at 0.5 dB.
+        { "300 random curves beyond the model (<= 1 % misses): shelf corners anywhere, low below high", 104, [] (Rng& rng) {
+              Bands k = randomBells (rng, 4, 40.0, 16000.0, 18.0, 0.3, 12.0);
+              k[0] = randomBand (rng, Shape::lowShelf, 40.0, 16000.0, 18.0, 0.4, 1.0, false);
+              k[3] = randomBand (rng, Shape::highShelf, 40.0, 16000.0, 18.0, 0.4, 1.0, false);
+              if (k[0].freq > k[3].freq) std::swap (k[0].freq, k[3].freq);
+              return k; } },
+        { "300 random curves beyond the model (<= 1 % misses): inverted shelves (low corner above high)", 105, [] (Rng& rng) {
+              Bands k = randomBells (rng, 4, 40.0, 16000.0, 18.0, 0.3, 12.0);
+              k[0] = randomBand (rng, Shape::lowShelf, 40.0, 16000.0, 18.0, 0.4, 1.0, false);
+              k[3] = randomBand (rng, Shape::highShelf, 40.0, 16000.0, 18.0, 0.4, 1.0, false);
+              if (k[0].freq < k[3].freq) std::swap (k[0].freq, k[3].freq);
+              return k; } },
+    };
+    for (const auto& fam : families)
+    {
+        Rng rng (fam.seed);
+        const int trials = 300;
+        const bool inModel = fam.seed < 104;
+        double worst = 0.0, meanRms = 0.0, meanBands = 0.0;
+        int maxN = 0, fails = 0;
+        for (int trial = 0; trial < trials; ++trial)
+        {
+            const Bands k = fam.make (rng);
+            const auto t = curve (k.data(), 4, f);
+            const Fit r = fit (f, t, o);
+            worst = std::max (worst, r.err.rms);
+            meanRms += r.err.rms / trials;
+            meanBands += (double) r.n / trials;
+            maxN = std::max (maxN, r.n);
+            fails += r.err.rms < 0.3 && r.n <= 6 ? 0 : 1;
+        }
+        // in the model: no miss; beyond it: at most 1 % of the fits at or above 0.3 dB, none at 0.5 dB
+        testkit::check (inModel ? fails == 0 : (fails <= trials / 100 && worst < 0.5 && maxN <= 6), fam.name,
+                        "worst rms %.4f dB (mean %.4f), bands mean %.2f max %d, %d fits >= 0.3 dB", worst, meanRms, meanBands, maxN, fails);
+    }
+
+    // two curves whose shelf the greedy start misses (found by review): a high shelf at 714 Hz under a -16 dB bell
+    // at 13 kHz (the edge holds a third of the plateau: a Q 0.3 bell took the shelf's place, 0.48 dB), and a low
+    // shelf at 312 Hz hidden by boosts at 56 and 156 Hz (it landed at 53 Hz, 0.30 dB)
+    {
+        const BandSpec cases[][4] = {
+            { band (Shape::highShelf, 714.0, 12.2, 0.77), band (Shape::lowShelf, 45.0, -6.3, 0.75), band (Shape::bell, 13082.0, -15.9, 1.48), band (Shape::bell, 202.0, 5.0, 9.8) },
+            { band (Shape::lowShelf, 312.0, -12.3, 0.95), band (Shape::highShelf, 6385.0, -14.4, 0.66), band (Shape::bell, 56.0, 10.0, 1.3), band (Shape::bell, 156.0, 8.6, 2.19) } };
+        const char* names[] = { "high shelf 714 Hz under a -16 dB bell at 13 kHz", "low shelf 312 Hz hidden by boosts at 56 / 156 Hz" };
+        for (int c = 0; c < 2; ++c)
+        {
+            const auto t = curve (cases[c], 4, f);
+            const Fit r = fit (f, t, o);
+            double shelfF = 0.0;
+            for (int b = 0; b < r.n; ++b)
+                if (r.b[(size_t) b].shape == cases[c][0].shape) shelfF = r.b[(size_t) b].freq;
+            char what[96];
+            std::snprintf (what, sizeof (what), "  %s", names[c]);
+            testkit::check (r.err.rms < 0.3 && r.n <= 6 && std::abs (std::log2 (shelfF / cases[c][0].freq)) < 0.25, what,
+                            "rms %.4f dB, %d bands, the shelf at %.0f Hz", r.err.rms, r.n, shelfF);
+        }
+    }
+}
+
+/** Twins in a fit: two bands of one kind centred within 0.01 octave with Qs within a factor 1.3 (one band on the
+    display); `composite` counts the same-centre pairs of clearly different Q (a narrow tip on a wide bell). */
+int twins (const Fit& r, int* composite = nullptr)
+{
+    int n = 0;
+    for (int a = 0; a < r.n; ++a)
+        for (int b = a + 1; b < r.n; ++b)
+        {
+            const BandSpec& x = r.b[(size_t) a];
+            const BandSpec& y = r.b[(size_t) b];
+            if (x.shape != y.shape || std::abs (std::log2 (x.freq / y.freq)) > 0.01) continue;
+            if (std::abs (std::log (x.q / y.q)) <= std::log (1.3)) ++n;
+            else if (composite != nullptr) ++*composite;
+        }
+    return n;
+}
+
+void testSketchTwins()
+{
+    std::printf ("Readable sketches (steps): no twin bands\n");
+    // Sketch targets have steps where the drawn stretch meets the curve. A fit used to keep two bells at the same
+    // frequency and Q there (stacked at the Q bound for a narrower peak), each pair doing one band's job.
+    {
+        const auto f = logGrid();
+        std::vector<double> t (f.size());
+        for (size_t i = 0; i < f.size(); ++i) t[i] = f[i] > 2000.0 && f[i] < 3000.0 ? -15.0 : 0.0;
+        const Fit r = fit (f, t, FitOptions {});
+        testkit::check (twins (r) == 0, "a -15 dB notch with steep walls at 2 .. 3 kHz (default options)", "%d twins; %d bands, rms %.3f dB", twins (r), r.n, r.err.rms);
+    }
+    // targets the way the editor's sketch builds them: a flat curve with a drawn piecewise-linear stretch replacing
+    // it (steps at both ends; its grid, maxBands 12, maxGain 24), and 1 .. 3 drawn rectangles (default options)
+    std::vector<double> f (256);
+    for (size_t i = 0; i < f.size(); ++i) f[i] = 20.0 * std::pow (1000.0, (double) i / 255.0);
+    for (int family = 0; family < 2; ++family)
+    {
+        Rng rng (family == 0 ? 4242 : 77);
+        const int trials = 150;
+        int nTwins = 0, composite = 0;
+        double meanBands = 0.0, meanRms = 0.0;
+        for (int trial = 0; trial < trials; ++trial)
+        {
+            std::vector<double> t (f.size(), 0.0);
+            FitOptions o;
+            if (family == 0)
+            {
+                o.maxBands = 12;
+                o.maxGainDb = 24.0;
+                const double x0 = std::log2 (20.0) + uniform (rng, 0.0, 9.0);
+                const double width = uniform (rng, 0.5, 4.5);
+                const int np = 3 + (int) uniform (rng, 0.0, 6.0);
+                std::vector<double> px ((size_t) np), py ((size_t) np);
+                double y = uniform (rng, -12.0, 12.0);
+                for (int k = 0; k < np; ++k)
+                {
+                    px[(size_t) k] = x0 + width * k / (np - 1);
+                    py[(size_t) k] = y;
+                    y = std::min (18.0, std::max (-18.0, y + uniform (rng, -6.0, 6.0)));
+                }
+                for (size_t i = 0; i < f.size(); ++i)
+                {
+                    const double x = std::log2 (f[i]);
+                    if (x < px.front() || x > px.back()) continue;
+                    int k = 0;
+                    while (k < np - 2 && px[(size_t) k + 1] < x) ++k;
+                    t[i] = py[(size_t) k] + (x - px[(size_t) k]) / (px[(size_t) k + 1] - px[(size_t) k]) * (py[(size_t) k + 1] - py[(size_t) k]);
+                }
+            }
+            else
+            {
+                const int nr = 1 + (int) uniform (rng, 0.0, 3.0);
+                for (int k = 0; k < nr; ++k)
+                {
+                    const double c = uniform (rng, -5.0, 4.0), width = uniform (rng, 0.2, 2.0);
+                    const double sign = uniform (rng, 0.0, 1.0) < 0.5 ? -1.0 : 1.0;
+                    const double g = sign * uniform (rng, 6.0, 18.0);
+                    for (size_t i = 0; i < f.size(); ++i) if (std::abs (std::log2 (f[i] / 1000.0) - c) < 0.5 * width) t[i] += g;
+                }
+            }
+            const Fit r = fit (f, t, o);
+            nTwins += twins (r, &composite);
+            meanBands += (double) r.n / trials;
+            meanRms += r.err.rms / trials;
+        }
+        testkit::check (nTwins == 0, family == 0 ? "150 sketched stretches (steps at both ends)" : "150 sketched rectangles (1 .. 3)",
+                        "%d twins (same-centre pairs of clearly different Q: %d); bands mean %.2f, rms mean %.3f dB", nTwins, composite, meanBands, meanRms);
+    }
+    {
+        // the merge must not cost a fit that uses many bands (tolerance 0): each merge is bounded by the RMS it starts
+        // from, absolute and relative. Merges bounded by an absolute step alone compounded on this target: 24 bands at
+        // 0.033 dB became 18 bands at 0.092 dB (three merges of +0.006, +0.000 and +0.049 dB).
+        const auto g = logGrid();
+        Rng rng (3);
+        const Bands rich = randomBells (rng, 16, 25.0, 18000.0, 15.0, 0.4, 10.0);
+        const auto t = curve (rich.data(), (int) rich.size(), g);
+        char text[128] = {};
+        int len = 0;
+        bool ok = true;
+        for (int mb : { 18, 24 })
+        {
+            FitOptions o;
+            o.maxBands = mb;
+            o.toleranceDb = 0.0;
+            const Fit r = fit (g, t, o);
+            ok = ok && r.err.rms < 0.05;
+            len += std::snprintf (text + len, sizeof (text) - (size_t) len, "maxBands %d: %d bands, rms %.4f dB, %d twins kept; ", mb, r.n, r.err.rms, twins (r));
+        }
+        testkit::check (ok, "16 bells, tolerance 0: twin merges do not compound (rms < 0.05 dB)", "%s", text);
+    }
 }
 
 /** Paul Kellet's refined pink noise filter (+-0.05 dB of -3 dB/oct above 9.2 Hz at 44.1 kHz). */
@@ -563,6 +753,25 @@ void testLimits()
         for (int b = 0; b < c; ++b) fMax = std::max (fMax, out[(size_t) b].freq);
         testkit::check (c > 0 && fMax < 0.5 * fs && e.rms < 0.5, "Nyquist: points above fs/2 ignored (fs 22.05 kHz, junk above)", "%d bands, highest %.0f Hz, rms below Nyquist %.3f dB", c, fMax, e.rms);
     }
+    {
+        // an unknown sample rate (0 before prepare, negative, NaN, inf) drops no point: the fit of a bell at 8 kHz
+        // is the same as with a known 48 kHz (0 and negative rates used to be read as 8 kHz, dropping all above 4 kHz)
+        const BandSpec k[] = { band (Shape::bell, 300.0, -6.0, 1.5), band (Shape::bell, 8000.0, 8.0, 1.0) };
+        const auto t = curve (k, 2, f);
+        const Fit ref = fit (f, t, FitOptions {}, 48000.0);
+        const double rates[] = { 0.0, -1.0, -std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity() };
+        double worst = 0.0;
+        bool identical = true;
+        for (double fs : rates)
+        {
+            const Fit r = fit (f, t, FitOptions {}, fs);
+            worst = std::max (worst, r.err.rms);
+            identical = identical && r.n == ref.n;
+            for (int b = 0; b < r.n && identical; ++b) identical = sameBand (r.b[(size_t) b], ref.b[(size_t) b]);
+        }
+        testkit::check (identical && worst < 0.05, "unknown sample rate (0, -1, -inf, NaN, inf): no point dropped",
+                        "worst rms over 20 Hz .. 20 kHz %.4f dB (48 kHz: %.4f dB, %d bands); identical to the 48 kHz fit: %s", worst, ref.err.rms, ref.n, identical ? "yes" : "no");
+    }
 }
 
 void testTolerance()
@@ -682,16 +891,20 @@ void testTiming()
 
 //======================================================================================================================
 /** Brute-force reference of matchTarget's smoothing: a least-squares line through the valid differences within
-    +-w/2 octaves of each point, evaluated at the point (NaN if none). */
+    +-w/2 octaves of each point, evaluated at the point (NaN if none, or if the point's frequency is not finite and
+    positive: such points take no part). */
 std::vector<double> referenceSmooth (const std::vector<double>& f, const std::vector<float>& cur, const std::vector<float>& ref, double w)
 {
     std::vector<double> out (f.size());
+    const auto validF = [&f] (size_t i) { return std::isfinite (f[i]) && f[i] > 0.0; };
     for (size_t i = 0; i < f.size(); ++i)
     {
+        if (! validF (i)) { out[i] = std::numeric_limits<double>::quiet_NaN(); continue; }
         const double xi = std::log2 (f[i]);
         double s0 = 0, s1 = 0, s2 = 0, sy = 0, sxy = 0;
         for (size_t j = 0; j < f.size(); ++j)
         {
+            if (! validF (j)) continue;
             const double x = std::log2 (f[j]) - xi;
             if (std::abs (x) > 0.5 * w + 1.0e-9 || ! std::isfinite (cur[j]) || ! std::isfinite (ref[j])) continue;
             const double y = (double) ref[j] - (double) cur[j];
@@ -838,6 +1051,53 @@ void testMatchTarget()
         testkit::check (mx == 0.0, "all spectra missing -> a flat 0 dB target", "max %.1e dB", mx);
     }
     {
+        // any order of the frequencies: a descending grid (swept in reverse) and a shuffled one (direct sums) give the
+        // ascending result, point for point (they used to assume ascending order: up to 6.6 dB off when descending)
+        const double w = 1.0 / 3.0;
+        matchTarget (f.data(), cur.data(), ref.data(), n, w, 1.0, 18.0, out.data());
+        std::vector<double> fr (f.rbegin(), f.rend()), o2 ((size_t) n);
+        std::vector<float> cr (cur.rbegin(), cur.rend()), rr (ref.rbegin(), ref.rend());
+        matchTarget (fr.data(), cr.data(), rr.data(), n, w, 1.0, 18.0, o2.data());
+        double eDesc = 0.0;
+        for (int i = 0; i < n; ++i) eDesc = std::max (eDesc, std::abs (o2[(size_t) (n - 1 - i)] - out[(size_t) i]));
+        std::vector<double> fs ((size_t) n);
+        std::vector<float> cs ((size_t) n), rs ((size_t) n);
+        for (int i = 0; i < n; ++i)
+        {
+            const size_t j = ((size_t) i * 97) % (size_t) n;   // a permutation (97 and 256 are coprime)
+            fs[(size_t) i] = f[j]; cs[(size_t) i] = cur[j]; rs[(size_t) i] = ref[j];
+        }
+        matchTarget (fs.data(), cs.data(), rs.data(), n, w, 1.0, 18.0, o2.data());
+        double eShuf = 0.0;
+        for (int i = 0; i < n; ++i) eShuf = std::max (eShuf, std::abs (o2[(size_t) i] - out[((size_t) i * 97) % (size_t) n]));
+        testkit::check (eDesc < 1.0e-9 && eShuf < 1.0e-9, "descending and shuffled frequencies: the ascending result", "worst %.2e dB (descending), %.2e dB (shuffled)", eDesc, eShuf);
+
+        // invalid frequencies (NaN, inf, 0, negative) take no part and give 0 dB, ascending and descending
+        std::vector<double> fb = f;
+        fb[40] = 0.0;
+        fb[128] = std::numeric_limits<double>::quiet_NaN();
+        fb[129] = std::numeric_limits<double>::infinity();
+        fb[200] = -100.0;
+        const auto sm = referenceSmooth (fb, cur, ref, w);
+        const double c = alignmentMean (fb, sm);
+        double eBad = 0.0, atBad = 0.0;
+        for (int dir = 0; dir < 2; ++dir)
+        {
+            std::vector<double> fd = fb;
+            std::vector<float> cd = cur, rd = ref;
+            if (dir == 1) { std::reverse (fd.begin(), fd.end()); std::reverse (cd.begin(), cd.end()); std::reverse (rd.begin(), rd.end()); }
+            matchTarget (fd.data(), cd.data(), rd.data(), n, w, 1.0, 120.0, o2.data());
+            for (int i = 0; i < n; ++i)
+            {
+                const double v = o2[(size_t) (dir == 1 ? n - 1 - i : i)];
+                if (std::isfinite (sm[(size_t) i])) eBad = std::max (eBad, std::abs (v - (sm[(size_t) i] - c)));
+                else atBad = std::max (atBad, std::abs (v));
+            }
+        }
+        testkit::check (eBad < 1.0e-9 && atBad == 0.0, "invalid frequencies (0, NaN, inf, -100 Hz) skipped, ascending and descending",
+                        "worst %.2e dB vs the reference that skips them; %.1f dB at them", eBad, atBad);
+    }
+    {
         // no point inside 200 Hz .. 5 kHz: aligned over all points
         const auto g = logGrid (64, 20.0, 150.0);
         std::vector<float> c4 (g.size()), r4 (g.size());
@@ -982,6 +1242,7 @@ int main()
     testEvaluation();
     testSingleBand();
     testFourBands();
+    testSketchTwins();
     testPinkToWhite();
     testLimits();
     testTolerance();

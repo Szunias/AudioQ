@@ -6,8 +6,8 @@
     Base look for stock JUCE widgets used by VERNIER (popup menus, tooltips, text editors,
     plain buttons). Custom controls draw themselves; this keeps every stock surface on-brand.
     Popup menus, tooltips and text fields in the faceplate colours (the lamp colour marks focus).
-    (A PopupMenu window takes its look from the menu, not from its target component: menus
-    must be given this one with PopupMenu::setLookAndFeel, see HeaderBar::showMenu.)
+    (A PopupMenu window takes its look from the menu, not from its target component: every menu
+    is given this one with PopupMenu::setLookAndFeel (&getLookAndFeel()).)
 */
 class VernierLookAndFeel : public juce::LookAndFeel_V4
 {
@@ -70,13 +70,19 @@ public:
                             bool isHighlighted, bool isTicked, bool hasSubMenu, const juce::String& text,
                             const juce::String& shortcutKeyText, const juce::Drawable* icon, const juce::Colour* textColour) override
     {
-        if (isSeparator || hasSubMenu || icon != nullptr || shortcutKeyText.isNotEmpty())   // (not used by VERNIER's menus)
+        if (icon != nullptr || shortcutKeyText.isNotEmpty())   // (not used by VERNIER's menus)
         {
             LookAndFeel_V4::drawPopupMenuItem (g, area, isSeparator, isActive, isHighlighted, isTicked, hasSubMenu, text,
                                                shortcutKeyText, icon, textColour);
             return;
         }
         const auto r = area.toFloat().reduced (4.0f, 1.0f);
+        if (isSeparator)
+        {
+            g.setColour (Theme::line);
+            g.fillRect (r.withSizeKeepingCentre (r.getWidth() - 12.0f, 1.0f));
+            return;
+        }
         const bool hot = isHighlighted && isActive;
         if (hot)
         {
@@ -89,7 +95,16 @@ public:
         if (isTicked)   // the current choice: a small lit dot (the LED of the pills and chips), not a tick glyph
             g.fillEllipse (juce::Rectangle<float> (5.0f, 5.0f).withCentre ({ r.getX() + 10.0f, r.getCentreY() }));
         g.setFont (getPopupMenuFont());
-        g.drawText (text, r.withTrimmedLeft (21.0f).withTrimmedRight (8.0f), juce::Justification::centredLeft, true);
+        g.drawText (text, r.withTrimmedLeft (21.0f).withTrimmedRight (hasSubMenu ? 20.0f : 8.0f), juce::Justification::centredLeft, true);
+        if (hasSubMenu)   // the chevron of the menu keys, pointing at the submenu
+        {
+            const juce::Point<float> c (r.getRight() - 10.0f, r.getCentreY());
+            juce::Path chevron;
+            chevron.startNewSubPath (c.x - 1.5f, c.y - 3.0f);
+            chevron.lineTo (c.x + 1.5f, c.y);
+            chevron.lineTo (c.x - 1.5f, c.y + 3.0f);
+            g.strokePath (chevron, juce::PathStrokeType (1.3f));
+        }
     }
 
     /** One layout sizes the tooltip box and draws its text. (drawFittedText inside a box sized by a balanced

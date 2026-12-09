@@ -16,8 +16,9 @@ inline juce::Point<float> onCircle (juce::Point<float> c, float r, float a) noex
 
 //==============================================================================
 /** Knob: label, printed 11-tick scale, pointer, value text. Drag (Shift fine), wheel, double-click = default,
-    click the value to type one, arrows / Page / Home / End when focused. */
-class Knob : public juce::Component, public juce::SettableTooltipClient
+    click the value to type one, arrows / Page / Home / End when focused. A run of wheel / key steps is one
+    gesture (one undo step) until it pauses for a moment. */
+class Knob : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
 {
 public:
     explicit Knob (juce::String labelText, bool bipolarScale = false) : label (std::move (labelText)), bipolar (bipolarScale)
@@ -32,12 +33,18 @@ public:
         editor.onFocusLost = [this] { commitText(); };
         addChildComponent (editor);
     }
-    ~Knob() override { setParameter (nullptr); }
+    ~Knob() override
+    {
+        editor.setVisible (false);   // an unfinished entry is dropped: nothing is written from a destructor
+        setParameter (nullptr);
+    }
 
     void setParameter (juce::RangedAudioParameter* p)
     {
         if (p == param) return;
+        commitText();   // a value being typed belongs to the parameter it was opened for
         endDrag();
+        endSteps();
         attachment.reset();
         param = p;
         if (param != nullptr)
@@ -49,6 +56,9 @@ public:
         repaint();
     }
     juce::RangedAudioParameter* getParameter() const noexcept { return param; }
+    /** Called just before the knob starts an edit of its parameter (a drag, a run of wheel / key steps, a typed or
+        default value), before its gesture begins: e.g. to end another edit holding the same parameter. */
+    std::function<void()> onEditStart;
     void setLabel (const juce::String& s) { label = s; repaint(); }
     void setDimmed (bool d) { dimmed = d; repaint(); }
 
@@ -99,23 +109,29 @@ public:
     void mouseDown (const juce::MouseEvent& e) override
     {
         if (param == nullptr || e.mods.isPopupMenu()) return;
+        endSteps();
         if (valueArea().contains (e.position) && e.getNumberOfClicks() == 1 && ! e.mods.isAnyModifierKeyDown())
         {
             pendingText = true;   // a click on the value types one (unless it turns into a drag)
         }
-        dragStartValue = param->getValue();
-        dragStartY = e.position.y;
-        dragStartX = e.position.x;
+        anchorDrag (e);
     }
 
     void mouseDrag (const juce::MouseEvent& e) override
     {
         if (param == nullptr || attachment == nullptr) return;
+        if (e.mods.isShiftDown() != dragFine) anchorDrag (e);   // Shift pressed / released: on from here at the new rate, no jump
         const float d = (e.position.x - dragStartX) - (e.position.y - dragStartY);
         if (! dragging && std::abs (d) < 3.0f) return;
         pendingText = false;
-        if (! dragging) { attachment->beginGesture(); dragging = true; }
-        const float range = e.mods.isShiftDown() ? 1500.0f : 180.0f;
+        if (! dragging)
+        {
+            editStarts();
+            if (attachment == nullptr) return;
+            attachment->beginGesture();
+            dragging = true;
+        }
+        const float range = dragFine ? 1500.0f : 180.0f;
         attachment->setValueAsPartOfGesture (param->convertFrom0to1 (juce::jlimit (0.0f, 1.0f, dragStartValue + d / range)));
     }
 
@@ -130,19 +146,25 @@ public:
         if (param == nullptr || attachment == nullptr || valueArea().contains (e.position)) return;
         editor.setVisible (false);
         pendingText = false;
-        attachment->setValueAsCompleteGesture (param->convertFrom0to1 (param->getDefaultValue()));
+        setComplete (param->convertFrom0to1 (param->getDefaultValue()));
     }
+
+    /** A run of wheel steps needs the mouse here: leaving ends it (and its gesture), before the mouse can start
+        another edit of the parameter elsewhere (a node drag on the display). */
+    void mouseExit (const juce::MouseEvent&) override { endSteps(); }
+    /** A run of key steps ends when the keys go elsewhere. */
+    void focusLost (FocusChangeType) override { endSteps(); repaint(); }
 
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
     {
-        if (param == nullptr || attachment == nullptr) return;
+        if (param == nullptr || attachment == nullptr || dragging) return;
         const float d = (std::abs (w.deltaX) > std::abs (w.deltaY) ? -w.deltaX : w.deltaY) * (w.isReversed ? -1.0f : 1.0f);
-        attachment->setValueAsCompleteGesture (param->convertFrom0to1 (juce::jlimit (0.0f, 1.0f, param->getValue() + d * (e.mods.isShiftDown() ? 0.01f : 0.06f))));
+        stepTo (param->getValue() + d * (e.mods.isShiftDown() ? 0.01f : 0.06f));
     }
 
     bool keyPressed (const juce::KeyPress& k) override
     {
-        if (param == nullptr || attachment == nullptr) return false;
+        if (param == nullptr || attachment == nullptr || dragging) return false;
         const float step = k.getModifiers().isShiftDown() ? 0.002f : 0.01f;
         float v = param->getValue();
         const int code = k.getKeyCode();
@@ -154,7 +176,7 @@ public:
         else if (code == juce::KeyPress::endKey) v = 1.0f;
         else if (code == juce::KeyPress::returnKey) { showEditor(); return true; }
         else return false;
-        attachment->setValueAsCompleteGesture (param->convertFrom0to1 (juce::jlimit (0.0f, 1.0f, v)));
+        stepTo (v);
         return true;
     }
 
@@ -171,8 +193,8 @@ private:
         bool isReadOnly() const override { return knob.param == nullptr; }
         double getCurrentValue() const override { return knob.param != nullptr ? knob.param->getValue() : 0.0; }
         juce::String getCurrentValueAsString() const override { return knob.param != nullptr ? knob.param->getCurrentValueAsText() : juce::String(); }
-        void setValue (double v) override { if (knob.attachment) knob.attachment->setValueAsCompleteGesture (knob.param->convertFrom0to1 ((float) v)); }
-        void setValueAsString (const juce::String& s) override { if (knob.param && knob.attachment) knob.attachment->setValueAsCompleteGesture (knob.param->convertFrom0to1 (knob.param->getValueForText (s))); }
+        void setValue (double v) override { if (knob.attachment) knob.setComplete (knob.param->convertFrom0to1 ((float) v)); }
+        void setValueAsString (const juce::String& s) override { if (knob.param && knob.attachment) knob.setComplete (knob.param->convertFrom0to1 (knob.param->getValueForText (s))); }
         AccessibleValueRange getRange() const override { return { { 0.0, 1.0 }, 0.01 }; }
         Knob& knob;
     };
@@ -195,17 +217,55 @@ private:
         if (! editor.isVisible()) return;
         editor.setVisible (false);
         if (param != nullptr && attachment != nullptr && editor.getText().trim().isNotEmpty())
-            attachment->setValueAsCompleteGesture (param->convertFrom0to1 (param->getValueForText (editor.getText())));
+            setComplete (param->convertFrom0to1 (param->getValueForText (editor.getText())));
         repaint();
+    }
+    void anchorDrag (const juce::MouseEvent& e)
+    {
+        dragStartValue = param->getValue();
+        dragStartX = e.position.x;
+        dragStartY = e.position.y;
+        dragFine = e.mods.isShiftDown();
     }
     void endDrag()
     {
         if (dragging && attachment != nullptr) attachment->endGesture();
         dragging = false;
     }
+    /** A wheel notch or key step: opens the steps' gesture, which closes once they pause (or on any other edit). */
+    void stepTo (float normalised)
+    {
+        if (! stepping)
+        {
+            editStarts();
+            if (attachment == nullptr) return;
+            attachment->beginGesture();
+            stepping = true;
+        }
+        attachment->setValueAsPartOfGesture (param->convertFrom0to1 (juce::jlimit (0.0f, 1.0f, normalised)));
+        startTimer (400);
+    }
+    void endSteps()
+    {
+        stopTimer();
+        if (stepping && attachment != nullptr) attachment->endGesture();
+        stepping = false;
+    }
+    void timerCallback() override { endSteps(); }
+    void setComplete (float plain)
+    {
+        endSteps();
+        editStarts();
+        if (attachment != nullptr) attachment->setValueAsCompleteGesture (plain);
+    }
+    void editStarts()
+    {
+        // (the hook may change what this knob is bound to, so callers check the attachment after it)
+        if (onEditStart) onEditStart();
+    }
 
     juce::String label;
-    bool bipolar = false, dimmed = false, dragging = false, pendingText = false;
+    bool bipolar = false, dimmed = false, dragging = false, dragFine = false, stepping = false, pendingText = false;
     float dragStartValue = 0.0f, dragStartX = 0.0f, dragStartY = 0.0f;
     juce::RangedAudioParameter* param = nullptr;
     std::unique_ptr<juce::ParameterAttachment> attachment;
@@ -366,6 +426,7 @@ public:
         juce::PopupMenu m;
         for (int i = 0; i < items.size(); ++i)
             m.addItem (i + 1, items[i], ! itemEnabled || itemEnabled (i), i == current);
+        m.setLookAndFeel (&getLookAndFeel());   // (a menu window does not take its look from its target)
         juce::Component::SafePointer<MenuKey> safe (this);
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this), [safe] (int r)
         {

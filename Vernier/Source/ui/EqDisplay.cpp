@@ -42,6 +42,9 @@ EqDisplay::EqDisplay (BandModel& m, EditorState& s)
 
 EqDisplay::~EqDisplay()
 {
+    // the editor closing mid-drag: end the host gestures and the undo step, or the undo history would stay inside
+    // the open step for good
+    if (drag == Drag::node) endNodeDrag();
     state.removeChangeListener (this);
 }
 
@@ -164,15 +167,17 @@ void EqDisplay::updateCurves (bool force)
     repaint();
 }
 
+double EqDisplay::curveAt (const float* db, double f) noexcept
+{
+    const double pos = std::log (juce::jlimit (kMinHz, kMaxHz, f) / kMinHz) / std::log (kMaxHz / kMinHz) * (kPoints - 1);
+    const int i = juce::jlimit (0, kPoints - 2, (int) pos);
+    const double t = pos - i;
+    return db[i] + (db[i + 1] - db[i]) * t;
+}
+
 void EqDisplay::currentCurve (const double* f, int n, double* outDb) const
 {
-    for (int k = 0; k < n; ++k)
-    {
-        const double pos = std::log (juce::jlimit (kMinHz, kMaxHz, f[k]) / kMinHz) / std::log (kMaxHz / kMinHz) * (kPoints - 1);
-        const int i = juce::jlimit (0, kPoints - 2, (int) pos);
-        const double t = pos - i;
-        outDb[k] = mainDb[(size_t) i] + (mainDb[(size_t) i + 1] - mainDb[(size_t) i]) * t;
-    }
+    for (int k = 0; k < n; ++k) outDb[k] = curveAt (mainDb.data(), f[k]);
 }
 
 juce::Rectangle<float> EqDisplay::meterBounds() const
@@ -241,6 +246,7 @@ void EqDisplay::drawMeter (juce::Graphics& g)
 void EqDisplay::refresh()
 {
     updateCurves (false);
+    dropGoneBands();
     updateMeter();
 
     // analyser
@@ -256,6 +262,28 @@ void EqDisplay::refresh()
         analyzerValid = true;
     }
     repaint();
+}
+
+/** A band that went away (undo, a preset, A/B, automation) leaves the selection, so the band panel, the keys and
+    drags do not edit an invisible band, and stops being soloed, so a band created in its slot later is not
+    auditioned unasked. */
+void EqDisplay::dropGoneBands()
+{
+    auto gone = [this] (int b) { return ! bandsShown[(size_t) b].used; };
+    const int solo = proc.getSoloBand();
+    if (solo >= 0 && solo < vparams::kNumBands && gone (solo)) proc.setSoloBand (-1);
+
+    const bool selectedGone = state.selected >= 0 && gone (state.selected);
+    if (! selectedGone && std::none_of (state.multi.begin(), state.multi.end(), gone)) return;
+    auto kept = state.multi;
+    kept.erase (std::remove_if (kept.begin(), kept.end(), gone), kept.end());
+    if (selectedGone)
+        state.setMulti (std::move (kept));   // the next selected band, if any, becomes the one the band panel shows
+    else
+    {
+        state.multi = std::move (kept);
+        state.sendChangeMessage();
+    }
 }
 
 //==============================================================================
@@ -292,13 +320,24 @@ int EqDisplay::nodeAt (juce::Point<float> p) const
     return best;
 }
 
+/** A band already cuts within ~1/6 octave of `hz`. The markers come from the input (pre) spectrum, so a resonance
+    stays marked after its cut: its marker is hidden instead, and a second click cannot stack another cut. */
+bool EqDisplay::isCut (double hz) const
+{
+    for (const auto& band : bandsShown)
+        if (band.used && band.on && std::abs (std::log2 (band.freq / hz)) < 1.0 / 6.0
+            && ((gainNode (band.shape) && band.gain * gainScaleShown < 0.0) || band.shape == Shape::notch))
+            return true;
+    return false;
+}
+
 int EqDisplay::resonanceAt (juce::Point<float> p) const
 {
     if (! analyzerView.resonances) return -1;
     for (int k = 0; k < numPeaks; ++k)
     {
         const juce::Point<float> m { xForFreq (peaks[(size_t) k].freq), yForLevel (peaks[(size_t) k].db) - 9.0f };
-        if (m.getDistanceFrom (p) < 8.0f) return k;
+        if (m.getDistanceFrom (p) < 8.0f && ! isCut (peaks[(size_t) k].freq)) return k;
     }
     return -1;
 }
@@ -442,6 +481,7 @@ void EqDisplay::drawAnalyzer (juce::Graphics& g)
     if (analyzerView.resonances)
         for (int k = 0; k < numPeaks; ++k)
         {
+            if (isCut (peaks[(size_t) k].freq)) continue;
             const float x = xForFreq (peaks[(size_t) k].freq), y = yForLevel (peaks[(size_t) k].db) - 9.0f;
             juce::Path t;
             t.addTriangle (x - 4.0f, y - 3.0f, x + 4.0f, y - 3.0f, x, y + 3.0f);
@@ -627,14 +667,26 @@ void EqDisplay::mouseExit (const juce::MouseEvent&)
 {
     mouseInside = false;
     state.hovered = -1;
+    endRun();   // a run of wheel turns ends when the mouse leaves
     repaint();
+}
+
+void EqDisplay::focusLost (FocusChangeType)
+{
+    endRun();   // a run of arrow presses ends when the keys go elsewhere
 }
 
 void EqDisplay::mouseDown (const juce::MouseEvent& e)
 {
+    endRun();
     grabKeyboardFocus();
     mousePos = dragStart = e.position;
     drag = Drag::none;
+
+    // the second press of a double-click on a resonance marker: the first press made the cut, this one must not
+    // turn into a box selection (or the double-click into a band where the marker was)
+    if (resonanceGrabbed && e.getNumberOfClicks() > 1) return;
+    resonanceGrabbed = false;
 
     if (sketchMode && ! e.mods.isPopupMenu())
     {
@@ -658,15 +710,8 @@ void EqDisplay::mouseDown (const juce::MouseEvent& e)
             state.select (node);
         else { state.selected = node; state.sendChangeMessage(); }
 
-        drag = Drag::node;
-        dragQ = e.mods.isAltDown();
-        dragStartValues.clear();
-        for (int b : state.multi)
-        {
-            const auto band = model.get (b);
-            dragStartValues.push_back ({ b, band.freq, band.gain, band.q });
-        }
         model.beginEdit();
+        startNodeDrag (e);
         return;
     }
 
@@ -681,12 +726,9 @@ void EqDisplay::mouseDown (const juce::MouseEvent& e)
         const auto name = "Cut resonance at " + vparams::freqText ((float) pk.freq);
         if (b < 0) { model.endEdit (name); return; }
         state.select (b);
-        const auto band = model.get (b);
-        drag = Drag::node;
-        dragQ = e.mods.isAltDown();
-        dragStartValues.clear();
-        dragStartValues.push_back ({ b, band.freq, band.gain, band.q });
+        resonanceGrabbed = true;
         pendingEditName = name;
+        startNodeDrag (e);
         return;
     }
 
@@ -696,9 +738,55 @@ void EqDisplay::mouseDown (const juce::MouseEvent& e)
     box = {};
 }
 
+/** Starts dragging the selected nodes, inside the undo step the caller has opened. The host gestures open as the
+    drag moves each parameter (setDragged) and stay open until mouse up. */
+void EqDisplay::startNodeDrag (const juce::MouseEvent& e)
+{
+    drag = Drag::node;
+    dragQ = e.mods.isAltDown();
+    dragFine = e.mods.isShiftDown();
+    dragStartValues.clear();
+    dragGestures.clear();
+    for (int b : state.multi)
+    {
+        const auto band = model.get (b);
+        dragStartValues.push_back ({ b, band.freq, band.gain, band.q });
+    }
+}
+
+/** One write of a node drag. A parameter's host gesture begins with its first change and is held until mouse up:
+    one gesture per parameter per drag, and only on what the drag moves (Touch / Latch automation overwrites a
+    touched lane for as long as it is touched, so Q stays untouched under a frequency / gain drag). */
+void EqDisplay::setDragged (int b, const char* id, float plain)
+{
+    auto* p = model.param (b, id);
+    if (p == nullptr) return;
+    const float v = juce::jlimit (0.0f, 1.0f, p->convertTo0to1 (plain));
+    if (std::abs (v - p->getValue()) < 1.0e-7f) return;
+    if (std::find (dragGestures.begin(), dragGestures.end(), p) == dragGestures.end())
+    {
+        p->beginChangeGesture();
+        dragGestures.push_back (p);
+    }
+    p->setValueNotifyingHost (v);
+}
+
+void EqDisplay::endNodeDrag()
+{
+    // the gestures end while the undo step is still open (ParamUndo leaves them to the step), then the step closes
+    for (auto* p : dragGestures) p->endChangeGesture();
+    dragGestures.clear();
+    if (pendingEditName.isNotEmpty())
+        model.endEdit (std::exchange (pendingEditName, {}));
+    else
+        model.endEdit (dragStartValues.size() == 1 ? "Move band " + juce::String (dragStartValues.front().band + 1)
+                                                   : "Move " + juce::String ((int) dragStartValues.size()) + " bands");
+    drag = Drag::none;
+}
+
 void EqDisplay::mouseDrag (const juce::MouseEvent& e)
 {
-    mousePos = e.position;
+    const auto previous = std::exchange (mousePos, e.position);
     if (drag == Drag::sketch)
     {
         if (sketchPoints.empty() || std::abs (e.position.x - sketchPoints.back().x) >= 2.0f)
@@ -718,38 +806,48 @@ void EqDisplay::mouseDrag (const juce::MouseEvent& e)
     }
     if (drag != Drag::node) return;
 
+    // Shift pressed or released mid-drag: go on at the new rate from where the nodes are (re-anchored at the last
+    // position, so nothing jumps)
     const bool fine = e.mods.isShiftDown();
-    const float k = fine ? 0.1f : 1.0f;
-    const auto d = (e.position - dragStart) * k;
+    if (fine != dragFine)
+    {
+        dragFine = fine;
+        dragStart = previous;
+        for (auto& s : dragStartValues)
+        {
+            const auto band = model.get (s.band);
+            s.freq = band.freq;
+            s.gain = band.gain;
+            s.q = band.q;
+        }
+    }
+    const auto d = (e.position - dragStart) * (fine ? 0.1f : 1.0f);
     const double octaves = (double) d.x / juce::jmax (1.0f, plot.getWidth()) * std::log2 (kMaxHz / kMinHz);
-    const double dGain = -(double) d.y / juce::jmax (1.0f, plot.getHeight() * 0.5f - 10.0f) * rangeDb / std::max (0.05, std::abs (gainScaleShown));
+    // the node follows the mouse on the shown curve, where the gain scale applies (a negative one turns the gain
+    // over); near 0 % the shown gain hardly moves, so the drag leaves the gain alone
+    const bool moveGain = std::abs (gainScaleShown) >= 0.05;
+    const double dGain = moveGain ? -(double) d.y / juce::jmax (1.0f, plot.getHeight() * 0.5f - 10.0f) * rangeDb / gainScaleShown : 0.0;
     for (const auto& s : dragStartValues)
     {
         const auto band = model.get (s.band);
-        model.set (s.band, ids::freq, juce::jlimit (10.0f, 30000.0f, (float) (s.freq * std::pow (2.0, octaves))));
+        setDragged (s.band, ids::freq, juce::jlimit (10.0f, 30000.0f, (float) (s.freq * std::pow (2.0, octaves))));
         if (dragQ || ! gainNode (band.shape))
         {
             // vertical = Q (up = narrower / more resonant), 1 octave of travel per 80 units
             const double qf = std::pow (2.0, -(double) d.y / 80.0);
             if (vernier::dsp::usesQ (band.shape))
-                model.set (s.band, ids::q, juce::jlimit (0.025f, 40.0f, (float) (s.q * qf)));
+                setDragged (s.band, ids::q, juce::jlimit (0.025f, 40.0f, (float) (s.q * qf)));
         }
-        else
-            model.set (s.band, ids::gain, juce::jlimit (-30.0f, 30.0f, (float) (s.gain + dGain)));
+        else if (moveGain)
+            setDragged (s.band, ids::gain, juce::jlimit (-30.0f, 30.0f, (float) (s.gain + dGain)));
     }
     updateCurves (false);
 }
 
 void EqDisplay::mouseUp (const juce::MouseEvent&)
 {
-    if (drag == Drag::node && pendingEditName.isNotEmpty())
-        model.endEdit (std::exchange (pendingEditName, {}));
-    else if (drag == Drag::node)
-    {
-        juce::String name = state.multi.size() > 1 ? juce::String ("Move ") + juce::String ((int) state.multi.size()) + " bands"
-                                                    : "Move band " + juce::String (state.selected + 1);
-        model.endEdit (name);
-    }
+    if (drag == Drag::node)
+        endNodeDrag();
     else if (drag == Drag::sketch)
         applySketch();
     drag = Drag::none;
@@ -760,6 +858,8 @@ void EqDisplay::mouseUp (const juce::MouseEvent&)
 void EqDisplay::mouseDoubleClick (const juce::MouseEvent& e)
 {
     if (sketchMode) return;
+    // on a resonance marker, or the one the first click has just cut: the clicks were for the marker
+    if (std::exchange (resonanceGrabbed, false) || resonanceAt (e.position) >= 0) return;
     const int node = nodeAt (e.position);
     if (node >= 0)
     {
@@ -777,28 +877,35 @@ void EqDisplay::addBandAt (juce::Point<float> p)
     Slope slope = Slope::db12;
     if (f < 25.0) { shape = Shape::lowCut; slope = Slope::db24; }
     else if (f > 16000.0) { shape = Shape::highCut; slope = Slope::db24; }
+    // the node lands under the mouse on the shown curve: its gain is the shown gain over the gain scale (flat near 0 %)
+    const double gs = gainScaleShown;
+    const float gain = std::abs (gs) < 0.05 ? 0.0f : juce::jlimit (-30.0f, 30.0f, (float) (gainForY (p.y) / gs));
     model.beginEdit();
-    const int b = model.addBand (shape, (float) f, juce::jlimit (-30.0f, 30.0f, (float) (gainForY (p.y) / std::max (0.05, std::abs (gainScaleShown)))),
-                                 shape == Shape::bell ? 1.0f : 0.7071f, slope);
+    const int b = model.addBand (shape, (float) f, gain, shape == Shape::bell ? 1.0f : 0.7071f, slope);
     model.endEdit ("Add band");
     if (b >= 0) state.select (b);
 }
 
 void EqDisplay::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
 {
-    const int node = nodeAt (e.position);
-    const int b = node >= 0 ? node : state.selected;
-    if (b < 0) return;
+    // only over a node (on empty space it would change a band the mouse is not on), and not mid-drag (the drag
+    // holds the gestures and the undo step)
+    const int b = nodeAt (e.position);
+    if (b < 0 || drag != Drag::none) return;
     const auto band = model.get (b);
     if (! vernier::dsp::usesQ (band.shape)) return;
     const float delta = (std::abs (w.deltaX) > std::abs (w.deltaY) ? -w.deltaX : w.deltaY) * (w.isReversed ? -1.0f : 1.0f);
     const float factor = std::pow (2.0f, delta * (e.mods.isShiftDown() ? 0.15f : 1.0f));
+    model.beginEdit();
     model.set (b, ids::q, juce::jlimit (0.025f, 40.0f, band.q * factor));
+    endRunEdit ("Change " + model.param (b, ids::q)->getName (32));
 }
 
 void EqDisplay::nudgeSelected (double freqFactor, double gainDelta)
 {
-    if (state.multi.empty()) return;
+    if (state.multi.empty() || drag != Drag::none) return;   // (not mid-drag: the drag holds the gestures and the undo step)
+    // Up moves the node up on the display: with a negative gain scale that is a lower gain
+    if (gainScaleShown < 0.0) gainDelta = -gainDelta;
     model.beginEdit();
     for (int b : state.multi)
     {
@@ -806,7 +913,26 @@ void EqDisplay::nudgeSelected (double freqFactor, double gainDelta)
         model.set (b, ids::freq, juce::jlimit (10.0f, 30000.0f, (float) (band.freq * freqFactor)));
         if (gainNode (band.shape)) model.set (b, ids::gain, juce::jlimit (-30.0f, 30.0f, (float) (band.gain + gainDelta)));
     }
-    model.endEdit ("Nudge band");
+    endRunEdit (state.multi.size() > 1 ? "Nudge " + juce::String ((int) state.multi.size()) + " bands"
+                                       : "Nudge band " + juce::String (state.selected + 1));
+}
+
+/** Ends the edit of one wheel turn or arrow press (opened with beginEdit). A quick run of them is one undo step,
+    `name`: each is recorded at once and continues the run's step, the same edit again within ~400 ms with nothing
+    else done here (a click, another key, the mouse leaving, the focus going) in between. No step is held open
+    between two of them, so an edit made elsewhere meanwhile (a knob, the table) stays a step of its own, and the
+    run goes on as a new step after it (ParamUndo::endCompound). */
+void EqDisplay::endRunEdit (const juce::String& name)
+{
+    model.endEdit (name, name == runName);
+    runName = name;
+    startTimer (400);
+}
+
+void EqDisplay::endRun()
+{
+    stopTimer();
+    runName = {};
 }
 
 bool EqDisplay::keyPressed (const juce::KeyPress& key)
@@ -817,6 +943,7 @@ bool EqDisplay::keyPressed (const juce::KeyPress& key)
     if (code == juce::KeyPress::rightKey) { nudgeSelected (std::pow (2.0, fine ? 1.0 / 48.0 : 1.0 / 12.0), 0.0); return true; }
     if (code == juce::KeyPress::upKey)    { nudgeSelected (1.0, fine ? 0.1 : 0.5); return true; }
     if (code == juce::KeyPress::downKey)  { nudgeSelected (1.0, fine ? -0.1 : -0.5); return true; }
+    endRun();   // any other key ends a run of arrow presses
     if (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) { deleteSelected(); return true; }
     if (code == juce::KeyPress::escapeKey) { state.select (-1); if (sketchMode) setSketchMode (false); return true; }
     if (key.getTextCharacter() == 's' || key.getTextCharacter() == 'S')
@@ -841,8 +968,7 @@ void EqDisplay::deleteSelected()
     model.beginEdit();
     for (int b : state.multi) model.resetBand (b);
     model.endEdit (state.multi.size() > 1 ? "Delete bands" : "Delete band " + juce::String (state.selected + 1));
-    if (proc.getSoloBand() >= 0 && state.isSelected (proc.getSoloBand())) proc.setSoloBand (-1);
-    state.select (-1);
+    state.select (-1);   // (a solo on a deleted band ended with it: BandModel::resetBand)
 }
 
 void EqDisplay::showBandMenu (int b)
@@ -866,9 +992,13 @@ void EqDisplay::showBandMenu (int b)
     m.addItem (4, "Invert gain", gainNode (band.shape));
     m.addSeparator();
     m.addItem (5, state.multi.size() > 1 ? "Delete selected bands" : "Delete band");
+    m.setLookAndFeel (&getLookAndFeel());
 
+    // at the node: the mouse position mapped through the scaled canvas to the screen, and the display as the
+    // target so the menu takes the editor's scale
+    const auto at = localAreaToGlobal (juce::Rectangle<int> (juce::roundToInt (mousePos.x), juce::roundToInt (mousePos.y), 1, 1));
     juce::Component::SafePointer<EqDisplay> safe (this);
-    m.showMenuAsync (juce::PopupMenu::Options().withTargetScreenArea ({ getScreenX() + (int) mousePos.x, getScreenY() + (int) mousePos.y, 1, 1 }),
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withTargetScreenArea (at),
                      [safe, b, band] (int r)
     {
         if (safe == nullptr || r == 0) return;
@@ -885,10 +1015,26 @@ void EqDisplay::showBandMenu (int b)
     });
 }
 
+void EqDisplay::setSketchMode (bool on)
+{
+    sketchMode = on;
+    // a stroke in progress (Escape mid-stroke) is dropped: the mouse up that follows must not apply it
+    sketchPoints.clear();
+    if (drag == Drag::sketch) drag = Drag::none;
+    setMouseCursor (on ? juce::MouseCursor::CrosshairCursor : juce::MouseCursor::NormalCursor);
+    repaint();
+    if (onSketchModeChanged) onSketchModeChanged (on);
+}
+
 void EqDisplay::applySketch()
 {
-    if (sketchPoints.size() < 3) { sketchPoints.clear(); return; }
+    // The fit replaces the enabled static stereo bands only: the L / R / M / S, dynamic and disabled bands stay,
+    // so the target is what the replaced bands must add to the kept ones. The display shows gains times the gain
+    // scale, so the fitted gains are the shown target over it (and near 0 % there is nothing to fit).
+    const double gs = gainScaleShown;
+    if (sketchPoints.size() < 3 || std::abs (gs) < 0.05) { sketchPoints.clear(); return; }
     std::sort (sketchPoints.begin(), sketchPoints.end(), [] (auto a, auto b) { return a.x < b.x; });
+    updateCurves (false);   // the bands as they are now (the target is built from them)
 
     // the target: the current curve, with the drawn stretch replacing it
     constexpr int n = 256;
@@ -907,19 +1053,33 @@ void EqDisplay::applySketch()
         target[(size_t) i] = gainForY (lo.y + (hi.y - lo.y) * t);
     }
 
+    auto replaced = [] (const BandModel::Band& band) { return band.used && band.on && ! band.dynamic && band.place == Placement::stereo; };
+    int slots = 0;   // for the fitted bands: the free ones and the replaced ones
+    for (int b = 0; b < vparams::kNumBands; ++b)
+    {
+        const auto& band = bandsShown[(size_t) b];
+        if (! band.used || replaced (band)) { ++slots; continue; }
+        // a kept band in the stereo sum (a dynamic one, at its live gain as the sum has it): not the fit's to make
+        if (band.on && band.place == Placement::stereo)
+            for (int i = 0; i < n; ++i) target[(size_t) i] -= curveAt (liveDb[(size_t) b].data(), f[(size_t) i]);
+    }
+    for (auto& t : target) t /= gs;
+
     vernier::dsp::FitOptions opt;
-    opt.maxBands = 12;
+    opt.maxBands = std::min (12, slots);   // no more than there is room for
     opt.maxGainDb = 24.0;
     std::array<vernier::dsp::BandSpec, 24> fitted {};
     const int count = vernier::dsp::fitCurve (f.data(), target.data(), n, proc.getSampleRateForUi(), opt, fitted.data());
+    sketchPoints.clear();
+    if (count == 0) return;   // nothing fitted (or no room): the bands stay as they are
 
     model.beginEdit();
-    for (int b = 0; b < vparams::kNumBands; ++b) model.resetBand (b);
+    for (int b = 0; b < vparams::kNumBands; ++b)
+        if (replaced (bandsShown[(size_t) b])) model.resetBand (b);
     for (int k = 0; k < count; ++k)
         model.addBand (fitted[(size_t) k].shape, (float) fitted[(size_t) k].freq, (float) fitted[(size_t) k].gainDb,
                        (float) fitted[(size_t) k].q, fitted[(size_t) k].slope);
     model.endEdit ("Sketch");
-    sketchPoints.clear();
     state.select (-1);
     if (onSketchApplied) onSketchApplied();
 }

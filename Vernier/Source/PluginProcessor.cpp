@@ -361,10 +361,16 @@ void VernierAudioProcessor::updateTrackProperties (const TrackProperties& p)
     vernier::dsp::InstanceRegistry::instance().rename (registryId, (name.isNotEmpty() ? name : juce::String ("VERNIER")).toStdString());
 }
 
-juce::ValueTree VernierAudioProcessor::getUiState()
+void VernierAudioProcessor::setUiProperty (const juce::Identifier& name, const juce::var& value)
 {
-    auto ui = apvts.state.getOrCreateChildWithName ("UI", nullptr);
-    return ui;
+    const juce::ScopedLock sl (uiLock);
+    uiState.setProperty (name, value, nullptr);
+}
+
+juce::var VernierAudioProcessor::getUiProperty (const juce::Identifier& name, const juce::var& defaultValue) const
+{
+    const juce::ScopedLock sl (uiLock);
+    return uiState.getProperty (name, defaultValue);
 }
 
 //==============================================================================
@@ -381,6 +387,7 @@ juce::ValueTree VernierAudioProcessor::captureSound() const
 void VernierAudioProcessor::restoreSound (const juce::ValueTree& t, const juce::String& undoName)
 {
     if (! t.isValid()) return;
+    setSoloBand (-1);   // the bands are replaced: no slot keeps an audition the new sound did not ask for
     const ParamUndo::Scope step (*paramUndo, undoName);
     // The audio thread reads the parameters once per block and may see this half-way. So the bands that turn
     // off go first, then every setting, then the bands that turn on: a band never plays with a stale shape.
@@ -495,6 +502,10 @@ void VernierAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
         if (info.second.isValid()) pt.appendChild (info.second.createCopy(), nullptr);
         state.appendChild (pt, nullptr);
     }
+    {
+        const juce::ScopedLock sl (uiLock);   // (the editor may be writing it right now)
+        state.appendChild (uiState.createCopy(), nullptr);
+    }
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, dest);
 }
@@ -558,6 +569,13 @@ void VernierAudioProcessor::setStateInformation (const void* data, int size)
     auto xml = getXmlFromBinary (data, size);
     if (xml == nullptr || ! xml->hasTagName (apvts.state.getType())) return;
     auto tree = juce::ValueTree::fromXml (*xml);
+    {
+        // the UI state is kept apart from the APVTS state (see uiState)
+        auto ui = tree.getChildWithName ("UI");
+        tree.removeChild (ui, nullptr);
+        const juce::ScopedLock sl (uiLock);
+        uiState = ui.isValid() ? ui : juce::ValueTree ("UI");
+    }
     // sanitise: non-finite values fall back to defaults (a corrupt session must not reach the DSP)
     for (int i = 0; i < tree.getNumChildren(); ++i)
     {
@@ -569,6 +587,7 @@ void VernierAudioProcessor::setStateInformation (const void* data, int size)
         }
     }
     apvts.replaceState (tree);
+    setSoloBand (-1);   // as in restoreSound
     for (int i = 0; i < tree.getNumChildren(); ++i)
         restoreExactly (tree.getChild (i));
     auto ab = apvts.state.getChildWithName ("AB");
