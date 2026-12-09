@@ -140,6 +140,7 @@ struct ASection
     double n0 = 1.0, n1 = 0.0, n2 = 0.0, d0 = 1.0, d1 = 0.0, d2 = 0.0;
     double f = 1000.0;    // normalisation frequency, Hz
     double fm = 1000.0;   // matching frequency, Hz
+    int orient = 0;       // digital realisation: 0 chooses (see matchSecondOrder), +1 poles from d, -1 poles from n
 
     int order() const noexcept { return d2 != 0.0 || n2 != 0.0 ? 2 : (d1 != 0.0 || n1 != 0.0 ? 1 : 0); }
 
@@ -160,9 +161,9 @@ struct ASection
     double mag (double hz) const noexcept { return std::sqrt (mag2 (hz)); }
 };
 
-inline ASection section2 (double n0, double n1, double n2, double d0, double d1, double d2, double f, double fm) noexcept
+inline ASection section2 (double n0, double n1, double n2, double d0, double d1, double d2, double f, double fm, int orient = 0) noexcept
 {
-    ASection a; a.n0 = n0; a.n1 = n1; a.n2 = n2; a.d0 = d0; a.d1 = d1; a.d2 = d2; a.f = f; a.fm = fm;
+    ASection a; a.n0 = n0; a.n1 = n1; a.n2 = n2; a.d0 = d0; a.d1 = d1; a.d2 = d2; a.f = f; a.fm = fm; a.orient = orient;
     return a;
 }
 
@@ -216,45 +217,54 @@ inline int notchBandSections (Slope s) noexcept { return std::max (1, std::min (
 /** Shelving cascade of order N (Butterworth shelving filter: zeros and poles on circles whose radii differ by
     G^(1/N), Butterworth angles), normalised so that f0 is the mid-gain point (exactly G/2 in dB at f0 for any
     order and Q, so the shelf is symmetric in dB: H_-G = 1 / H_G). Q scales the highest-Q section.
-    The highest-Q pair always occupies two sections (see below); fs = 0 builds the analog prototype only. */
+    The high shelf's gain G is the cascade's constant gain (its sections are unity at DC), so a 0 dB shelf is
+    made of identity sections. The highest-Q pair always occupies two sections (see below). Every section is a
+    continuous function of gain, frequency and Q. */
 constexpr double kShelfHelperQ = 1.0;
-inline void addShelf (bool high, double gainDb, int order, double q, double f0, double fs, ACascade& a) noexcept
+
+/** 0 below 0, 1 above 1, a cubic with zero slope at both ends in between. */
+inline double smoothStep (double x) noexcept
+{
+    x = std::min (1.0, std::max (0.0, x));
+    return x * x * (3.0 - 2.0 * x);
+}
+
+inline void addShelf (bool high, double gainDb, int order, double q, double f0, ACascade& a) noexcept
 {
     // rho = G^(1/(2N)); low shelf: zeros at radius rho, poles at 1/rho (DC gain G, HF gain 1);
     // high shelf = G x (low shelf of 1/G).
     const double rho = std::pow (10.0, gainDb / (40.0 * order));
     double qs[8] {};
     const int pairs = scaledButterworthQs (order, q / kButterworthQ, qs);
+    if (high) a.gain *= std::pow (10.0, gainDb / 20.0);
     if (order % 2 != 0)
     {
-        if (high) a.add (section1 (rho, rho * rho, rho, 1.0, f0, f0));
+        if (high) a.add (section1 (1.0 / rho, 1.0, rho, 1.0, f0, f0));   // zero at -1/rho, pole at -rho (u units)
         else      a.add (section1 (rho, 1.0, 1.0 / rho, 1.0, f0, f0));
     }
     for (int k = 0; k < pairs; ++k)
     {
         const double qk = qs[k];
         // pair k: zeros at radius rho (low shelf) or 1/rho (high shelf), poles at the reciprocal radius
-        const double rz = high ? 1.0 / rho : rho, rp = 1.0 / rz, gainHf = high ? rho * rho * rho * rho : 1.0;
-        const double n0 = gainHf * rz * rz, n1 = gainHf * rz / qk, n2 = gainHf, d0 = rp * rp, d1 = rp / qk;
-        if (k < pairs - 1) { a.add (section2 (n0, n1, n2, d0, d1, 1.0, f0, f0)); continue; }
-        // The pair that carries the Q control has a resonant pole pair and a resonant zero pair at different
-        // frequencies (a peak and a dip). One impulse-invariant section can carry only one of them, so when both
-        // lie below Nyquist (both can be impulse-invariant poles) the pair is split through a broad helper
-        // quadratic at the zeros' frequency: (zeros / helper) x (helper / poles); the analog product is
-        // unchanged. Otherwise the pair stays whole (its lower roots become the poles) next to a unit section,
-        // so the section count never depends on the parameters.
-        const double fz = f0 * rz, fp = f0 * rp;
-        if (fs > 0.0 && std::max (fz, fp) < kMaxDesignFraction * fs)
-        {
-            const double h0 = rz * rz, h1 = rz / kShelfHelperQ;
-            a.add (section2 (n0, n1, n2, h0, h1, 1.0, f0, f0));
-            a.add (section2 (h0, h1, 1.0, d0, d1, 1.0, f0, f0));
-        }
-        else
-        {
-            a.add (section2 (n0, n1, n2, d0, d1, 1.0, f0, f0));
-            a.add (section2 (1.0, 0.0, 0.0, 1.0, 0.0, 0.0, f0, f0));
-        }
+        const double rz = high ? 1.0 / rho : rho, rp = 1.0 / rz;
+        const double n0 = rz * rz, n1 = rz / qk, d0 = rp * rp, d1 = rp / qk;
+        if (k < pairs - 1) { a.add (section2 (n0, n1, 1.0, d0, d1, 1.0, f0, f0)); continue; }
+        // The pair that carries the Q control has a resonant zero pair N and a resonant pole pair D at different
+        // frequencies (a dip and a peak). One impulse-invariant section can carry only one of them, so the pair is
+        // split through a helper quadratic H: (N / H) x (H / D), the analog product unchanged. N / H is realised
+        // with N's roots as the digital poles of its inverse (they become exact zeros) and H / D with D's as its
+        // poles, so both resonances are impulse-invariant and the helper is what the matched numerators
+        // approximate. H sits at the higher root pair's frequency with Q min (1, Qk): at Qk <= 1 (no resonance to
+        // speak of) H is the higher root pair itself, so its section is the identity and the other one is the
+        // whole pair with its lower roots as poles. A higher root pair near or above Nyquist is moved below it by
+        // impulseInvariantPoles (smoothly, keeping its weight on the band near Nyquist). Nothing switches between
+        // structures: every coefficient is continuous in every parameter, and the section count never depends
+        // on them.
+        const double hHigh = std::max (rz, rp);   // the higher roots' frequency, in units of f0
+        const double qh = std::min (kShelfHelperQ, qk);
+        const double h0 = hHigh * hHigh, h1 = hHigh / qh;
+        a.add (section2 (n0, n1, 1.0, h0, h1, 1.0, f0, f0, -1));   // N / H: poles from N
+        a.add (section2 (h0, h1, 1.0, d0, d1, 1.0, f0, f0, +1));   // H / D: poles from D
     }
 }
 
@@ -313,9 +323,9 @@ inline void addFlatTilt (double gainDb, double f0, ACascade& a) noexcept
     a.gain = std::isfinite (lineAtF0) ? std::pow (10.0, -lineAtF0 / 20.0) : 1.0;
 }
 
-/** The analog prototype of a (sanitised) band at frequency f0, sectioned for realisation at fs (fs = 0: for
-    analog evaluation only; the product is the same). */
-inline void buildAnalog (const BandSpec& b, double f0, double fs, ACascade& a) noexcept
+/** The analog prototype of a (sanitised) band at frequency f0, sectioned as the digital design realises it
+    (one digital section per analog section, first-order sections merged in pairs). */
+inline void buildAnalog (const BandSpec& b, double f0, ACascade& a) noexcept
 {
     a = ACascade {};
     const int order = slopeOrder (b.slope);
@@ -324,17 +334,17 @@ inline void buildAnalog (const BandSpec& b, double f0, double fs, ACascade& a) n
         case Shape::bell:
         {
             // Peaking filter symmetric in dB (H_-G = 1 / H_G): (u^2 + u A / Q + 1) / (u^2 + u / (A Q) + 1),
-            // A = 10^(G/40); |H(f0)| = G, the poles carry the boost and the zeros the cut.
+            // A = 10^(G/40); |H(f0)| = G, the poles carry the boost and the zeros the cut. At 0 dB numerator and
+            // denominator are equal and the digital section is exactly flat (see matchSecondOrder).
             const double A = std::pow (10.0, b.gainDb / 40.0);
-            if (b.gainDb == 0.0) a.add (section2 (1.0, 0.0, 0.0, 1.0, 0.0, 0.0, f0, f0));
-            else                 a.add (section2 (1.0, A / b.q, 1.0, 1.0, 1.0 / (A * b.q), 1.0, f0, f0));
+            a.add (section2 (1.0, A / b.q, 1.0, 1.0, 1.0 / (A * b.q), 1.0, f0, f0));
             break;
         }
-        case Shape::lowShelf:  addShelf (false, b.gainDb, order, b.q, f0, fs, a); break;
-        case Shape::highShelf: addShelf (true, b.gainDb, order, b.q, f0, fs, a); break;
+        case Shape::lowShelf:  addShelf (false, b.gainDb, order, b.q, f0, a); break;
+        case Shape::highShelf: addShelf (true, b.gainDb, order, b.q, f0, a); break;
         case Shape::tiltShelf:
-            addShelf (true, b.gainDb, order, b.q, f0, fs, a);
-            a.gain = std::pow (10.0, -b.gainDb / 40.0);   // -G/2 below, +G/2 above
+            addShelf (true, b.gainDb, order, b.q, f0, a);
+            a.gain *= std::pow (10.0, -b.gainDb / 40.0);   // -G/2 below, +G/2 above
             break;
         case Shape::lowCut:  addCut (true, order, b.q, f0, a); break;
         case Shape::highCut: addCut (false, order, b.q, f0, a); break;
@@ -387,8 +397,21 @@ struct DPoles
     }
 };
 
-/** Impulse invariance: z = exp (s T) for the roots of d0 + d1 u + d2 u^2 (u = s / (2 pi f)). */
-inline DPoles impulseInvariantPoles (double d0, double d1, double d2, double f, double fs) noexcept
+/** A complex root pair whose damped frequency is above kRootCapStart fs is moved below kRootCapEnd fs, keeping
+    its distance to the point on the j-axis it moves to (see impulseInvariantPoles). */
+constexpr double kRootCapStart = 0.47, kRootCapEnd = 0.495;
+
+/** Impulse invariance: z = exp (s T) for the roots of d0 + d1 u + d2 u^2 (u = s / (2 pi f)).
+    A complex pair near or above Nyquist cannot be mapped as it is (exp (s T) would alias it to a mirror
+    frequency). With softCap (the roots of a shelf's resonant pair, which glide past Nyquist with f0 and the
+    gain) its damped frequency w (rad/sample) saturates smoothly towards kRootCapEnd:
+        w' = w0 + D tanh ((w - w0) / D)  above w0 = 2 pi kRootCapStart,  D = 2 pi (kRootCapEnd - kRootCapStart),
+    and its damping grows so that its distance to j w' is the true root's: sigma' = sqrt (sigma^2 + (w - w')^2).
+    The pole then weighs on the band near w' as the true root does there (the idea of a band above 0.49 fs,
+    see aboveLimitStart, applied per root), and the matched numerator restores DC, Nyquist and the third point.
+    The map is smooth (w' = w below w0, slope 1 there), so a root that glides past Nyquist (a shelf's upper
+    resonance as f0 rises) moves continuously. Real roots never alias and are mapped as they are. */
+inline DPoles impulseInvariantPoles (double d0, double d1, double d2, double f, double fs, bool softCap = false) noexcept
 {
     DPoles p;
     const double k = kTwoPi * f / fs;   // s T = k u
@@ -398,10 +421,18 @@ inline DPoles impulseInvariantPoles (double d0, double d1, double d2, double f, 
         const double disc = d1 * d1 - 4.0 * d0 * d2;
         if (disc < 0.0)
         {
-            const double re = -d1 / (2.0 * d2) * k;
-            // the damped frequency is below Nyquist for every section the band builders produce (f0 <= 0.49 fs,
-            // shelves oriented with the lower roots as poles); the cap only guards against aliasing.
-            const double im = std::min (std::sqrt (-disc) / (2.0 * d2) * k, 0.995 * kPi);
+            double re = -d1 / (2.0 * d2) * k;
+            double im = std::sqrt (-disc) / (2.0 * d2) * k;
+            const double w0 = kTwoPi * kRootCapStart, span = kTwoPi * (kRootCapEnd - kRootCapStart);
+            if (softCap && im > w0)
+            {
+                const double capped = w0 + span * std::tanh ((im - w0) / span);
+                re = -std::sqrt (re * re + (im - capped) * (im - capped));
+                im = capped;
+            }
+            // without the soft cap the damped frequency is below 0.49 fs for every section the band builders
+            // produce (their f0 <= 0.49 fs); the hard cap only guards against aliasing
+            im = std::min (im, 0.995 * kPi);
             p.pair = true;
             p.r = std::exp (re);
             p.oneMinusR = -std::expm1 (re);
@@ -503,21 +534,20 @@ inline double matchW (double fm, double fs, double wMax) noexcept
     so DC (h0), Nyquist (hN) and a third point (hm at wm) fix it completely:
         rho^2 = A1 / A0 = c (hm^2 - h0^2) / (s (hN^2 - hm^2)),  a1 = (1 - rho) / (1 + rho),
         b0 = (h0 + hN rho) / (1 + rho),  b1 = (h0 - hN rho) / (1 + rho).
-    Falls back to the impulse-invariant pole matched at DC and Nyquist when the point is not between them. */
+    The analog |H|^2 = (n0^2 + n1^2 x^2) / (d0^2 + d1^2 x^2) (x = f / a.f) is a Moebius function of x^2, and
+    the ratio above does not depend on its numerator: it is a cross-ratio of the three points and the pole,
+        (hm^2 - h0^2) / (hN^2 - hm^2) = xm^2 (d0^2 + d1^2 xN^2) / (d0^2 (xN^2 - xm^2)),
+    which is used here. So the digital pole is a function of the analog pole alone: continuous through 0 dB (a
+    shelf whose gain passes 0 dB keeps its pole while its zero crosses it; at 0 dB the section is b = a, exactly
+    flat) and free of the cancellation in hm^2 - h0^2 for small gains. */
 inline Biquad matchFirstOrder (const ASection& a, double fs) noexcept
 {
     const double h0 = a.mag (0.0), hN = a.mag (0.5 * fs);
     Biquad q;
-    const double h02 = h0 * h0, hN2 = hN * hN;
-    if (std::abs (hN2 - h02) <= 1.0e-13 * (hN2 + h02))
-    {
-        q.b0 = 0.5 * (h0 + hN);   // flat
-        return q;
-    }
     const double wm = matchW (a.fm, fs, 0.5 * kPi);
-    const double hm2 = a.mag2 (fs * wm / kTwoPi);
+    const double xm = fs * wm / (kTwoPi * a.f), xN = 0.5 * fs / a.f;
     const double sh = std::sin (0.5 * wm), ch = std::cos (0.5 * wm);
-    const double R = ch * ch * (hm2 - h02) / (sh * sh * (hN2 - hm2));
+    const double R = ch * ch * xm * xm * (a.d0 * a.d0 + a.d1 * a.d1 * xN * xN) / (sh * sh * a.d0 * a.d0 * (xN - xm) * (xN + xm));
     if (R > 0.0 && std::isfinite (R))
     {
         const double rho = std::sqrt (R);
@@ -542,7 +572,7 @@ inline double quadQ (double c0, double c1, double c2) noexcept { return c1 > 0.0
 /** Matched design of a second-order section with poles from d (direct orientation). */
 inline Biquad matchDirect (const ASection& a, double fs, double wMax) noexcept
 {
-    const DPoles p = impulseInvariantPoles (a.d0, a.d1, a.d2, a.f, fs);
+    const DPoles p = impulseInvariantPoles (a.d0, a.d1, a.d2, a.f, fs, a.orient != 0);
     const double wm = matchW (a.fm, fs, wMax);
     const double h0 = a.mag (0.0), hN = a.mag (0.5 * fs), hm = a.mag (fs * wm / kTwoPi);
 
@@ -585,11 +615,29 @@ inline ASection inverseSection (const ASection& a) noexcept
 /** A second-order section in the better orientation. When both numerator and denominator are full quadratics
     (bell, shelf), the roots that make the better impulse-invariant poles are the sharper ones (higher Q), or at
     equal Q the lower ones: if those are the zeros, design 1 / H and invert it. Poles whose damped frequency
-    would alias (above ~Nyquist) are never chosen. */
+    would alias (above ~Nyquist) are never chosen. A section can also fix its orientation (ASection::orient).
+    For the sections built here the choice only changes where the section is the identity (a bell or shelf pair
+    at 0 dB), so the realisation stays continuous in the parameters.
+    An identity section (numerator = denominator) is realised as b = a with the impulse-invariant poles: exactly
+    flat, and the limit of the matched design as the section approaches the identity (continuous through 0 dB). */
 inline Biquad matchSecondOrder (const ASection& a, double fs, bool& inverted) noexcept
 {
     const double wMax = 0.995 * kPi;
     inverted = false;
+    if (a.n0 == a.d0 && a.n1 == a.d1 && a.n2 == a.d2)
+    {
+        const DPoles p = impulseInvariantPoles (a.d0, a.d1, a.d2, a.f, fs);
+        Biquad q;
+        q.b1 = q.a1 = p.a1;
+        q.b2 = q.a2 = p.a2;
+        return q;
+    }
+    if (a.orient != 0)
+    {
+        Biquad inv;
+        if (a.orient < 0 && invert (matchDirect (inverseSection (a), fs, wMax), inv)) { inverted = true; return inv; }
+        return matchDirect (a, fs, wMax);
+    }
     const bool fullQuadratics = a.n0 > 0.0 && a.n1 > 0.0 && a.n2 > 0.0 && a.d0 > 0.0 && a.d1 > 0.0 && a.d2 > 0.0;
     if (fullQuadratics)
     {
@@ -1470,7 +1518,8 @@ inline void refineBand (const ACascade& a, double fs, const SlotMap& map, bool c
 
 inline bool sameSection (const ASection& x, const ASection& y) noexcept
 {
-    return x.n0 == y.n0 && x.n1 == y.n1 && x.n2 == y.n2 && x.d0 == y.d0 && x.d1 == y.d1 && x.d2 == y.d2 && x.f == y.f && x.fm == y.fm;
+    return x.n0 == y.n0 && x.n1 == y.n1 && x.n2 == y.n2 && x.d0 == y.d0 && x.d1 == y.d1 && x.d2 == y.d2 && x.f == y.f && x.fm == y.fm
+        && x.orient == y.orient;
 }
 
 /** Realises an analog cascade at fs: one matched section per analog section, first-order sections merged in
@@ -1588,40 +1637,19 @@ inline BandSpec aboveLimitStart (const BandSpec& b, double fDesign, const ACasca
     // the motion design (not refined) moves every shape's resonance down: a shelf or tilt keeping its Q at 0.49 fs
     // would ring there with the resonance gain of a band that is really above Nyquist
     const bool resonanceAtF0 = motion || b.shape == Shape::bell || b.shape == Shape::lowCut || b.shape == Shape::highCut;
-    if (resonanceAtF0 && qr > 0.5)
+    if (resonanceAtF0 && qr > 0.0)
     {
+        // a complex root pair (Q > 0.5) has a resonance to move; the move fades in over Q 0.5 .. 0.7 so that
+        // the start design stays continuous in Q (and it is continuous in f0: no move at f0 = fDesign)
         const double sigma = b.freq / (2.0 * qr), dist = b.freq - fDesign;
         const double qNew = fDesign / (2.0 * std::sqrt (sigma * sigma + dist * dist));
-        start.q = std::max (kMinQ, b.q * std::min (1.0, qNew / qr));
+        const double weight = fdetail::smoothStep ((qr - 0.5) / 0.2);
+        start.q = std::max (kMinQ, b.q * std::pow (std::min (1.0, qNew / qr), weight));
     }
     if (b.shape == Shape::bell) start.gainDb = gainToDb (std::abs (target.at (fDesign)));
     return start;
 }
 
-/** Bilinear transform of one analog section, prewarped at fw (Hz, below Nyquist): u = s / (2 pi f) = c t with
-    t = (1 - z^-1) / (1 + z^-1) and c = fw / (f tan (pi fw / fs)). */
-inline Biquad bilinearSection (const ASection& a, double fs) noexcept
-{
-    const double fw = std::min (a.f, kMaxDesignFraction * fs);
-    const double c = fw / (a.f * std::tan (kPi * fw / fs)), c2 = c * c;
-    Biquad q;
-    if (a.order() == 2)
-    {
-        const double B0 = a.n0 + a.n1 * c + a.n2 * c2, B1 = 2.0 * (a.n0 - a.n2 * c2), B2 = a.n0 - a.n1 * c + a.n2 * c2;
-        const double A0 = a.d0 + a.d1 * c + a.d2 * c2, A1 = 2.0 * (a.d0 - a.d2 * c2), A2 = a.d0 - a.d1 * c + a.d2 * c2;
-        q.b0 = B0 / A0; q.b1 = B1 / A0; q.b2 = B2 / A0; q.a1 = A1 / A0; q.a2 = A2 / A0;
-    }
-    else if (a.order() == 1)
-    {
-        const double B0 = a.n0 + a.n1 * c, B1 = a.n0 - a.n1 * c, A0 = a.d0 + a.d1 * c, A1 = a.d0 - a.d1 * c;
-        q.b0 = B0 / A0; q.b1 = B1 / A0; q.b2 = 0.0; q.a1 = A1 / A0; q.a2 = 0.0;
-    }
-    else
-    {
-        q.b0 = a.n0 / a.d0;
-    }
-    return q;
-}
 } // namespace fdetail
 
 // ============================================================================================================
@@ -1646,7 +1674,7 @@ inline void designDigital (const BandSpec& spec, double sampleRate, SectionList&
     if (b.freq <= fDesign || b.shape == Shape::notch || b.shape == Shape::bandPass)
     {
         // (a notch or band pass above 0.49 fs stays at 0.49 fs: its gain never exceeds 0 dB)
-        fdetail::buildAnalog (b, fDesign, fs, a);
+        fdetail::buildAnalog (b, fDesign, a);
         fdetail::realise (a, fs, true, out, nullptr, refine);
         return;
     }
@@ -1655,54 +1683,13 @@ inline void designDigital (const BandSpec& spec, double sampleRate, SectionList&
     // 0.49 fs with its own Q and gain, a resonant cut or bell placed above Nyquist would ring there with its
     // full resonance gain, so it starts from fdetail::aboveLimitStart.
     fdetail::ACascade target;
-    fdetail::buildAnalog (b, b.freq, fs, target);
-    fdetail::buildAnalog (fdetail::aboveLimitStart (b, fDesign, target, ! refine), fDesign, fs, a);
+    fdetail::buildAnalog (b, b.freq, target);
+    fdetail::buildAnalog (fdetail::aboveLimitStart (b, fDesign, target, ! refine), fDesign, a);
     fdetail::realise (a, fs, true, out, &target, refine);
 }
 
 /** The zero-latency filter, refined (see designDigital (spec, fs, out, refine)). */
 inline void designDigital (const BandSpec& spec, double sampleRate, SectionList& out) noexcept { designDigital (spec, sampleRate, out, true); }
-
-/** The filter a band runs while it moves (glides, dynamics): the bilinear transform of its analog prototype,
-    each section prewarped at its own frequency (at most 0.49 fs). Closed form (~1 us), continuous in every
-    parameter, its section layout fixed by shape and slope (the prototype is built unsplit), stable, and
-    |H(e^jw)| = |H_a(j w_a)| at a warped frequency w_a, so it never exceeds the prototype's maximum (a band
-    above 0.49 fs is realised from fdetail::aboveLimitStart). Near Nyquist it is cramped (the price of those
-    guarantees); at rest a band runs designDigital's refined filter instead. */
-inline void designMotion (const BandSpec& spec, double sampleRate, SectionList& out) noexcept
-{
-    const double fs = fdetail::sanitiseRate (sampleRate);
-    const BandSpec b = fdetail::sanitise (spec);
-    const double fDesign = b.shape == Shape::flatTilt ? b.freq : std::min (b.freq, kMaxDesignFraction * fs);
-    fdetail::ACascade a;
-    if (b.freq <= fDesign || b.shape == Shape::notch || b.shape == Shape::bandPass)
-        fdetail::buildAnalog (b, fDesign, 0.0, a);
-    else
-    {
-        fdetail::ACascade target;
-        fdetail::buildAnalog (b, b.freq, 0.0, target);
-        fdetail::buildAnalog (fdetail::aboveLimitStart (b, fDesign, target), fDesign, 0.0, a);
-    }
-    out.n = 0;
-    int pendingFirst = -1;
-    for (int i = 0; i < a.n && out.n <= kMaxSections; ++i)
-    {
-        const fdetail::ASection& sec = a.s[(size_t) i];
-        const Biquad q = fdetail::bilinearSection (sec, fs);
-        if (sec.order() == 1 && pendingFirst >= 0)
-        {
-            out.s[(size_t) pendingFirst] = fdetail::mergeFirstOrder (out.s[(size_t) pendingFirst], q);
-            pendingFirst = -1;
-            continue;
-        }
-        if (out.n >= kMaxSections) break;
-        if (sec.order() == 1) pendingFirst = out.n;
-        out.s[(size_t) out.n++] = q;
-    }
-    if (out.n == 0) out.s[(size_t) out.n++] = fdetail::identityBiquad();
-    out.s[0] = fdetail::scaled (out.s[0], a.gain);
-    for (int i = out.n; i < kMaxSections; ++i) out.s[(size_t) i] = fdetail::identityBiquad();
-}
 
 namespace fdetail
 {
@@ -1716,7 +1703,7 @@ inline std::complex<double> analogResponse (const BandSpec& spec, double freqHz)
 {
     const BandSpec b = fdetail::sanitise (spec);
     fdetail::ACascade a;
-    fdetail::buildAnalog (b, b.freq, 0.0, a);
+    fdetail::buildAnalog (b, b.freq, a);
     return a.at (fdetail::evaluationFreq (freqHz));
 }
 
