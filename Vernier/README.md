@@ -76,6 +76,7 @@ The panel's typeface is embedded: a subset of [Inter](https://github.com/rsms/in
   measured through the plugin, latency of every mode, placements, bypass, delta, solo, gain scale, auto gain,
   dynamics and side-chain, state, presets, A / B, robustness, CPU, editor snapshots).
 - `VernierHostValidator path/to/VERNIER.vst3`: loads the VST3 like a host and runs the pluginval-style checks.
-- CI runs all of the above plus pluginval at strictness 10 on Linux and Windows.
+- CI builds and runs the unit tests and the processor suite on Linux and Windows; on Linux it also runs the
+  host validator and pluginval at strictness 10.
 
 See `DESIGN.md` for the parameters and the DSP modules.
