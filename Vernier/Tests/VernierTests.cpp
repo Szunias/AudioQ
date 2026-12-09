@@ -799,6 +799,45 @@ void v8Robustness()
         const double used = (threadSeconds() - t0) / ((double) n.size() / rig.sr) * 100.0;
         report ("V8", "CPU: 24 bells, zero latency, 48 kHz stereo < 8 % of one core", used < 8.0 * cpuGateScale(), juce::String (used, 2) + " %");
     }
+    {
+        // the costliest designs (brickwall shelves above Nyquist, a brickwall notch) moving and resting in turn at
+        // 64-sample blocks: the refined designs (milliseconds each) are made off the audio thread, so no block
+        // comes near its period (1.33 ms)
+        Rig rig (48000.0, 64);
+        const auto n = noise (rig.sr, 0.05, 0.3f, 12);
+        double worst = 0.0, total = 0.0;
+        int blocks = 0;
+        int switches = 0;
+        for (int cycle = 0; cycle < (quick ? 3 : 5); ++cycle)
+        {
+            // 80 blocks moving, then 320 at rest (the glides settle in ~200 ms, then the refined designs come in)
+            for (int k = 0; k < 400; ++k)
+            {
+                const bool moving = k < 80;
+                const float t = (float) std::min (k, 79) / 79.0f;
+                const float u = (cycle % 2 == 0) ? t : 1.0f - t;
+                if (moving || k == 80)
+                {
+                    rig.band (0, 2, 25739.0f, 21.0f * u, 13.1f, 9);
+                    rig.band (1, 1, 21940.0f, 9.4f * u, 5.5f, 9);
+                    rig.band (2, 5, 4500.0f * std::pow (2.0f, u), 0.0f, 0.21f, 9);
+                    rig.band (3, 0, 19000.0f + 3000.0f * u, -12.0f, 2.0f);
+                }
+                const size_t at = (size_t) ((k * 64) % (int) (n.size() - 64));
+                const Vec in (n.begin() + (long) at, n.begin() + (long) at + 64);
+                const double t0 = threadSeconds();
+                rig.run (in, in);
+                const double dt = threadSeconds() - t0;
+                if (cycle > 0) { worst = std::max (worst, dt); total += dt; ++blocks; }
+                if (! moving && k % 4 == 0) juce::Thread::sleep (1);   // resting: the worker gets its time
+            }
+            switches += rig.p->getRefinedBandCount();
+        }
+        const double mean = total / std::max (1, blocks);
+        report ("V8", "costliest bands moving / resting at 64-sample blocks: every block < 0.4 ms (period 1.33 ms), refined designs come in at rest",
+                worst < 0.4e-3 * cpuGateScale() && switches >= 3 * (quick ? 3 : 5),
+                "worst " + juce::String (worst * 1.0e3, 3) + " ms, mean " + juce::String (mean * 1.0e6, 1) + " us, refined at rest " + juce::String (switches));
+    }
 }
 
 void v9Editor()

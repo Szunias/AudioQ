@@ -50,7 +50,7 @@ namespace Theme
     inline const Colour gridStrong { 0xff2c2b29 };
     inline const Colour curve    { 0xffece8e1 };
     inline const Colour spectrumPre  { 0xff3a3936 };
-    inline const Colour spectrumPost { 0xff8d8a83 };
+    inline const Colour spectrumPost { 0xffa29e96 };
     inline const Colour spectrumSc   { 0xff6aa2b0 };
     inline const Colour collision    { 0xffe2574c };
 

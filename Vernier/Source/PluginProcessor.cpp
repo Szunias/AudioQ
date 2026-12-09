@@ -68,6 +68,7 @@ void VernierAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBloc
 
     const int ch = std::max (1, std::min (2, getMainBusNumInputChannels()));
     auto e = std::make_unique<vernier::EqEngine>();
+    e->setSynchronousRefine (isNonRealtime());   // offline: refined designs in place (deterministic render)
     e->prepare (currentSampleRate, currentBlockSize, ch, ptrs.mode_());
     engineMode.store ((int) e->mode());
     engineLatency.store (e->latencySamples());
@@ -226,6 +227,7 @@ void VernierAudioProcessor::rebuildEngineIfNeeded()
         return;
     }
     auto* e = new vernier::EqEngine();
+    e->setSynchronousRefine (isNonRealtime());
     e->prepare (currentSampleRate, currentBlockSize, std::max (1, std::min (2, getMainBusNumInputChannels())), want);
     if (! isSuspended() && getSampleRate() > 0.0)
         pendingEngine.store (e);
@@ -268,7 +270,8 @@ bool VernierAudioProcessor::updateAnalysis (double elapsedSeconds)
     {
         auto& t = taps[(size_t) s];
         int ready = t.fifo.getNumReady();
-        hub.lastSignal[(size_t) s] = t.peak.exchange (0.0f) > 1.0e-5f;
+        auto& silent = hub.silentFor[(size_t) s];
+        silent = t.peak.exchange (0.0f) > 1.0e-5f ? 0.0 : std::min (1.0e9, silent + std::max (0.0, elapsedSeconds));
         while (ready > 0)
         {
             const int len = std::min (ready, (int) buf.size());

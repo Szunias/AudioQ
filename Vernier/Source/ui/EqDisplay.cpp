@@ -427,8 +427,11 @@ void EqDisplay::drawAnalyzer (juce::Graphics& g)
     }
     if (analyzerView.post && hub.hasSignal (VernierAudioProcessor::AnalysisHub::post))
     {
-        g.setColour (Theme::spectrumPost.withAlpha (0.85f));
-        g.strokePath (spectrum (postDb, false), juce::PathStrokeType (1.0f));
+        // post: a faint wash under a clear line, so it reads over the darker pre fill
+        g.setColour (Theme::spectrumPost.withAlpha (0.12f));
+        g.fillPath (spectrum (postDb, true));
+        g.setColour (Theme::spectrumPost);
+        g.strokePath (spectrum (postDb, false), juce::PathStrokeType (1.25f, juce::PathStrokeType::curved));
     }
     if (analyzerView.sidechain && proc.isSidechainConnected() && hub.hasSignal (VernierAudioProcessor::AnalysisHub::sidechain))
     {

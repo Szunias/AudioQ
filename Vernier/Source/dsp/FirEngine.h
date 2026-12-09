@@ -94,7 +94,6 @@
 #include <cmath>
 #include <complex>
 #include <cstring>
-#include <limits>
 #include <vector>
 
 namespace vernier::dsp
@@ -227,6 +226,15 @@ public:
         else unpackInverse (out);
     }
 
+    /** Relative cost of inverseStage (s) per point, in units of one butterfly pass (measured, x86-64 SSE2: the
+        packing and the permutation move data in a cache-unfriendly order). */
+    double inverseStageCost (int s) const noexcept
+    {
+        if (s <= 0) return tiled ? 1.7 : 2.5;
+        if (tiled && s == 1) return 6.0;
+        return s == inverseStages() - 1 ? 1.1 : 1.0;
+    }
+
 private:
     struct Pass { int kind, h; };   // kind 0: stages 1-2 (radix 4), 1: stages h and 2h fused, 2: stage h = m/2
 
@@ -254,18 +262,22 @@ private:
         const T* si = ti.data();
         T* re = wr.data();
         T* im = wi.data();
+        T bufRe[64], bufIm[64];
         for (int c = 0; c < (m >> 6); ++c)
         {
-            const int mid = bitrev[(size_t) (c << 3)];
+            // through a 64-element buffer: whole source lines in, whole destination lines out (the 8 rows of a
+            // tile are 2^(b-3) apart, i.e. in one cache set; interleaving reads and writes thrashed it)
             for (int a = 0; a < 8; ++a)
             {
                 const int src = (a << sh) | (c << 3);
-                for (int d = 0; d < 8; ++d)
-                {
-                    const int dst = (rev3[d] << sh) | mid | rev3[a];
-                    re[dst] = sr[src + d];
-                    im[dst] = si[src + d];
-                }
+                for (int d = 0; d < 8; ++d) { bufRe[a * 8 + d] = sr[src + d]; bufIm[a * 8 + d] = si[src + d]; }
+            }
+            const int mid = bitrev[(size_t) (c << 3)];
+            for (int d = 0; d < 8; ++d)
+            {
+                T* dr = re + ((rev3[d] << sh) | mid);
+                T* di = im + ((rev3[d] << sh) | mid);
+                for (int a = 0; a < 8; ++a) { dr[rev3[a]] = bufRe[a * 8 + d]; di[rev3[a]] = bufIm[a * 8 + d]; }
             }
         }
     }
@@ -452,6 +464,10 @@ public:
     /** Design work done per partition boundary, in the cost units of the step weights (about one microsecond
         each on the reference machine, x86-64 SSE2 at -O2; see prepareDesignProgram). */
     static constexpr double kDesignBudget = 200.0;
+    /** Design work commitTarget() / reset() may do at once when there is no audio history (cost units as above).
+        It covers a whole kernel set in every configuration except the full 2x2 matrix at N = 65536, whose
+        remaining steps then run at the following partition boundaries and fade in. */
+    static constexpr double kImmediateBudget = 1500.0;
 
     void prepare (double sampleRate, int maxBlockSize, int kernelLength /*power of 2, 1024..65536*/, FirMode mode,
                   int numChannels /*1 or 2*/)
@@ -637,8 +653,8 @@ public:
 
     /** Stages the target (a copy of the bins its topology reads; RT-safe, no allocation). The design then runs in
         bounded steps at the next partition boundaries and crossfades in when complete. With no audio history
-        (after prepare() or reset(), before the next process()) the design runs here at once and applies without
-        a fade. */
+        (after prepare() or reset(), before the next process()) the design runs here, up to kImmediateBudget, and
+        a set completed that way applies at once without a fade (there is nothing to fade from). */
     void commitTarget() noexcept
     {
         if (! prepared) return;
@@ -648,7 +664,7 @@ public:
             ready = -1;
             stageTarget (0);
             queued = 0;
-            runDesign (kUnlimited);
+            runDesign (kImmediateBudget);
             if (ready >= 0) { cur = ready; ready = -1; }
             return;
         }
@@ -680,14 +696,15 @@ public:
         }
     }
 
-    /** Clears the audio history. Everything committed so far takes effect at once: a running crossfade or a set
-        waiting for one completes, an outstanding design is finished here (this call can cost a whole design). */
+    /** Clears the audio history. Committed work takes effect at once: a running crossfade or a set waiting for one
+        completes, and an outstanding design continues here up to kImmediateBudget (when it completes, it applies
+        without a fade; otherwise it finishes at the next partition boundaries and fades in). */
     void reset() noexcept
     {
         if (! prepared) return;
         if (fading) { cur = next; next = -1; fading = false; }
         if (queued >= 0) job.active = false;   // the staged commit supersedes a design in progress
-        runDesign (kUnlimited);
+        runDesign (kImmediateBudget);
         if (ready >= 0) { cur = ready; ready = -1; }
         for (auto& b : inBuf) std::fill (b.begin(), b.end(), 0.0f);
         std::fill (fdlRe.begin(), fdlRe.end(), 0.0f);
@@ -728,8 +745,6 @@ private:
         int stage = 0, slot = 0, kernel = 0, step = 0;
         double ease = 0.0;   // natural: phase correction at Nyquist (radians) of the current kernel
     };
-
-    static constexpr double kUnlimited = std::numeric_limits<double>::infinity();
 
     //==============================================================================================================
     // design: topology and staging
@@ -846,7 +861,7 @@ private:
                                    + (double) eased * kCostEase;
         }
         for (int s = 0; s < nFft; ++s)
-            stepCost[(size_t) (nSpec + s)] = kCostStep + m * kCostFftPoint;
+            stepCost[(size_t) (nSpec + s)] = kCostStep + m * kCostFftPoint * designFft.inverseStageCost (s);
         stepCost[(size_t) (nSpec + nFft)] = kCostStep + (double) nKernel * (nat ? kCostWindowNatural : kCostWindowLinear);
         for (int s = 0; s < nPart; ++s)
         {
@@ -1223,11 +1238,11 @@ private:
     //==============================================================================================================
     // step costs (cost units per element, measured on the reference machine; see prepareDesignProgram)
     static constexpr int kSpecChunk = 4096;
-    static constexpr double kCostStep = 0.3;                                         // per step
-    static constexpr double kCostSpecLinear = 0.0017, kCostSpecNatural = 0.0025, kCostEase = 0.005;   // per bin
-    static constexpr double kCostFftPoint = 0.0009;                                  // per complex point and pass
-    static constexpr double kCostWindowLinear = 0.0005, kCostWindowNatural = 0.00035; // per tap
-    static constexpr double kCostPartPoint = 0.0025;                                  // per point of a 2B FFT
+    static constexpr double kCostStep = 0.3;                                          // per step
+    static constexpr double kCostSpecLinear = 0.0015, kCostSpecNatural = 0.0018, kCostEase = 0.0042;  // per bin
+    static constexpr double kCostFftPoint = 0.00065;                                  // per complex point and pass
+    static constexpr double kCostWindowLinear = 0.0005, kCostWindowNatural = 0.00025; // per tap
+    static constexpr double kCostPartPoint = 0.0019;                                  // per point of a 2B FFT
 
     double fs = 48000.0;
     int chans = 1, nKernel = 0, blockSize = 256, numBinsBlock = 257, kStride = 264, numParts = 0;

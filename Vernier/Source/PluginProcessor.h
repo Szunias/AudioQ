@@ -67,6 +67,8 @@ public:
 
     double getSampleRateForUi() const noexcept { return currentSampleRate; }
     vernier::ProcMode getEngineMode() const noexcept { return (vernier::ProcMode) engineMode.load(); }
+    /** Bands running a numerically refined design (tests: call between processBlock calls, not concurrently). */
+    int getRefinedBandCount() const noexcept { return engine != nullptr ? engine->refinedBandCount() : 0; }
     int getEngineLatency() const noexcept { return engineLatency.load(); }
     bool isSidechainConnected() const noexcept { return sidechainActive.load(); }
 
@@ -88,7 +90,10 @@ public:
     public:
         enum Source { pre = 0, post, sidechain, numSources };
         vernier::dsp::SpectrumAnalyzer& analyzer (Source s) noexcept { return analyzers[(size_t) s]; }
-        bool hasSignal (Source s) const noexcept { return lastSignal[(size_t) s]; }
+        /** Audio reached this tap within the last kSignalHoldSeconds (frames between two host blocks see none:
+            a large host buffer must not make the spectrum flicker). */
+        bool hasSignal (Source s) const noexcept { return silentFor[(size_t) s] < kSignalHoldSeconds; }
+        static constexpr double kSignalHoldSeconds = 0.5;
         /** Display settings shared by all three analysers (message thread). */
         const vernier::dsp::AnalyzerSettings& getSettings() const noexcept { return settings; }
         void setSettings (const vernier::dsp::AnalyzerSettings& s)
@@ -102,7 +107,7 @@ public:
         std::array<vernier::dsp::SpectrumAnalyzer, numSources> analyzers;
         vernier::dsp::AnalyzerSettings settings;
         double preparedRate = 0.0;
-        std::array<bool, numSources> lastSignal {};
+        std::array<double, numSources> silentFor { 1.0e9, 1.0e9, 1.0e9 };   // seconds since the tap last carried audio
     };
     AnalysisHub& getAnalysis() noexcept { return hub; }
     /** Message thread: drains the taps into the analysers. The editor calls it at its frame rate; without an

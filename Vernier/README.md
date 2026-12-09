@@ -10,7 +10,10 @@ of where your track collides with the others. VST3, AU (macOS) and standalone, b
   Slopes from 6 to 96 dB/oct and Brickwall. 10 Hz - 30 kHz, +-30 dB, Q 0.025 - 40.
 - **Three ways to process**:
   - *Zero Latency*: analog-matched filters. A bell near 20 kHz keeps the shape it would have in an analog
-    circuit instead of being squeezed toward Nyquist (no "cramping"), with no delay.
+    circuit instead of being squeezed toward Nyquist (no "cramping"), with no delay. While you move a band it
+    runs the closed-form matched design, which follows any modulation without clicks. When it comes to rest, a
+    numerical fit to the analog curve, made on a background thread, fades in over 64 samples. The audio thread
+    never waits for a fit. Bands set above Nyquist (up to 30 kHz) keep their analog tail in the audible range.
   - *Natural Phase*: the analog filters' magnitude and phase, as a short FIR with a few milliseconds of latency.
   - *Linear Phase* (Low, Medium, High, Very High, Maximum): no phase shift at all; more resolution in the
     lows costs more latency. The header shows the latency of the current mode in milliseconds.

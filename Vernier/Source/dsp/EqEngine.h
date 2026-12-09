@@ -16,8 +16,10 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
+#include <thread>
 #include <vector>
 
 namespace vernier
@@ -67,6 +69,62 @@ inline int firKernelLength (ProcMode m, double sampleRate) noexcept
     return std::min (len, 131072);
 }
 
+/** Runs the numerically refined band designs (dsp::designDigital with refinement: up to a few milliseconds each)
+    off the audio thread. One job slot per band, handed over without locks: the audio thread fills a free slot and
+    marks it queued, the worker designs it and marks it done, the audio thread takes the result and frees it. */
+class RefineWorker
+{
+public:
+    enum : int { kFree = 0, kQueued = 1, kDone = 2 };
+    struct Job
+    {
+        std::atomic<int> state { kFree };
+        dsp::BandSpec spec;
+        double sampleRate = 48000.0;
+        dsp::SectionList result;
+    };
+
+    ~RefineWorker() { stop(); }
+
+    void start()
+    {
+        if (thread.joinable()) return;
+        quit.store (false);
+        thread = std::thread ([this] { run(); });
+    }
+
+    void stop()
+    {
+        quit.store (true);
+        if (thread.joinable()) thread.join();
+        for (auto& j : jobs) j.state.store (kFree);
+    }
+
+    bool running() const noexcept { return thread.joinable(); }
+
+    std::array<Job, kNumBands> jobs;
+
+private:
+    void run()
+    {
+        while (! quit.load (std::memory_order_relaxed))
+        {
+            bool worked = false;
+            for (auto& j : jobs)
+            {
+                if (j.state.load (std::memory_order_acquire) != kQueued) continue;
+                dsp::designDigital (j.spec, j.sampleRate, j.result, true);
+                j.state.store (kDone, std::memory_order_release);
+                worked = true;
+            }
+            if (! worked) std::this_thread::sleep_for (std::chrono::milliseconds (2));
+        }
+    }
+
+    std::thread thread;
+    std::atomic<bool> quit { false };
+};
+
 class EqEngine
 {
 public:
@@ -88,8 +146,10 @@ public:
         scratchIn.assign ((size_t) 2, std::vector<double> ((size_t) maxBlockSize, 0.0));
         soloBuf.assign ((size_t) numCh, std::vector<float> ((size_t) maxBlockSize, 0.0f));
 
+        worker.stop();   // no job in flight may carry the old rate
         for (auto& b : bands) b = BandState {};
         for (auto& d : dyn) { d.prepare (sr); d.reset(); }
+        if (! synchronousRefine) worker.start();
 
         if (isFir())
         {
@@ -111,6 +171,27 @@ public:
         delayWrite = 0;
 
         reset();
+    }
+
+    /** Offline rendering (and tests): refined designs are computed in place, at the sample they are wanted, so the
+        output does not depend on thread timing. Real time (the default): they come from the worker thread and the
+        band switches to them when they arrive. Call from the message thread (e.g. before prepare). */
+    void setSynchronousRefine (bool shouldBeSynchronous)
+    {
+        if (shouldBeSynchronous == synchronousRefine) return;
+        synchronousRefine = shouldBeSynchronous;
+        if (synchronousRefine) worker.stop();
+        else if (! dry.empty()) worker.start();   // prepared: start now (else prepare starts it)
+        for (auto& b : bands) { b.jobPending = false; b.refineTried = false; b.still = 0; }
+    }
+    bool isSynchronousRefine() const noexcept { return synchronousRefine; }
+
+    /** Bands running a refined design now (tests; call between blocks, on the thread that processes). */
+    int refinedBandCount() const noexcept
+    {
+        int n = 0;
+        for (const auto& b : bands) n += (b.mix > 0.0 && b.design.refined) ? 1 : 0;
+        return n;
     }
 
     ProcMode mode() const noexcept { return procMode; }
@@ -256,6 +337,10 @@ private:
         SvfStates detState {};
         double detFreq = -1.0, detQ = -1.0; int detShape = -1;
         double lastDesignedGain = 1.0e9, lastDesignedFreq = -1.0, lastDesignedQ = -1.0;
+        dsp::BandSpec designSpec;               // what `design` was designed for (gain = effective gain)
+        int still = 0;                          // control steps since the design inputs last changed
+        bool refineTried = false;               // a refined design for designSpec was made (kept or not)
+        bool jobPending = false;                // the worker holds this band's job
         // FIR target cache
         bool gridValid = false;
         dsp::BandSpec gridSpec;
@@ -383,25 +468,86 @@ private:
         return dsp::usesGain (s.cur.shape) ? dsp::clampd (g * gainScaleCur, -60.0, 60.0) : g;
     }
 
-    /** Redesigns band b if its running parameters changed. Closed-form (matched) designs are continuous in the
-        parameters and simply replace the coefficients (the state-variable sections stay clean under modulation).
-        A numerically refined design is not continuous (a nearby setting can land in a different fit, its
-        sections shaped differently), so the switch is a cross-fade from the running cascade to the new one,
-        whose state is first rebuilt by running it over the band's recent input (pre-roll): two settled filters,
-        mixed. While a cross-fade runs the next redesign waits (at most one switch per kCrossfade samples). */
+    /** Keeps band b's filter on its running parameters. While they move, the band runs the closed-form matched
+        design: continuous in the parameters and microseconds to make, so the coefficients simply follow (the
+        state-variable sections stay clean under modulation). Once they have been still for kSettleSteps control
+        steps, the numerically refined design (closer to the analog prototype near Nyquist, but up to milliseconds
+        to make) is asked for, from the worker thread in real time or in place offline. A refined design is not
+        continuous with its neighbours, so switching to or from one is a cross-fade from the running cascade to
+        the new one, whose state is first rebuilt by running it over the band's recent input (pre-roll): two
+        settled filters, mixed. While a cross-fade runs the next redesign waits (one switch per kCrossfade). */
+    static constexpr int kSettleSteps = 4;
+
     void updateCoefficients (int b, const EngineParams& p, int pos, int numPaths) noexcept
     {
         auto& s = bands[(size_t) b];
         if (s.crossfade > 0) return;
         const double g = effectiveGain (b, p);
         if (std::abs (g - s.lastDesignedGain) < 0.01 && dsp::same (s.cur.freq, s.lastDesignedFreq) && dsp::same (s.cur.q, s.lastDesignedQ))
+        {
+            pollRefinement (b, pos, numPaths);
             return;
+        }
         auto spec = s.cur;
         spec.gainDb = g;
-        const bool wasRefined = s.design.refined, first = s.lastDesignedGain > 1.0e8;
-        dsp::designDigital (spec, sr, s.design);
+        const bool first = s.lastDesignedGain > 1.0e8;
         s.lastDesignedGain = g; s.lastDesignedFreq = s.cur.freq; s.lastDesignedQ = s.cur.q;
-        if (first || (! wasRefined && ! s.design.refined) || s.historyValid < kControl || numPaths == 0)
+        s.designSpec = spec;
+        s.still = 0;
+        s.refineTried = false;     // a job still in flight is for older inputs: dropped when it returns
+        dsp::SectionList d;
+        dsp::designDigital (spec, sr, d, false);
+        switchDesign (b, d, first, pos, numPaths);
+    }
+
+    /** The band's inputs are unchanged: take a finished refined design, or ask for one once they have settled. */
+    void pollRefinement (int b, int pos, int numPaths) noexcept
+    {
+        auto& s = bands[(size_t) b];
+        auto& job = worker.jobs[(size_t) b];
+        if (s.jobPending)
+        {
+            if (job.state.load (std::memory_order_acquire) != RefineWorker::kDone) return;
+            s.jobPending = false;
+            const bool current = sameSpec (job.spec, s.designSpec);
+            if (current)
+            {
+                s.refineTried = true;
+                if (job.result.refined) switchDesign (b, job.result, false, pos, numPaths);
+            }
+            job.state.store (RefineWorker::kFree, std::memory_order_release);
+            return;
+        }
+        if (s.refineTried || ++s.still < kSettleSteps) return;
+        if (synchronousRefine || ! worker.running())
+        {
+            s.refineTried = true;
+            dsp::SectionList d;
+            dsp::designDigital (s.designSpec, sr, d, true);
+            if (d.refined) switchDesign (b, d, false, pos, numPaths);
+            return;
+        }
+        if (job.state.load (std::memory_order_acquire) != RefineWorker::kFree) return;
+        job.spec = s.designSpec;
+        job.sampleRate = sr;
+        job.state.store (RefineWorker::kQueued, std::memory_order_release);
+        s.jobPending = true;
+    }
+
+    static bool sameSpec (const dsp::BandSpec& a, const dsp::BandSpec& b) noexcept
+    {
+        return a.shape == b.shape && a.slope == b.slope && dsp::same (a.freq, b.freq) && dsp::same (a.q, b.q)
+            && dsp::same (a.gainDb, b.gainDb);
+    }
+
+    /** Puts design d in place: a plain coefficient update when both designs are closed-form (or nothing has run
+        yet), else a pre-rolled cross-fade. */
+    void switchDesign (int b, const dsp::SectionList& d, bool first, int pos, int numPaths) noexcept
+    {
+        auto& s = bands[(size_t) b];
+        const bool wasRefined = s.design.refined;
+        s.design = d;
+        if (first || (! wasRefined && ! d.refined) || s.historyValid < kControl || numPaths == 0)
         {
             s.coefs.set (s.design);
             return;
@@ -893,7 +1039,9 @@ private:
 
     double outGain = 1.0, gainL = 1.0, gainR = 1.0, soloMix = 0.0, deltaMix = 0.0, bypassMix = 0.0;
     double agTarget = 0.0, agShown = 0.0;
-    double gainScaleCur = 1.0;   // the gain scale as running (glides toward EngineParams::gainScale)
+    double gainScaleCur = 1.0;
+    bool synchronousRefine = false;
+    RefineWorker worker;   // the gain scale as running (glides toward EngineParams::gainScale)
     std::vector<float> history;  // [band][path][kHistory] ring of each band's filter input (zero-latency path)
     uint64_t historyBase = 0;    // ring position of sample 0 of the current block
 };
