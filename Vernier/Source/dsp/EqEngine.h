@@ -16,6 +16,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -70,6 +71,9 @@ class EqEngine
 {
 public:
     static constexpr int kControl = 32;          // samples between coefficient / dynamics updates
+    static constexpr int kHistory = 4096;        // per band and path: recent filter input, to pre-roll a new design
+    static constexpr int kCrossfade = 64;        // samples to cross-fade from one band design to the next
+    static constexpr int kMaxPreRoll = 1024;     // the longest pre-roll (the decay of the new design's slowest pole)
     static constexpr int kGrid = 2048;           // log-frequency grid for the FIR target
 
     void prepare (double sampleRate, int maxBlock, int numChannels, ProcMode m)
@@ -80,6 +84,7 @@ public:
         procMode = m;
 
         dry.assign ((size_t) numCh, std::vector<float> ((size_t) maxBlockSize, 0.0f));
+        history.assign ((size_t) kNumBands * 2 * kHistory, 0.0f);
         scratchIn.assign ((size_t) 2, std::vector<double> ((size_t) maxBlockSize, 0.0));
         soloBuf.assign ((size_t) numCh, std::vector<float> ((size_t) maxBlockSize, 0.0f));
 
@@ -117,7 +122,7 @@ public:
     {
         for (auto& b : bands)
         {
-            for (auto& path : b.state) for (auto& st : path) st.reset();
+            resetBand (b);
             for (auto& st : b.detState) st.reset();
             b.initialised = false;
             b.mix = b.mixTarget = 0.0;
@@ -172,7 +177,10 @@ public:
     float autoGainDb() const noexcept         { return autoGainShown.load (std::memory_order_relaxed); }
 
     /** The static curve's auto-gain compensation (dB) for these parameters: minus the power average of the
-        combined curve over 20 Hz - 20 kHz with equal weight per octave (pink-noise programme). */
+        combined curve over 20 Hz - 20 kHz with equal weight per octave (pink-noise programme), clamped to
+        +-kMaxAutoGainDb. Only the tonal bands count (bell, shelves, tilts): a cut, notch or band pass removes
+        content on purpose, and compensating it would turn the rest up (a steep band pass would ask for +100 dB). */
+    static constexpr double kMaxAutoGainDb = 24.0;
     static double autoGainCompensation (const EngineParams& p, double sampleRate) noexcept
     {
         constexpr int points = 48;
@@ -185,9 +193,9 @@ public:
             for (int b = 0; b < kNumBands; ++b)
             {
                 const auto& bp = p.bands[(size_t) b];
-                if (! bp.used || ! bp.on) continue;
+                if (! bp.used || ! bp.on || ! dsp::usesGain (bp.spec.shape)) continue;
                 auto spec = bp.spec;
-                if (dsp::usesGain (spec.shape)) spec.gainDb *= p.gainScale;
+                spec.gainDb *= p.gainScale;
                 const double m = dsp::linearPhaseMagnitude (spec, f);
                 const double pw = m * m;
                 switch (bp.place)
@@ -203,7 +211,7 @@ public:
             sum += 0.5 * (powL + powR);
         }
         const double avg = sum / points;
-        return -10.0 * std::log10 (std::max (avg, 1.0e-12));
+        return dsp::clampd (-10.0 * std::log10 (std::max (avg, 1.0e-12)), -kMaxAutoGainDb, kMaxAutoGainDb);
     }
 
 private:
@@ -237,6 +245,12 @@ private:
         dsp::SectionList design;                // the designed cascade (biquads)
         SvfList coefs;                          // ... as run
         std::array<SvfStates, 2> state {};      // two signal paths (L/R or M/S)
+        // switching designs: the previous cascade keeps running (with its own state) while the new one, pre-rolled
+        // over the band's recent input, fades in over kCrossfade samples
+        SvfList coefsOld;
+        std::array<SvfStates, 2> stateOld {};
+        int crossfade = 0;                      // samples left (0: no cross-fade)
+        int historyValid = 0;                   // samples of this band's input in `history` (per path)
         dsp::SectionList detDesign;
         SvfList detCoefs;
         SvfStates detState {};
@@ -279,8 +293,9 @@ private:
                 s.mixTarget = active ? 1.0 : 0.0;
                 if (active && s.mix <= 0.0)
                 {
-                    // coming in from silence: start from the target, no glide
+                    // coming in from silence: start from the target, no glide, detector afresh
                     s.cur = target; s.place = bp.place; resetBand (s); s.lastDesignedGain = 1.0e9;
+                    dyn[(size_t) b].reset(); for (auto& st : s.detState) st.reset();
                 }
                 targetDirty = true;
             }
@@ -314,6 +329,9 @@ private:
     static void resetBand (BandState& s) noexcept
     {
         for (auto& path : s.state) for (auto& st : path) st.reset();
+        for (auto& path : s.stateOld) for (auto& st : path) st.reset();
+        s.crossfade = 0;
+        s.historyValid = 0;
     }
 
     /** One control step (kControl samples): glide continuous parameters, advance band fades, apply pending switches. */
@@ -321,6 +339,11 @@ private:
     {
         const double a = 1.0 - std::exp (-(double) samples / (0.020 * sr));   // ~20 ms glide
         const double fade = (double) samples / (0.010 * sr);                   // 10 ms fades
+        // gain scale glides like the band gains it scales (a jump would snap every band's gain at once, even
+        // the gain of a band that is fading out)
+        if (firstBlock) gainScaleCur = p.gainScale;
+        gainScaleCur += (p.gainScale - gainScaleCur) * a;
+        if (std::abs (p.gainScale - gainScaleCur) < 1.0e-6) gainScaleCur = p.gainScale;
         for (int b = 0; b < kNumBands; ++b)
         {
             auto& s = bands[(size_t) b];
@@ -357,20 +380,81 @@ private:
         const auto& s = bands[(size_t) b];
         double g = s.cur.gainDb;
         if (p.bands[(size_t) b].dynamic) g += dyn[(size_t) b].offsetDb();
-        return dsp::usesGain (s.cur.shape) ? dsp::clampd (g * p.gainScale, -60.0, 60.0) : g;
+        return dsp::usesGain (s.cur.shape) ? dsp::clampd (g * gainScaleCur, -60.0, 60.0) : g;
     }
 
-    void updateCoefficients (int b, const EngineParams& p) noexcept
+    /** Redesigns band b if its running parameters changed. Closed-form (matched) designs are continuous in the
+        parameters and simply replace the coefficients (the state-variable sections stay clean under modulation).
+        A numerically refined design is not continuous (a nearby setting can land in a different fit, its
+        sections shaped differently), so the switch is a cross-fade from the running cascade to the new one,
+        whose state is first rebuilt by running it over the band's recent input (pre-roll): two settled filters,
+        mixed. While a cross-fade runs the next redesign waits (at most one switch per kCrossfade samples). */
+    void updateCoefficients (int b, const EngineParams& p, int pos, int numPaths) noexcept
     {
         auto& s = bands[(size_t) b];
+        if (s.crossfade > 0) return;
         const double g = effectiveGain (b, p);
         if (std::abs (g - s.lastDesignedGain) < 0.01 && dsp::same (s.cur.freq, s.lastDesignedFreq) && dsp::same (s.cur.q, s.lastDesignedQ))
             return;
         auto spec = s.cur;
         spec.gainDb = g;
+        const bool wasRefined = s.design.refined, first = s.lastDesignedGain > 1.0e8;
         dsp::designDigital (spec, sr, s.design);
-        s.coefs.set (s.design);
         s.lastDesignedGain = g; s.lastDesignedFreq = s.cur.freq; s.lastDesignedQ = s.cur.q;
+        if (first || (! wasRefined && ! s.design.refined) || s.historyValid < kControl || numPaths == 0)
+        {
+            s.coefs.set (s.design);
+            return;
+        }
+        s.coefsOld = s.coefs;
+        s.stateOld = s.state;
+        s.coefs.set (s.design);
+        const int len = std::min ({ s.historyValid, kMaxPreRoll, preRollLength (s.design) });
+        for (int path = 0; path < 2; ++path)
+        {
+            if (! pathUsed (s.place, path, numPaths)) continue;
+            auto& st = s.state[(size_t) path];
+            for (auto& x : st) x.reset();
+            const float* h = history.data() + ((size_t) b * 2 + (size_t) path) * kHistory;
+            for (int j = len; j >= 1; --j)
+            {
+                double x = h[(size_t) ((historyBase + (uint64_t) pos - (uint64_t) j) & (kHistory - 1))];
+                for (int k = 0; k < s.coefs.n; ++k) x = st[(size_t) k].process (s.coefs.s[(size_t) k], x);
+            }
+        }
+        s.crossfade = kCrossfade;
+    }
+
+    /** Samples for the slowest pole of a design to decay by ~60 dB (7 time constants), at least kControl. */
+    static int preRollLength (const dsp::SectionList& d) noexcept
+    {
+        double rMax = 0.0;
+        for (int k = 0; k < d.n; ++k)
+        {
+            const auto& q = d.s[(size_t) k];
+            const double disc = q.a1 * q.a1 - 4.0 * q.a2;
+            double r = 0.0;
+            if (disc < 0.0) r = std::sqrt (std::max (0.0, q.a2));
+            else { const double sq = std::sqrt (disc); r = std::max (std::abs (-q.a1 + sq), std::abs (-q.a1 - sq)) * 0.5; }
+            rMax = std::max (rMax, r);
+        }
+        if (! (rMax < 1.0)) return kMaxPreRoll;
+        if (rMax <= 0.0) return kControl;
+        const double tau = -1.0 / std::log (rMax);
+        return (int) std::min ((double) kMaxPreRoll, std::max ((double) kControl, std::ceil (7.0 * tau)));
+    }
+
+    /** Whether the band filters signal path 0 (L / mid / mono) or 1 (R / side) for this placement. */
+    static bool pathUsed (Placement place, int path, int numPaths) noexcept
+    {
+        if (numPaths < 2) return path == 0 && place != Placement::side;
+        switch (place)
+        {
+            case Placement::left: case Placement::mid: return path == 0;
+            case Placement::right: case Placement::side: return path == 1;
+            case Placement::stereo: case Placement::numPlacements: break;
+        }
+        return true;
     }
 
     void updateDetector (int b) noexcept
@@ -408,7 +492,9 @@ private:
             const auto& bp = p.bands[(size_t) b];
             if (! bp.used || ! bp.on || ! bp.dynamic)
             {
-                if (! bp.dynamic) dyn[(size_t) b].reset();
+                // a static band has no offset; a band that is out (faded to silence) starts its detector afresh
+                // when it comes back, instead of from whatever offset it held under its old settings
+                if (! bp.dynamic || s.mix <= 0.0) { dyn[(size_t) b].reset(); for (auto& st : s.detState) st.reset(); }
                 telemetryOffset[(size_t) b].store (0.0f, std::memory_order_relaxed);
                 telemetryLevel[(size_t) b].store (-120.0f, std::memory_order_relaxed);
                 continue;
@@ -456,24 +542,47 @@ private:
             {
                 auto& s = bands[(size_t) b];
                 if (s.mix <= 0.0 && s.mixTarget <= 0.0) continue;
-                updateCoefficients (b, p);
-                runBand (s, io, ch, pos, len);
+                updateCoefficients (b, p, pos, ch > 1 ? 2 : 1);
+                runBand (b, s, io, ch, pos, len);
             }
             pos += len;
         }
-        for (auto& s : bands) for (auto& path : s.state) for (auto& st : path) st.sanitise();
+        historyBase += (uint64_t) n;
+        for (auto& s : bands)
+        {
+            for (auto& path : s.state) for (auto& st : path) st.sanitise();
+            if (s.crossfade > 0) for (auto& path : s.stateOld) for (auto& st : path) st.sanitise();
+        }
     }
 
-    void runBand (BandState& s, float* const* io, int ch, int pos, int len) noexcept
+    void runBand (int b, BandState& s, float* const* io, int ch, int pos, int len) noexcept
     {
         const auto& c = s.coefs;
+        const auto& co = s.coefsOld;
         const double mix = s.mix;
-        auto filter = [&] (SvfStates& st, double x) noexcept
+        const int fadeStart = s.crossfade;
+        float* hist0 = history.data() + (size_t) b * 2 * kHistory;
+        float* hist1 = hist0 + kHistory;
+        // i: sample index in the block; path: 0 / 1
+        auto filter = [&] (int path, int i, double x) noexcept
         {
+            (path == 0 ? hist0 : hist1)[(size_t) ((historyBase + (uint64_t) i) & (kHistory - 1))] = (float) x;
+            auto& st = s.state[(size_t) path];
             double y = x;
             for (int k = 0; k < c.n; ++k) y = st[(size_t) k].process (c.s[(size_t) k], y);
+            const int left = fadeStart - (i - pos);
+            if (left > 0)
+            {
+                auto& so = s.stateOld[(size_t) path];
+                double yo = x;
+                for (int k = 0; k < co.n; ++k) yo = so[(size_t) k].process (co.s[(size_t) k], yo);
+                const double w = 1.0 - (double) left / kCrossfade;   // weight of the new design
+                y = yo + (y - yo) * w;
+            }
             return mix >= 1.0 ? y : x + (y - x) * mix;
         };
+        s.crossfade = std::max (0, s.crossfade - len);
+        s.historyValid = std::min (kHistory, s.historyValid + len);
 
         float* L = io[0];
         float* R = ch > 1 ? io[1] : nullptr;
@@ -481,23 +590,23 @@ private:
         if (R == nullptr)   // mono: everything but Side acts on the one channel
         {
             if (place == Placement::side) return;
-            for (int i = pos; i < pos + len; ++i) L[i] = (float) filter (s.state[0], L[i]);
+            for (int i = pos; i < pos + len; ++i) L[i] = (float) filter (0, i, L[i]);
             return;
         }
         switch (place)
         {
             case Placement::left:
-                for (int i = pos; i < pos + len; ++i) L[i] = (float) filter (s.state[0], L[i]);
+                for (int i = pos; i < pos + len; ++i) L[i] = (float) filter (0, i, L[i]);
                 break;
             case Placement::right:
-                for (int i = pos; i < pos + len; ++i) R[i] = (float) filter (s.state[1], R[i]);
+                for (int i = pos; i < pos + len; ++i) R[i] = (float) filter (1, i, R[i]);
                 break;
             case Placement::mid:
             case Placement::side:
                 for (int i = pos; i < pos + len; ++i)
                 {
                     double m = 0.5 * ((double) L[i] + R[i]), d = 0.5 * ((double) L[i] - R[i]);
-                    if (place == Placement::mid) m = filter (s.state[0], m); else d = filter (s.state[1], d);
+                    if (place == Placement::mid) m = filter (0, i, m); else d = filter (1, i, d);
                     L[i] = (float) (m + d); R[i] = (float) (m - d);
                 }
                 break;
@@ -505,8 +614,8 @@ private:
             case Placement::numPlacements:
                 for (int i = pos; i < pos + len; ++i)
                 {
-                    L[i] = (float) filter (s.state[0], L[i]);
-                    R[i] = (float) filter (s.state[1], R[i]);
+                    L[i] = (float) filter (0, i, L[i]);
+                    R[i] = (float) filter (1, i, R[i]);
                 }
                 break;
         }
@@ -784,5 +893,8 @@ private:
 
     double outGain = 1.0, gainL = 1.0, gainR = 1.0, soloMix = 0.0, deltaMix = 0.0, bypassMix = 0.0;
     double agTarget = 0.0, agShown = 0.0;
+    double gainScaleCur = 1.0;   // the gain scale as running (glides toward EngineParams::gainScale)
+    std::vector<float> history;  // [band][path][kHistory] ring of each band's filter input (zero-latency path)
+    uint64_t historyBase = 0;    // ring position of sample 0 of the current block
 };
 } // namespace vernier

@@ -24,30 +24,40 @@
 //     all of it within +-1 bin for a bin-centred tone and 98 % for a tone half-way, so n_k reads A^2 within 0.1 dB.
 //     Between bins the reading is the linear interpolation of n_k, which equals a trapezoidal power-sum kernel
 //     (flat over +-1 bin, tapering to 0 at +-2) whose integer-offset weights sum to 3 for every position: a tone
-//     reads within 0.1 dB at any frequency and white noise reads the same everywhere.
+//     reads within 0.1 dB at any frequency and white noise reads the same everywhere. The one limit is physical:
+//     a real tone near DC or Nyquist shares its main lobe with its mirror image, so its reading depends on its
+//     phase: within 0.12 dB from 1.375 bins away, 0.45 dB at 1.25 bins, -4 .. +5 dB at half a bin (measured;
+//     1.25 bins = 7.3 Hz at order 13 and 48 kHz, but 59 Hz at order 12 and 192 kHz).
 //  3. Peak-preserving fractional-octave smoothing. A plain band mean over [f 2^-s/2, f 2^s/2] (Hatziantoniou and
 //     Mourjopoulos, "Generalized fractional-octave smoothing of audio and acoustic responses", JAES 2000) keeps
 //     broadband levels but dilutes a tone by 3 / (band width in bins). So the spectrum is split as in a
-//     deterministic plus stochastic model (Serra and Smith, SMS, 1990): a bin whose narrowband reading stands
-//     6 .. 12 dB above its surroundings (the mean of the bins 2.5 .. 8.5 away on both sides; a tone's readings
-//     stay within +-2 bins) is tonal, with a weight w rising from 0 to 1 over that range (smoothstep). The reading
-//     is band + w max(0, narrow - band): tones keep their calibrated level at any smoothing; noise (whose 3-bin
-//     readings exceed a 12-bin surrounding by 6 dB with p < 1 % per bin and frame, and then barely) keeps the band
-//     mean. renderRaw's band is the band's whole power (a tone also lifts its band: what EQ match and collisions
-//     need); render's band is the residual, with the tonal bins replaced by their surroundings, so the display
-//     draws a tone as a clean line over the true floor instead of over a smoothing skirt.
+//     deterministic plus stochastic model (Serra and Smith, SMS, 1990): a bin is tonal when its 3-bin mean stands
+//     above the mean of its surroundings (the bins 3 .. 8 away on both sides; a tone's 3-bin readings stay within
+//     +-2 bins), by 8 .. 14 dB on a short average of the power (3 frames) or by 16 .. 22 dB in the current frame
+//     (a moving tone); the weight w fades in over each range (smoothstep) and the larger one counts. On
+//     Hann-windowed noise (neighbouring bins correlate by -2/3, so tails are heavy) a single frame exceeds 14 dB
+//     with p = 3e-6 per bin and the 3-frame average exceeds 8 dB with p = 7e-6 and 10 dB with p < 2e-7 (measured),
+//     so noise keeps its band mean even where a display point spans a thousand bins. The reading is
+//     band + w max(0, narrow - band): tones keep their calibrated level at any smoothing. renderRaw's band is the
+//     band's whole power (a tone also lifts its band: what EQ match and collisions need); render's band is the
+//     residual: every bin within 8 bins of a tone (its main lobe and the Hann sidelobes down to -66 dB) is
+//     replaced, by the tone's weight, with the quieter of its two far surroundings (the bins 9 .. 20 away on
+//     each side; the quieter one, so a neighbouring tone on one side does not leak in). The display so draws a
+//     tone as a clean line over the true floor instead of over a smoothing skirt of its own leakage: 23 Hz
+//     beside a full-scale tone (order 15, 1/6 octave) it reads -86 dB, against -63 dB with only the main lobe
+//     replaced and -33 dB with nothing replaced (measured).
 //  4. Display ballistics, per bin in dB: D = max(D - decay * elapsed, new frame); peak hold H = max(H, D).
 // render() / renderRaw() take, for each requested point, the largest value of the interpolated per-bin curve over
 // the point's cell (half-way to its neighbours on a log axis), so a tone between sparse display points is not
 // missed; the display adds the tilt tiltDbPerOct * log2(f / 1 kHz).
 //
 // Resonances: an exponentially averaged power spectrum (time constant 1 s: persistent peaks, not transients) is
-// read on a 1/48-octave grid with 1/24-octave smoothing; the baseline is a running median over one octave (a
-// 1-octave smoothing that ignores the narrow peaks it is meant to measure). Peaks are local maxima of the
-// prominence (level - baseline) whose half-prominence points lie within an octave on both sides; their Q is
-// sqrt(f_lo f_hi) / (f_hi - f_lo): for VERNIER's bell (u^2 + u A/Q + 1) / (u^2 + u / (A Q) + 1) the half-gain
-// points in dB satisfy |1/w - w| = 1/Q for any gain, so a bell with that Q covers the peak. Peaks closer than
-// 1/6 octave keep the more prominent one.
+// read on a 1/48-octave grid with 1/24-octave smoothing, every 0.1 s of audio; the baseline is a running median
+// over one octave (a 1-octave smoothing that ignores the narrow peaks it is meant to measure). Peaks are local
+// maxima of the prominence (level - baseline) whose half-prominence points lie within an octave on both sides;
+// their Q is sqrt(f_lo f_hi) / (f_hi - f_lo): for VERNIER's bell (u^2 + u A/Q + 1) / (u^2 + u / (A Q) + 1) the
+// half-gain points in dB satisfy |1/w - w| = 1/Q for any gain, so a bell with that Q covers the peak. Peaks
+// closer than 1/6 octave keep the more prominent one.
 
 #include "Common.h"
 #include "Fft.h"
@@ -86,9 +96,11 @@ public:
         window.assign (nMax, 0.0f);
         frame.assign (nMax, 0.0f);
         spectrum.assign (nMax + 2, 0.0f);
-        for (auto* v : { &power, &narrow, &tonal, &residual, &avg })
+        for (auto* v : { &power, &recent, &residual, &avg })
             v->assign (bins, 0.0);
-        for (auto* v : { &prefix, &residualPrefix, &avgPrefix })
+        tonal.assign (bins, 0.0f);
+        skirt.assign (bins, 0.0f);
+        for (auto* v : { &prefix, &recentPrefix, &residualPrefix, &avgPrefix })
             v->assign (bins + 1, 0.0);
         rawPower.assign (bins, 0.0f);
         display.assign (bins, kFloorDb);
@@ -159,8 +171,12 @@ public:
             processFrame (nextFrameEnd);
         if (frames > 0)
         {
-            analyseResonances();
             changed = true;
+            if (sinceAnalysis >= (int64_t) (kResIntervalSeconds * fs))
+            {
+                analyseResonances();
+                sinceAnalysis = 0;
+            }
         }
         return changed;
     }
@@ -202,11 +218,16 @@ public:
 
 private:
     static constexpr float kMaxSample = 1.0e6f;
-    // tonality (step 3): readings 6 .. 12 dB above the bins 2.5 .. 8.5 away are faded in as tones
-    static constexpr double kTonalLow = 4.0, kTonalHigh = 16.0, kRingInner = 2.5, kRingOuter = 8.5;
+    // tonality (step 3): power ratios of the 3-bin mean over the mean of the bins 3 .. 8 away
+    static constexpr int kRingInner = 3, kRingOuter = 8;
+    static constexpr int kSkirt = 8, kFarOuter = 20;   // a tone's skirt (+-8 bins) and its far surroundings (9 .. 20)
+    static constexpr double kRecentCoef = 1.0 / 3.0;                     // the short average (about 3 frames)
+    static constexpr double kSteadyLow = 6.30957, kSteadyHigh = 25.1189;     //  8 .. 14 dB on the short average
+    static constexpr double kInstantLow = 39.8107, kInstantHigh = 158.489;   // 16 .. 22 dB in the current frame
     // resonance finder
     static constexpr int kGridPerOct = 48, kMaxGrid = 512, kMaxPeaks = 32, kMaxCandidates = kMaxGrid / 2;
-    static constexpr double kResLowHz = 20.0, kResHighHz = 20000.0, kResSmoothingOct = 1.0 / 24.0, kResTauSeconds = 1.0;
+    static constexpr double kResLowHz = 20.0, kResHighHz = 20000.0, kResSmoothingOct = 1.0 / 24.0;
+    static constexpr double kResTauSeconds = 1.0, kResIntervalSeconds = 0.1;
     static constexpr double kMinCandidateDb = 3.0, kMinResonanceQ = 2.0, kPeakSeparationOct = 1.0 / 6.0;
 
     static AnalyzerSettings sanitise (AnalyzerSettings s, int maxOrderAllowed) noexcept
@@ -224,11 +245,12 @@ private:
         return powerValue > 1.0e-18 ? (float) (10.0 * std::log10 (powerValue)) : kFloorDb;
     }
 
-    /** Fade-in weight of a tone: 0 up to 6 dB above its surroundings, 1 from 12 dB (smoothstep between). */
-    static double tonalWeight (double narrowLevel, double surroundLevel) noexcept
+    /** Fade-in weight of a tone at `level` over surroundings at `around`: 0 up to a power ratio of lo, 1 from hi
+        (smoothstep between). */
+    static double tonalWeight (double level, double around, double lo, double hi) noexcept
     {
-        if (! (narrowLevel > kTonalLow * surroundLevel)) return 0.0;   // also 0 / 0
-        const double t = std::min (1.0, (narrowLevel / surroundLevel - kTonalLow) / (kTonalHigh - kTonalLow));
+        if (! (level > lo * around)) return 0.0;   // also 0 / 0
+        const double t = std::min (1.0, (level / around - lo) / (hi - lo));
         return t * t * (3.0 - 2.0 * t);
     }
 
@@ -259,19 +281,39 @@ private:
         std::fill (rawPower.begin(), rawPower.end(), 0.0f);
         std::fill (display.begin(), display.end(), kFloorDb);
         std::fill (held.begin(), held.end(), kFloorDb);
+        std::fill (recent.begin(), recent.end(), 0.0);
         std::fill (avg.begin(), avg.end(), 0.0);
         numPeaks = 0;
+        sinceAnalysis = 0;
         displayActive = false;
     }
 
     //==================================================================================================================
-    // per-bin densities: bin k covers [k - 0.5, k + 0.5); c is the prefix sum of p (c[0] = 0)
+    // per-bin densities: bin k covers [k - 0.5, k + 0.5); c is the prefix sum of p (c[0] = 0, c[k + 1] = sum p_0..k)
 
     void prefixSum (const std::vector<double>& p, std::vector<double>& c) const noexcept
     {
         c[0] = 0.0;
         for (int k = 0; k <= lastBin; ++k)
             c[(size_t) k + 1] = c[(size_t) k] + p[(size_t) k];
+    }
+
+    /** Sum of the bins a .. b (clamped to the spectrum) and how many there are. */
+    double binSum (const double* c, int a, int b, int& count) const noexcept
+    {
+        a = std::max (a, 0);
+        b = std::min (b, lastBin);
+        count = std::max (0, b - a + 1);
+        return count > 0 ? c[b + 1] - c[a] : 0.0;
+    }
+
+    /** Mean of the 3 bins around k (the narrowband reading, before scaling) and of the bins 3 .. 8 away. */
+    void localMeans (const double* c, int k, double& centre, double& around) const noexcept
+    {
+        int n0, n1, n2;
+        centre = std::max (0.0, binSum (c, k - 1, k + 1, n0)) / std::max (1, n0);
+        const double ringSum = binSum (c, k - kRingOuter, k - kRingInner, n1) + binSum (c, k + kRingInner, k + kRingOuter, n2);
+        around = std::max (0.0, ringSum) / std::max (1, n1 + n2);
     }
 
     /** Integral of the density from -0.5 to y. */
@@ -314,47 +356,58 @@ private:
         for (int k = 0; k <= lastBin; ++k)
         {
             const double re = spectrum[(size_t) (2 * k)], im = spectrum[(size_t) (2 * k + 1)];
-            power[(size_t) k] = norm * (re * re + im * im);
-        }
-        prefixSum (power, prefix);
-        smoothFrame();
-
-        // the resonance finder's long average (flushed so a long silence does not end in denormals)
-        for (int k = 0; k <= lastBin; ++k)
-        {
+            const double pk = norm * (re * re + im * im);
+            power[(size_t) k] = pk;
+            // the short average (tonality) and the resonance finder's long one, flushed so that a long silence
+            // does not end in denormals
+            double& r = recent[(size_t) k];
+            r += kRecentCoef * (pk - r);
+            if (r < 1.0e-30) r = 0.0;
             double& a = avg[(size_t) k];
-            a += avgCoef * (power[(size_t) k] - a);
+            a += avgCoef * (pk - a);
             if (a < 1.0e-30) a = 0.0;
         }
+        prefixSum (power, prefix);
+        prefixSum (recent, recentPrefix);
+        smoothFrame();
+        sinceAnalysis += hopSize;
     }
 
-    /** Steps 2 and 3 of the header: raw (energy) and display (residual floor) readings of this frame. */
+    /** Steps 2 .. 4 of the header: the raw (band energy) and display (residual floor) readings of this frame. */
     void smoothFrame() noexcept
     {
         const double* p = power.data();
         const double* c = prefix.data();
 
-        // narrowband reading and tonality of every bin; the residual density puts each tone's surroundings in
-        // place of its bins
+        // tonality of every bin (the larger of the steady and the current-frame rule), and each tone's skirt: its
+        // weight spread over +-kSkirt bins
+        std::fill (skirt.begin(), skirt.begin() + lastBin + 1, 0.0f);
         for (int k = 0; k <= lastBin; ++k)
         {
-            const double nb = powerScale * bandMean (p, c, k - 1.5, k + 1.5);
-            double ringSum = 0.0, ringWidth = 0.0;
-            for (const double side : { -1.0, 1.0 })
-            {
-                const double a = std::max (-0.5, std::min (k + side * kRingInner, k + side * kRingOuter));
-                const double b = std::min (lastBin + 0.5, std::max (k + side * kRingInner, k + side * kRingOuter));
-                if (b > a)
-                {
-                    ringSum += integral (p, c, b) - integral (p, c, a);
-                    ringWidth += b - a;
-                }
-            }
-            const double around = ringWidth > 0.5 ? std::max (0.0, ringSum) / ringWidth : p[k];
-            const double w = tonalWeight (nb, powerScale * around);
-            narrow[(size_t) k] = nb;
+            double nowMean, nowAround, recentMean, recentAround;
+            localMeans (c, k, nowMean, nowAround);
+            localMeans (recentPrefix.data(), k, recentMean, recentAround);
+            const float w = (float) std::max (tonalWeight (recentMean, recentAround, kSteadyLow, kSteadyHigh),
+                                              tonalWeight (nowMean, nowAround, kInstantLow, kInstantHigh));
             tonal[(size_t) k] = w;
-            residual[(size_t) k] = p[k] - w * std::max (0.0, p[k] - around);
+            if (w > 0.0f)
+                for (int j = std::max (0, k - kSkirt), e = std::min (lastBin, k + kSkirt); j <= e; ++j)
+                    skirt[(size_t) j] = std::max (skirt[(size_t) j], w);
+        }
+
+        // the residual (the floor): skirts replaced by the quieter far surroundings
+        for (int k = 0; k <= lastBin; ++k)
+        {
+            const double s = skirt[(size_t) k];
+            double r = p[k];
+            if (s > 0.0)
+            {
+                int nl, nr;
+                const double left = binSum (c, k - kFarOuter, k - kSkirt - 1, nl), right = binSum (c, k + kSkirt + 1, k + kFarOuter, nr);
+                const double far = nl > 0 && nr > 0 ? std::min (left / nl, right / nr) : (nl > 0 ? left / nl : (nr > 0 ? right / nr : p[k]));
+                r -= s * std::max (0.0, p[k] - std::max (0.0, far));
+            }
+            residual[(size_t) k] = r;
         }
         prefixSum (residual, residualPrefix);
 
@@ -364,7 +417,8 @@ private:
         {
             double lo, hi;
             band (k, halfRatio, lo, hi);
-            const double nb = narrow[(size_t) k], w = tonal[(size_t) k];
+            int n3;
+            const double nb = powerScale * std::max (0.0, binSum (c, k - 1, k + 1, n3)) / std::max (1, n3), w = tonal[(size_t) k];
             const double energy = powerScale * bandMean (p, c, lo, hi);
             const double floorLevel = powerScale * bandMean (residual.data(), residualPrefix.data(), lo, hi);
             rawPower[(size_t) k] = (float) (energy + w * std::max (0.0, nb - energy));
@@ -502,9 +556,11 @@ private:
     std::vector<RealFft<float>> ffts;
     std::vector<float> ring, window, frame, spectrum;
     uint64_t ringMask = 0;
-    int64_t written = 0, nextFrameEnd = 0;
+    int64_t written = 0, nextFrameEnd = 0, sinceAnalysis = 0;
 
-    std::vector<double> power, prefix, narrow, tonal, residual, residualPrefix, avg, avgPrefix;
+    std::vector<double> power, recent, residual, avg;
+    std::vector<float> tonal, skirt;
+    std::vector<double> prefix, recentPrefix, residualPrefix, avgPrefix;
     std::vector<float> rawPower, display, held;
 
     std::array<float, kMaxGrid> gridDb {}, gridBase {};

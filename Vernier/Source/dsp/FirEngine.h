@@ -6,44 +6,61 @@
 //   fir.prepare (48000.0, 512, 16384, FirMode::linear, 2);      // allocates; target = identity
 //   auto& t = fir.editTarget();                                   // t.ll / lr / rl / rr sized numBins()
 //   ... fill t (bin k is frequency k * fs / kernelLength) ...
-//   fir.commitTarget();                                           // designs and crossfades, RT-safe
+//   fir.commitTarget();                                           // stages the target, RT-safe, cheap
 //   fir.process (channels, 2, numSamples);                        // any numSamples, any chunking
 //
 // Convolution: uniformly partitioned overlap-save (UPOLS; Stockham 1966, Soo & Pang 1990, Wefers 2015,
-// "Partitioned convolution algorithms for real-time auralization", ch. 5). The input is cut into blocks of B
-// samples (the partition, 256 or 512); every block is transformed once (FFT of 2B real points: the previous and
-// the current block) and pushed into a frequency-domain delay line (FDL). The kernel is cut into partitions of
-// B taps, each zero-padded to 2B and transformed once at design time. One output block is
+// "Partitioned convolution algorithms for real-time auralization", ch. 5) plus a direct-form head (Gardner 1995,
+// "Efficient convolution without input-output delay"). The input is cut into blocks of B samples (the partition);
+// every block is transformed once (FFT of 2B real points: the previous and the current block) and pushed into a
+// frequency-domain delay line (FDL). The kernel's taps from B on are cut into partitions of B taps, each zero-padded
+// to 2B and transformed once at design time. One output block is
 //     Y = sum_p X[m - p] . H[p]        (complex multiply-accumulate per bin)
-// followed by one inverse FFT whose second half is the linear convolution (overlap-save discards the wrapped
-// first half). A block can only be computed once all of its B input samples are in, so UPOLS itself delays by
-// B samples. That delay is absorbed into the kernel: the kernel g (which carries the whole latency) is loaded
-// as h[j] = g[B + j], so the engine's output is exactly g * x and an impulse in appears at exactly
-// latencySamples() (no extra block delay on top).
+// followed by one inverse FFT whose second half is the linear convolution (overlap-save discards the wrapped first
+// half). A block can only be computed once all of its B input samples are in, so UPOLS delays by B samples: the
+// partitions are loaded as h[j] = g[B + j] (taps g[B .. N), N / B - 1 partitions), which absorbs that delay, and
+// the first B taps g[0 .. B) are computed directly in the time domain per sample (the head). The engine's output
+// is exactly g * x for the whole designed kernel g, so an impulse in appears at exactly latencySamples().
+// Partition B: 256 up to N = 16384, 512 above. Per output sample the head costs B MACs and the partitions about
+// 4 N / B real MACs, so the cost is lowest near B = sqrt (4 N) (256 at N = 16384, 512 at N = 65536).
 //
-//   Linear:  latency L = N / 2. g is the zero-phase target shifted to L and windowed by a symmetric window
-//            centred on L (a flattened Kaiser, see kernel design). Taps before g[B] cannot be reached through
-//            the partition delay, so the window spans [B + 1, N - B - 1] (2 (L - B) - 1 taps, symmetric about L,
-//            the tail fits N / B - 2 partitions): exactly linear phase. The effective FIR is 2B taps shorter than
-//            N (6 % at N = 16384, 25 % at the 1024 minimum).
-//   Natural: latency P = a small pre-delay (64 .. 256 samples, 64 at <= 48 kHz, scaled with fs). Since P < B
-//            the first B taps g[0..B) are computed directly in the time domain (a "head"; Gardner 1995,
-//            "Efficient convolution without input-output delay"), the rest g[B..N) by UPOLS as above.
+//   Linear:  latency L = N / 2. g is the zero-phase target shifted to L and windowed by a symmetric window centred
+//            on L spanning [1, N - 1] (2L - 1 taps, the whole kernel; g[0] would pair with g[N]): exactly linear
+//            phase, and the full length N sets the frequency resolution at every N.
+//   Natural: latency P = a small pre-delay (64 .. 256 samples, 64 at <= 48 kHz, scaled with fs).
 //
-// Kernel design (commitTarget): the target spectrum for bins k = 0..N/2 is multiplied by the latency's phase
-// ramp exp(-j 2 pi k D / N) (D = L or P), inverse transformed (N points, double), windowed, split into the head /
+// Kernel design: the target spectrum for bins k = 0..N/2 is multiplied by the latency's phase ramp
+// exp(-j 2 pi k D / N) (D = L or P), inverse transformed (N points, double), windowed, split into the head /
 // partitions and transformed (2B points each). Windows:
 //   Linear:  w = 1 - (1 - k)^2 with k a Kaiser window (beta 12) over the symmetric span. Windowing the
-//            frequency-sampled impulse response smooths the target (spectral convolution with W); one
-//            Van Cittert correction step (design, measure, add the error back, design again) is exactly this
-//            window, so it is applied directly. It keeps the Kaiser's far side lobes (x2) but is much flatter
-//            around the centre. Measured when choosing it (N 16384, 48 kHz): a +12 dB bell 10 bins wide is off
-//            by 0.25 dB (plain Kaiser beta 10: 0.58 dB), a brickwall low cut keeps a -102 dB stop band (-100 dB).
-//   Natural: one-sided half-Hann taper over the second half of the kernel (the causal response is never
-//            touched before N/2). The acausal pre-ringing kept in front of the pre-delay (sampling the analog
-//            response up to Nyquist leaves a phase step there, hence a two-sided Nyquist ripple) is faded in
-//            over its first half, [0, P/2): cutting it off abruptly at -P was the dominant error (10x lower
-//            complex error up to 0.45 fs with the fade, measured).
+//            frequency-sampled impulse response smooths the target (spectral convolution with W); one Van Cittert
+//            correction step (design, measure, add the error back, design again) is exactly this window, so it is
+//            applied directly. It keeps the Kaiser's far side lobes (x2) but is much flatter around the centre
+//            (measured, N 16384 at 48 kHz: a +12 dB bell 10 bins wide is off by 0.25 dB with it, 0.58 dB with a plain
+//            Kaiser beta 10; a brickwall low cut keeps a stop band near -105 dB).
+//   Natural: one-sided half-Hann taper over the second half of the kernel (the causal response is never touched
+//            before N/2). The acausal pre-ringing kept in front of the pre-delay is faded in over its first half,
+//            [0, P/2): cutting it off abruptly at -P was the dominant error (10x lower complex error up to 0.45 fs
+//            with the fade, measured).
+//            Nyquist: a real FIR has a real response at fs/2, but an analog target generally does not (a one-pole
+//            low pass is at -88 degrees there). Feeding it as is leaves a phase jump at fs/2 in the periodic
+//            spectrum (H(pi + d) = conj H(pi - d)); its two-sided ringing is cut at -P and shows up as magnitude
+//            ripple over the top few percent of the band (0.66 dB at 0.47..0.49 fs, 4 dB just below fs/2, measured).
+//            So the target keeps its magnitude and its phase is eased, by a raised cosine from kEaseStart (0.46 fs)
+//            to fs/2, to the multiple of pi nearest its phase at Nyquist: target * exp (j w(f) delta). The phase is
+//            then exact below 0.46 fs, at most 90 degrees off at fs/2, and the magnitude holds to fs/2.
+//
+// Design scheduling: commitTarget() copies the bins the target's topology reads into one of two staging buffers
+// (so the caller may keep editing) and returns. The design itself runs in steps at partition boundaries inside
+// process(), at most kDesignBudget of work per boundary (steps: spectrum chunks of 4096 bins, the passes of the
+// N-point inverse FFT one at a time, the window, groups of partition FFTs; each costs a fixed, precomputed weight,
+// so the schedule is deterministic and independent of the host's block size). Once a kernel set is complete it
+// crossfades in. A commit that arrives while a design is running is staged and designed next (the latest staged
+// commit wins), so a continuous stream of commits still updates the sound at the design rate instead of
+// restarting forever. A commit with no audio history (after prepare() or reset(), before the next process()) is
+// designed at once inside commitTarget() and applies without a fade: there is nothing to fade from. reset() also
+// finishes any outstanding design at once. Those two calls can therefore cost a whole design (see the unit test
+// for the measured times); everything on the running audio path is bounded by the per-boundary budget.
 //
 // Channel matrix (stereo): out_L = H_LL in_L + H_LR in_R, out_R = H_RL in_L + H_RR in_R. Fast paths:
 //   diagonal && identicalLR   one kernel (ll) for both channels
@@ -53,19 +70,23 @@
 //                             runs two convolutions on M = (L + R) / 2 and S = (L - R) / 2: same cost as
 //                             diagonal stereo. rr / rl are not read.
 //   neither                   full 2x2 matrix, four kernels
-// Mono (numChannels 1) uses ll only. Linear mode reads the real part of the targets (zero phase, may be
-// negative); natural mode reads them as complex.
+// The flags are promises the caller makes (a true flag means those bins are not read). When a flag is false the
+// engine checks the bins at commit and still takes the cheaper path when it is exact: lr and rl all zero ->
+// diagonal; rr == ll (and rl == lr) bit for bit -> identical / mid-side. Mono (numChannels 1) uses ll only.
+// Linear mode reads the real part of the targets (zero phase, may be negative); natural mode reads them as complex.
 //
-// Crossfade: a committed target is designed at once into a spare kernel set; at the next partition boundary
-// the engine computes one block with the old and the new set and blends them with a raised-cosine fade over
-// that one block (B samples), then continues with the new set. Commits that arrive during a fade wait for it
-// to end (the latest one wins), so any commit rate is click-free. A commit with no audio history (after
-// prepare() or reset(), before the next process()) takes effect at once: there is nothing to fade from.
+// Crossfade: at the partition boundary where a new kernel set is ready, the engine computes one block (head and
+// tail) with the old and the new set and blends them with a raised-cosine fade over that block (B samples), then
+// continues with the new set. Because the FDL holds the input history, the new set applies to the whole history
+// from then on: the fade is the only transition.
 //
-// Threading: process(), commitTarget() and reset() must not run concurrently (call them from the audio thread,
-// or serialise them). After prepare() nothing allocates, locks or throws. Non-finite input samples are read as
-// 0 and |x| is limited to 1e6, non-finite target bins as 0 and |target| to 1e6 (+120 dB), so the state is
-// always finite. Processing is deterministic and independent of how the host chunks the audio.
+// Threading: process(), commitTarget() and reset() must not run concurrently (call them from the audio thread, or
+// serialise them). After prepare() nothing allocates, locks or throws. Non-finite input samples are read as 0,
+// |x| is limited to 1e6 and |x| < 1e-15 (-300 dBFS) is read as 0; design taps below 1e-20 are stored as 0. The
+// floors keep the float FFT / multiply-accumulate path out of subnormal numbers on quiet input without relying on
+// the host's flush-to-zero mode (a decaying tail at 1e-29 rms was 20x slower before them, measured). Non-finite
+// target bins read as 0 and |target| is limited to 1e6 (+120 dB), so the state is always finite. Processing is
+// deterministic and independent of how the host chunks the audio.
 
 #include "Common.h"
 
@@ -73,6 +94,7 @@
 #include <cmath>
 #include <complex>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace vernier::dsp
@@ -96,7 +118,8 @@ namespace firdetail
     but ~20x faster: the half-size complex FFT is an iterative radix-2 decimation in time on split arrays, the
     first two stages fused into one twiddle-free radix-4 pass, later stages fused in pairs (radix-2^2: half the
     passes over memory) and running over contiguous twiddle tables (vectorisable). Real <-> half-size complex
-    packing as in RealFft (z[n] = x[2n] + j x[2n+1]). */
+    packing as in RealFft (z[n] = x[2n] + j x[2n+1]). The inverse can also run pass by pass (inverseStage), so a
+    caller can spread one long transform over several calls. */
 template <typename T>
 class SplitRealFft
 {
@@ -136,6 +159,17 @@ public:
         }
         wr.assign ((size_t) m, (T) 0);
         wi.assign ((size_t) m, (T) 0);
+        tiled = m >= kTiledMin;
+        tr.assign (tiled ? (size_t) m : 0, (T) 0);
+        ti.assign (tiled ? (size_t) m : 0, (T) 0);
+
+        // pass plan of the half-size complex FFT: stages 1-2 as one radix-4 pass, then stage pairs (h, 2h) for
+        // h = 4, 16, 64, .., then one radix-2 stage h = m/2 when log2 m is odd
+        passes.clear();
+        passes.push_back ({ 0, 0 });
+        int h = 4;
+        for (; 4 * h <= m; h <<= 2) passes.push_back ({ 1, h });
+        if (h < m) passes.push_back ({ 2, h });
     }
 
     int size() const noexcept { return n; }
@@ -173,8 +207,74 @@ public:
     /** inRe / inIm: n/2 + 1 bins -> out: n reals scaled by 1/n. The inputs may not alias `out`. */
     void inverse (const T* inRe, const T* inIm, T* out) noexcept
     {
+        const int stages = inverseStages();
+        for (int s = 0; s < stages; ++s)
+            inverseStage (s, inRe, inIm, out);
+    }
+
+    /** Number of passes of inverse(): packing (plus, for n >= 2 kTiledMin, the bit-reversal permutation as a
+        pass of its own), the complex FFT passes, unpacking. Each touches about n/2 complex points. */
+    int inverseStages() const noexcept { return (int) passes.size() + (tiled ? 3 : 2); }
+
+    /** Pass s of inverse(): stage 0 reads the input bins, the last stage writes `out`. Running the stages
+        0 .. inverseStages() - 1 in order is exactly inverse(); in between, the instance may not be used for
+        anything else (the work buffers hold the transform in flight). */
+    void inverseStage (int s, const T* inRe, const T* inIm, T* out) noexcept
+    {
+        if (s <= 0) { packInverse (inRe, inIm); return; }
+        if (tiled && --s == 0) { permuteTiled(); return; }
+        if (s <= (int) passes.size()) runPass (passes[(size_t) (s - 1)], wr.data(), wi.data());
+        else unpackInverse (out);
+    }
+
+private:
+    struct Pass { int kind, h; };   // kind 0: stages 1-2 (radix 4), 1: stages h and 2h fused, 2: stage h = m/2
+
+    /** From this half size on, inverse() packs in natural order and permutes in 8 x 8 tiles: a direct scatter to
+        bit-reversed positions misses the cache on every store once the arrays leave L1 (measured: 207 us of a
+        467 us inverse at n = 65536). */
+    static constexpr int kTiledMin = 2048;
+
+    void packInverse (const T* inRe, const T* inIm) noexcept
+    {
+        if (tiled) packInverseTo<true> (inRe, inIm, tr.data(), ti.data());
+        else       packInverseTo<false> (inRe, inIm, wr.data(), wi.data());
+    }
+
+    /** Bit-reversal permutation tr / ti -> wr / wi by tiles (Carter & Gatlin 1998, "Towards an optimal
+        bit-reversal permutation program"): with i = a 2^(b-3) + c 2^3 + d (a, d < 8), rev(i) = rev3(d) 2^(b-3) +
+        rev(c 2^3) + rev3(a), so for one c the 64 moves read 8 whole cache lines and write 8 whole lines. */
+    void permuteTiled() noexcept
+    {
+        static constexpr int rev3[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };
+        int b = 0;
+        while ((1 << b) < m) ++b;
+        const int sh = b - 3;
+        const T* sr = tr.data();
+        const T* si = ti.data();
         T* re = wr.data();
         T* im = wi.data();
+        for (int c = 0; c < (m >> 6); ++c)
+        {
+            const int mid = bitrev[(size_t) (c << 3)];
+            for (int a = 0; a < 8; ++a)
+            {
+                const int src = (a << sh) | (c << 3);
+                for (int d = 0; d < 8; ++d)
+                {
+                    const int dst = (rev3[d] << sh) | mid | rev3[a];
+                    re[dst] = sr[src + d];
+                    im[dst] = si[src + d];
+                }
+            }
+        }
+    }
+
+    /** Z[k] of the inverse into re / im, at k (Natural, permuted afterwards) or at bitrev[k]. */
+    template <bool Natural>
+    void packInverseTo (const T* inRe, const T* inIm, T* re, T* im) noexcept
+    {
+        auto at = [this] (int k) noexcept { return Natural ? k : bitrev[(size_t) k]; };
         // Z[k] = E + j O with E = (X[k] + conj X[m-k]) / 2 and O = (X[k] - conj X[m-k]) conj(W^k) / 2 (the 1/2 is
         // folded into the final scale). The inverse complex FFT runs as conj (FFT (conj Z)). With a = X[k] +
         // conj X[m-k], p = conj(W^k) (X[k] - conj X[m-k]): Z[k] = a + j p and Z[m-k] = conj a + j conj p.
@@ -191,17 +291,22 @@ public:
             const T dr = xr - yr, di = xi - yi;
             const T wcr = spr[(size_t) k], wci = spi[(size_t) k];
             const T pr = wcr * dr + wci * di, pi = wcr * di - wci * dr;
-            const int rk = bitrev[(size_t) k];
+            const int rk = at (k);
             re[rk] = ar - pi;       // Re (a + j p)
             im[rk] = -(ai + pr);    // -Im (a + j p): conjugated input
             if (c != k)
             {
-                const int rc = bitrev[(size_t) c];
+                const int rc = at (c);
                 re[rc] = ar + pi;   // Re (conj a + j conj p)
                 im[rc] = ai - pr;   // -Im (conj a + j conj p)
             }
         }
-        complexFft (re, im);
+    }
+
+    void unpackInverse (T* out) noexcept
+    {
+        const T* re = wr.data();
+        const T* im = wi.data();
         const T scale = (T) 1 / (T) n;
         for (int i = 0; i < m; ++i)
         {
@@ -210,7 +315,6 @@ public:
         }
     }
 
-private:
     static void butterflies (T* __restrict ar, T* __restrict ai, T* __restrict br, T* __restrict bi,
                              const T* __restrict cr, const T* __restrict ci, int h) noexcept
     {
@@ -251,35 +355,48 @@ private:
             }
     }
 
-    /** Forward complex FFT of size m in place, input in bit-reversed order, output in natural order. */
-    void complexFft (T* re, T* im) noexcept
+    void runPass (const Pass& p, T* re, T* im) noexcept
     {
-        for (int i = 0; i < m; i += 4)   // stages 1 and 2 (twiddles 1 and -j)
+        if (p.kind == 0)
         {
-            const T a0r = re[i] + re[i + 1], a0i = im[i] + im[i + 1];
-            const T a1r = re[i] - re[i + 1], a1i = im[i] - im[i + 1];
-            const T a2r = re[i + 2] + re[i + 3], a2i = im[i + 2] + im[i + 3];
-            const T a3r = re[i + 2] - re[i + 3], a3i = im[i + 2] - im[i + 3];
-            re[i] = a0r + a2r;     im[i] = a0i + a2i;
-            re[i + 2] = a0r - a2r; im[i + 2] = a0i - a2i;
-            re[i + 1] = a1r + a3i; im[i + 1] = a1i - a3r;   // a1 + (-j) a3
-            re[i + 3] = a1r - a3i; im[i + 3] = a1i + a3r;   // a1 - (-j) a3
+            for (int i = 0; i < m; i += 4)   // stages 1 and 2 (twiddles 1 and -j)
+            {
+                const T a0r = re[i] + re[i + 1], a0i = im[i] + im[i + 1];
+                const T a1r = re[i] - re[i + 1], a1i = im[i] - im[i + 1];
+                const T a2r = re[i + 2] + re[i + 3], a2i = im[i + 2] + im[i + 3];
+                const T a3r = re[i + 2] - re[i + 3], a3i = im[i + 2] - im[i + 3];
+                re[i] = a0r + a2r;     im[i] = a0i + a2i;
+                re[i + 2] = a0r - a2r; im[i + 2] = a0i - a2i;
+                re[i + 1] = a1r + a3i; im[i + 1] = a1i - a3r;   // a1 + (-j) a3
+                re[i + 3] = a1r - a3i; im[i + 3] = a1i + a3r;   // a1 - (-j) a3
+            }
         }
-        int h = 4;
-        for (; 4 * h <= m; h <<= 2)
+        else if (p.kind == 1)
         {
+            const int h = p.h;
             const T *c1r = twr.data() + h, *c1i = twi.data() + h, *c2r = twr.data() + 2 * h, *c2i = twi.data() + 2 * h;
             for (int i = 0; i < m; i += 4 * h)
                 butterflies2 (re + i, im + i, re + i + h, im + i + h, re + i + 2 * h, im + i + 2 * h,
                               re + i + 3 * h, im + i + 3 * h, c1r, c1i, c2r, c2i, h);
         }
-        if (h < m)   // one radix-2 stage left (h = m / 2)
-            butterflies (re, im, re + h, im + h, twr.data() + h, twi.data() + h, h);
+        else
+        {
+            butterflies (re, im, re + p.h, im + p.h, twr.data() + p.h, twi.data() + p.h, p.h);
+        }
+    }
+
+    /** Forward complex FFT of size m in place, input in bit-reversed order, output in natural order. */
+    void complexFft (T* re, T* im) noexcept
+    {
+        for (const auto& p : passes)
+            runPass (p, re, im);
     }
 
     int n = 0, m = 0;
+    bool tiled = false;
     std::vector<int> bitrev;
-    std::vector<T> twr, twi, spr, spi, wr, wi;
+    std::vector<T> twr, twi, spr, spi, wr, wi, tr, ti;
+    std::vector<Pass> passes;
 };
 
 /** acc += x * h (complex, split arrays) over n bins, n a multiple of 8. */
@@ -326,6 +443,15 @@ class FirEngine
 public:
     /** Kaiser parameter of the linear-phase window before flattening (see the header comment). */
     static constexpr double kKaiserBeta = 12.0;
+    /** Natural phase: fraction of fs where the phase easing towards a real Nyquist response starts. */
+    static constexpr double kEaseStart = 0.46;
+    /** Input samples with |x| below this (-300 dBFS) are read as 0 (keeps the float path out of subnormals). */
+    static constexpr float kInputFloor = 1.0e-15f;
+    /** Designed taps with |g| below this are stored as 0 (-400 dB; no subnormal kernel taps or products). */
+    static constexpr double kTapFloor = 1.0e-20;
+    /** Design work done per partition boundary, in the cost units of the step weights (about one microsecond
+        each on the reference machine, x86-64 SSE2 at -O2; see prepareDesignProgram). */
+    static constexpr double kDesignBudget = 200.0;
 
     void prepare (double sampleRate, int maxBlockSize, int kernelLength /*power of 2, 1024..65536*/, FirMode mode,
                   int numChannels /*1 or 2*/)
@@ -341,24 +467,19 @@ public:
         while (order < 16 && (1 << order) < kernelLength) ++order;
         nKernel = 1 << order;
 
-        // partition: linear 256 up to N = 4096 (keeps the window loss 2B / N <= 1/8), else 512; natural 256 up to
-        // N = 16384, else 512 (balances the B-tap time-domain head against the N / B partition products)
-        if (firMode == FirMode::linear) blockSize = nKernel <= 4096 ? 256 : 512;
-        else                            blockSize = nKernel <= 16384 ? 256 : 512;
+        blockSize = nKernel <= 16384 ? 256 : 512;   // ~ sqrt (4 N): head cost B vs partition cost 4 N / B per sample
         numBinsBlock = blockSize + 1;
-        kStride = blockSize + 8;                 // multiple of 8 (vector loops); bins > B stay 0
-        useHead = firMode == FirMode::natural;
+        kStride = blockSize + 8;                     // multiple of 8 (vector loops); bins > B stay 0
+        numParts = nKernel / blockSize - 1;          // taps g[B .. N - 1]; the head computes g[0 .. B)
 
         if (firMode == FirMode::linear)
         {
             latency = nKernel / 2;
-            numParts = nKernel / blockSize - 2;      // taps g[B + 1 .. N - B - 1]
         }
         else
         {
             latency = (int) std::lround (64.0 * fs / 48000.0);
             latency = std::max (64, std::min (256, latency));
-            numParts = nKernel / blockSize - 1;      // taps g[B .. N - 1]
         }
 
         const int order2B = (blockSize == 256) ? 9 : 10;
@@ -368,19 +489,24 @@ public:
 
         const size_t S = (size_t) kStride, B = (size_t) blockSize;
         const size_t half = (size_t) nKernel / 2 + 1;
-        const int numKernels = chans == 2 ? 4 : 1;
+        const int maxKernels = chans == 2 ? 4 : 1;
         for (auto& ks : sets)
         {
-            ks.re.assign ((size_t) numKernels * (size_t) numParts * S, 0.0f);
-            ks.im.assign ((size_t) numKernels * (size_t) numParts * S, 0.0f);
-            ks.head.assign (useHead ? (size_t) numKernels * B : 0, 0.0f);
+            ks.re.assign ((size_t) maxKernels * (size_t) numParts * S, 0.0f);
+            ks.im.assign ((size_t) maxKernels * (size_t) numParts * S, 0.0f);
+            ks.head.assign ((size_t) maxKernels * B, 0.0f);
             ks.topo = Topo::mono;
+        }
+        for (auto& st : staged)
+        {
+            for (int v = 0; v < 4; ++v)
+                st.bins[v].assign (v < maxKernels ? half : 0, Cd {});
+            st.topo = Topo::mono;
         }
 
         numDomains = chans == 2 ? 4 : 1;      // L (R, M, S): spectra of M / S are formed from L / R per block
-        numTimeDomains = (chans == 2 && useHead) ? 4 : chans;
         for (int d = 0; d < 4; ++d)
-            inBuf[d].assign (d < numTimeDomains ? 2 * B : 0, 0.0f);
+            inBuf[d].assign (d < numDomains ? 2 * B : 0, 0.0f);
         fdlRe.assign ((size_t) numDomains * (size_t) numParts * S, 0.0f);
         fdlIm.assign ((size_t) numDomains * (size_t) numParts * S, 0.0f);
         for (int c = 0; c < 2; ++c)
@@ -393,7 +519,7 @@ public:
             accIm[c].assign (S, 0.0f);
         }
         ifftBuf.assign (2 * B, 0.0f);
-        partIn.assign (2 * B, 0.0f);
+        partIn.assign (2 * B, 0.0f);   // the upper half stays 0 (zero padding of every partition)
 
         fadeWin.resize (B);
         for (size_t i = 0; i < B; ++i)
@@ -405,8 +531,8 @@ public:
 
         if (firMode == FirMode::linear)
         {
-            // symmetric Kaiser over m = -Hw..Hw around L, Hw = L - B - 1; stored for m = 0..Hw
-            const int hw = latency - blockSize - 1;
+            // symmetric window over m = -Hw..Hw around L, Hw = L - 1 (span [1, N - 1]); stored for m = 0..Hw
+            const int hw = latency - 1;
             window.assign ((size_t) hw + 1, 0.0);
             const double i0b = firdetail::besselI0 (kKaiserBeta);
             for (int mm = 0; mm <= hw; ++mm)
@@ -417,6 +543,8 @@ public:
             }
             fadeIn.clear();
             rotRe.clear(); rotIm.clear();
+            easeW.clear();
+            easeFrom = (int) half;
         }
         else
         {
@@ -441,7 +569,18 @@ public:
                 rotRe[k] = std::cos (a);
                 rotIm[k] = std::sin (a);
             }
+            // Nyquist phase easing: raised cosine 0 -> 1 from kEaseStart * fs to fs / 2 (bins easeFrom .. N/2)
+            easeFrom = (int) std::ceil (kEaseStart * (double) nKernel);
+            easeW.resize (half - (size_t) easeFrom);
+            for (size_t i = 0; i < easeW.size(); ++i)
+            {
+                const double rel = (double) ((size_t) easeFrom + i) / (double) nKernel;   // f / fs
+                const double x = (rel - kEaseStart) / (0.5 - kEaseStart);
+                easeW[i] = 0.5 - 0.5 * std::cos (kPi * std::max (0.0, std::min (1.0, x)));
+            }
         }
+
+        prepareDesignProgram();
 
         // the target starts as identity
         target.ll.assign (half, std::complex<double> (1.0, 0.0));
@@ -452,8 +591,11 @@ public:
         target.identicalLR = true;
 
         prepared = true;
-        cur = 0; next = -1; pend = -1; fading = false;
-        designSet (sets[0]);
+        cur = 0; next = -1; ready = -1; queued = -1;
+        job = Job {};
+        fading = false;
+        fresh = true;
+        commitTarget();   // no history: designs the identity at once
         reset();
     }
 
@@ -463,26 +605,56 @@ public:
     int kernelLength() const noexcept { return nKernel; }
     int partitionSize() const noexcept { return blockSize; }
     int numPartitions() const noexcept { return numParts; }
-    /** Taps computed directly in the time domain (natural mode: the partition size; linear: 0). */
-    int headLength() const noexcept { return useHead ? blockSize : 0; }
+    /** Taps computed directly in the time domain (the partition size, both modes). */
+    int headLength() const noexcept { return blockSize; }
     FirMode mode() const noexcept { return firMode; }
-    /** True while a committed target has not yet fully replaced the previous one. */
-    bool isTransitioning() const noexcept { return fading || pend >= 0; }
+    /** Kernels the active set runs (1: one shared, 2: diagonal or mid/side, 4: full matrix). */
+    int numActiveKernels() const noexcept { return prepared ? kernelCount (sets[cur].topo) : 0; }
+    /** True while committed design work is outstanding (a design running or staged). */
+    bool isDesigning() const noexcept { return job.active || queued >= 0; }
+    /** True while a committed target has not yet fully replaced the previous one (designing, waiting or fading). */
+    bool isTransitioning() const noexcept { return fading || ready >= 0 || isDesigning(); }
+    /** Partition boundaries one full design of a kernel set of `kernels` kernels takes at kDesignBudget. */
+    int designBoundaries (int kernels) const noexcept
+    {
+        int boundaries = 0, step = 0, k = 0;
+        while (k < kernels)
+        {
+            ++boundaries;
+            double used = 0.0;
+            while (k < kernels)
+            {
+                const double w = stepCost[(size_t) step];
+                if (used > 0.0 && used + w > kDesignBudget) break;
+                used += w;
+                if (++step == kernelSteps) { step = 0; ++k; }
+            }
+        }
+        return boundaries;
+    }
 
     FirTarget& editTarget() noexcept { return target; }
 
-    /** Designs new kernels from the target (RT-safe, no allocation) and crossfades to them over the next
-        partition-aligned block. */
+    /** Stages the target (a copy of the bins its topology reads; RT-safe, no allocation). The design then runs in
+        bounded steps at the next partition boundaries and crossfades in when complete. With no audio history
+        (after prepare() or reset(), before the next process()) the design runs here at once and applies without
+        a fade. */
     void commitTarget() noexcept
     {
         if (! prepared) return;
-        int slot = pend;
-        if (slot < 0)
-            for (int s = 0; s < 3; ++s)
-                if (s != cur && ! (fading && s == next)) { slot = s; break; }
-        designSet (sets[slot]);
-        if (fresh) cur = slot;    // no audio history yet: nothing to fade from
-        else pend = slot;
+        if (fresh)
+        {
+            job.active = false;   // anything older is superseded
+            ready = -1;
+            stageTarget (0);
+            queued = 0;
+            runDesign (kUnlimited);
+            if (ready >= 0) { cur = ready; ready = -1; }
+            return;
+        }
+        const int s = job.active ? 1 - job.stage : 0;
+        stageTarget (s);
+        queued = s;
     }
 
     void process (float* const* channels, int numChannels, int numSamples) noexcept
@@ -508,14 +680,15 @@ public:
         }
     }
 
-    /** Clears the audio history. A pending or running crossfade completes at once. */
+    /** Clears the audio history. Everything committed so far takes effect at once: a running crossfade or a set
+        waiting for one completes, an outstanding design is finished here (this call can cost a whole design). */
     void reset() noexcept
     {
         if (! prepared) return;
-        if (pend >= 0) cur = pend;
-        else if (fading) cur = next;
-        pend = next = -1;
-        fading = false;
+        if (fading) { cur = next; next = -1; fading = false; }
+        if (queued >= 0) job.active = false;   // the staged commit supersedes a design in progress
+        runDesign (kUnlimited);
+        if (ready >= 0) { cur = ready; ready = -1; }
         for (auto& b : inBuf) std::fill (b.begin(), b.end(), 0.0f);
         std::fill (fdlRe.begin(), fdlRe.end(), 0.0f);
         std::fill (fdlIm.begin(), fdlIm.end(), 0.0f);
@@ -532,46 +705,218 @@ private:
     {
         Topo topo = Topo::mono;
         std::vector<float> re, im;   // [kernel][partition][kStride]
-        std::vector<float> head;     // [kernel][B], taps reversed (natural mode)
+        std::vector<float> head;     // [kernel][B], taps g[0..B) reversed
     };
 
     using Cd = std::complex<double>;
 
-    //==============================================================================================================
-    // design
-
-    Topo topologyFor (const FirTarget& t) const noexcept
+    /** A committed target: the bins its topology reads (mono / identical: ll; diagonal: ll, rr; mid/side: ll, lr;
+        full: ll, lr, rl, rr, in that order). */
+    struct Staged
     {
-        if (chans == 1) return Topo::mono;
-        if (t.diagonal) return t.identicalLR ? Topo::diagIdentical : Topo::diagonal;
-        return t.identicalLR ? Topo::midSide : Topo::full;
+        Topo topo = Topo::mono;
+        std::vector<Cd> bins[4];
+    };
+
+    /** Kernel `k` of a set: bins[a] + sign * bins[b] of its staged target (b < 0: none). */
+    struct KernelSrc { int a, b; double sign; };
+
+    /** A design in progress: staged target -> kernel set `slot`, at kernel `kernel`, step `step` of its program. */
+    struct Job
+    {
+        bool active = false;
+        int stage = 0, slot = 0, kernel = 0, step = 0;
+        double ease = 0.0;   // natural: phase correction at Nyquist (radians) of the current kernel
+    };
+
+    static constexpr double kUnlimited = std::numeric_limits<double>::infinity();
+
+    //==============================================================================================================
+    // design: topology and staging
+
+    static int kernelCount (Topo t) noexcept
+    {
+        switch (t)
+        {
+            case Topo::mono: case Topo::diagIdentical: return 1;
+            case Topo::diagonal: case Topo::midSide: return 2;
+            case Topo::full: return 4;
+        }
+        return 1;
     }
 
-    void designSet (KernelSet& ks) noexcept
+    static KernelSrc kernelSource (Topo t, int k) noexcept
     {
-        ks.topo = topologyFor (target);
-        switch (ks.topo)
+        switch (t)
+        {
+            case Topo::mono: case Topo::diagIdentical: return { 0, -1, 0.0 };
+            case Topo::diagonal: case Topo::full: return { k, -1, 0.0 };
+            case Topo::midSide: return { 0, 1, k == 0 ? 1.0 : -1.0 };   // mid: H_LL + H_LR, side: H_LL - H_LR
+        }
+        return { 0, -1, 0.0 };
+    }
+
+    /** Bin k of v, missing bins (short vector) read as 0. */
+    static Cd binAt (const std::vector<Cd>& v, size_t k) noexcept { return k < v.size() ? v[k] : Cd {}; }
+
+    /** Bit-exact zero over the bins the mode reads (linear: real parts). */
+    bool allZero (const std::vector<Cd>& v) const noexcept
+    {
+        const size_t nb = (size_t) numBins(), n = std::min (nb, v.size());
+        const bool lin = firMode == FirMode::linear;
+        for (size_t k = 0; k < n; ++k)
+            if (! same (v[k].real(), 0.0) || (! lin && ! same (v[k].imag(), 0.0))) return false;
+        return true;
+    }
+
+    /** Bit-exact equality over the bins the mode reads (linear: real parts). NaN never compares equal. */
+    bool sameBins (const std::vector<Cd>& a, const std::vector<Cd>& b) const noexcept
+    {
+        const size_t nb = (size_t) numBins();
+        const bool lin = firMode == FirMode::linear;
+        for (size_t k = 0; k < nb; ++k)
+        {
+            const Cd x = binAt (a, k), y = binAt (b, k);
+            if (! same (x.real(), y.real()) || (! lin && ! same (x.imag(), y.imag()))) return false;
+        }
+        return true;
+    }
+
+    /** The cheapest topology that reproduces the target exactly (the flags first, then the bins). */
+    Topo topologyOf (const FirTarget& t) const noexcept
+    {
+        if (chans == 1) return Topo::mono;
+        bool diag = t.diagonal, ident = t.identicalLR;
+        if (! diag && allZero (t.lr) && (ident || allZero (t.rl))) diag = true;
+        if (diag)
+        {
+            if (! ident && sameBins (t.rr, t.ll)) ident = true;
+            return ident ? Topo::diagIdentical : Topo::diagonal;
+        }
+        if (! ident && sameBins (t.rr, t.ll) && sameBins (t.rl, t.lr)) ident = true;
+        return ident ? Topo::midSide : Topo::full;
+    }
+
+    void stageTarget (int s) noexcept
+    {
+        Staged& st = staged[s];
+        st.topo = topologyOf (target);
+        auto copy = [] (const std::vector<Cd>& src, std::vector<Cd>& dst) noexcept {
+            const size_t n = std::min (src.size(), dst.size());
+            std::copy_n (src.begin(), n, dst.begin());
+            std::fill (dst.begin() + (std::ptrdiff_t) n, dst.end(), Cd {});
+        };
+        switch (st.topo)
         {
             case Topo::mono:
-            case Topo::diagIdentical:
-                designKernel (ks, 0, target.ll, nullptr, 0.0);
-                break;
-            case Topo::diagonal:
-                designKernel (ks, 0, target.ll, nullptr, 0.0);
-                designKernel (ks, 1, target.rr, nullptr, 0.0);
-                break;
-            case Topo::midSide:
-                designKernel (ks, 0, target.ll, &target.lr, 1.0);    // mid:  H_LL + H_LR
-                designKernel (ks, 1, target.ll, &target.lr, -1.0);   // side: H_LL - H_LR
-                break;
+            case Topo::diagIdentical: copy (target.ll, st.bins[0]); break;
+            case Topo::diagonal:      copy (target.ll, st.bins[0]); copy (target.rr, st.bins[1]); break;
+            case Topo::midSide:       copy (target.ll, st.bins[0]); copy (target.lr, st.bins[1]); break;
             case Topo::full:
-                designKernel (ks, 0, target.ll, nullptr, 0.0);
-                designKernel (ks, 1, target.lr, nullptr, 0.0);
-                designKernel (ks, 2, target.rl, nullptr, 0.0);
-                designKernel (ks, 3, target.rr, nullptr, 0.0);
+                copy (target.ll, st.bins[0]); copy (target.lr, st.bins[1]);
+                copy (target.rl, st.bins[2]); copy (target.rr, st.bins[3]);
                 break;
         }
     }
+
+    //==============================================================================================================
+    // design: the step program of one kernel and its scheduling
+
+    /** One kernel = nSpec spectrum chunks, nFft inverse-FFT passes, the window, nPart groups of partition FFTs.
+        Each step's weight (cost units ~ microseconds on the reference machine) comes from per-element costs
+        measured there (x86-64, SSE2, g++ -O2; see the unit test's "design steps" lines): they only have to be
+        proportional to the real cost, the budget per boundary is what bounds it. */
+    void prepareDesignProgram()
+    {
+        const int half = nKernel / 2 + 1;
+        nSpec = (half + kSpecChunk - 1) / kSpecChunk;
+        nFft = designFft.inverseStages();
+        partChunk = 8192 / blockSize;
+        nPart = (numParts + partChunk - 1) / partChunk;
+        kernelSteps = nSpec + nFft + 1 + nPart;
+        stepCost.assign ((size_t) kernelSteps, 0.0);
+
+        const bool nat = firMode == FirMode::natural;
+        const double m = (double) nKernel / 2.0;
+        for (int s = 0; s < nSpec; ++s)
+        {
+            const int k0 = s * kSpecChunk, k1 = std::min (half, k0 + kSpecChunk);
+            const int eased = nat ? std::max (0, k1 - std::max (k0, easeFrom)) : 0;
+            stepCost[(size_t) s] = kCostStep + (double) (k1 - k0) * (nat ? kCostSpecNatural : kCostSpecLinear)
+                                   + (double) eased * kCostEase;
+        }
+        for (int s = 0; s < nFft; ++s)
+            stepCost[(size_t) (nSpec + s)] = kCostStep + m * kCostFftPoint;
+        stepCost[(size_t) (nSpec + nFft)] = kCostStep + (double) nKernel * (nat ? kCostWindowNatural : kCostWindowLinear);
+        for (int s = 0; s < nPart; ++s)
+        {
+            const int count = std::min (partChunk, numParts - s * partChunk);
+            stepCost[(size_t) (nSpec + nFft + 1 + s)] = kCostStep + (double) count * (double) (2 * blockSize) * kCostPartPoint;
+        }
+    }
+
+    /** Runs design steps until `budget` is used (at least one step when there is work). */
+    void runDesign (double budget) noexcept
+    {
+        double used = 0.0;
+        for (;;)
+        {
+            if (! job.active && (queued < 0 || ! startJob())) return;
+            const double w = stepCost[(size_t) job.step];
+            if (used > 0.0 && used + w > budget) return;
+            used += w;
+            runStep();
+        }
+    }
+
+    bool startJob() noexcept
+    {
+        int slot = -1;
+        for (int s = 0; s < 3; ++s)
+            if (s != cur && s != next && s != ready) { slot = s; break; }
+        if (slot < 0) return false;   // cannot happen (runDesign never runs during a fade); keep the commit staged
+        job.active = true;
+        job.stage = queued;
+        job.slot = slot;
+        job.kernel = 0;
+        job.step = 0;
+        job.ease = 0.0;
+        queued = -1;
+        sets[slot].topo = staged[job.stage].topo;
+        return true;
+    }
+
+    void runStep() noexcept
+    {
+        const Staged& st = staged[job.stage];
+        KernelSet& ks = sets[job.slot];
+        const KernelSrc src = kernelSource (st.topo, job.kernel);
+        int s = job.step;
+        if (s < nSpec)
+        {
+            if (s == 0) job.ease = nyquistEase (st, src);
+            fillSpectrum (st, src, s * kSpecChunk, job.ease);
+        }
+        else if ((s -= nSpec) < nFft)
+            designFft.inverseStage (s, specRe.data(), specIm.data(), designIr.data());
+        else if ((s -= nFft) == 0)
+            windowKernel (ks, job.kernel);
+        else
+            transformPartitions (ks, job.kernel, (s - 1) * partChunk);
+
+        if (++job.step == kernelSteps)
+        {
+            job.step = 0;
+            if (++job.kernel == kernelCount (st.topo))
+            {
+                ready = job.slot;   // a set still waiting for its fade is superseded (its slot is free again)
+                job.active = false;
+            }
+        }
+    }
+
+    //==============================================================================================================
+    // design: the steps
 
     /** Non-finite -> 0, |t| limited to 1e6. One compare in the common case (runs N/2 times per kernel). */
     static Cd cleanBin (Cd t) noexcept
@@ -584,46 +929,74 @@ private:
         return t * (1.0e6 / (mx * std::sqrt (re * re + im * im)));
     }
 
-    /** One kernel from a + bSign * b (b may be null; bins missing from a short vector read as 0). */
-    void designKernel (KernelSet& ks, int kernel, const std::vector<Cd>& a, const std::vector<Cd>* b, double bSign) noexcept
+    static double cleanReal (double v) noexcept
     {
-        const int half = nKernel / 2;
-        const size_t na = a.size(), nb = b != nullptr ? b->size() : 0;
+        if (std::abs (v) <= 1.0e6) return v;   // false for NaN
+        if (! std::isfinite (v)) return 0.0;
+        return v > 0.0 ? 1.0e6 : -1.0e6;
+    }
 
-        // 1. target spectrum with the latency's phase ramp
-        auto bin = [&] (int k) noexcept {
-            Cd t = (size_t) k < na ? a[(size_t) k] : Cd {};
-            if ((size_t) k < nb) t += bSign * (*b)[(size_t) k];
-            return cleanBin (t);
-        };
+    /** Natural mode: the phase correction delta that makes the kernel's Nyquist bin real, delta = (multiple of pi
+        nearest arg H(fs/2)) - arg H(fs/2), |delta| <= pi/2 (see the header comment). */
+    double nyquistEase (const Staged& st, const KernelSrc& src) const noexcept
+    {
+        if (firMode == FirMode::linear) return 0.0;
+        const size_t h = (size_t) nKernel / 2;
+        Cd t = st.bins[src.a][h];
+        if (src.b >= 0) t += src.sign * st.bins[src.b][h];
+        t = cleanBin (t);
+        const double phi = std::arg (t);   // 0 for a zero bin
+        return std::round (phi / kPi) * kPi - phi;
+    }
+
+    /** Spectrum bins k0 .. k0 + chunk of the current kernel, with the latency's phase ramp (and, natural, the
+        Nyquist easing). */
+    void fillSpectrum (const Staged& st, const KernelSrc& src, int k0, double ease) noexcept
+    {
+        const int k1 = std::min (nKernel / 2 + 1, k0 + kSpecChunk);
+        const Cd* a = st.bins[src.a].data();
+        const Cd* b = src.b >= 0 ? st.bins[src.b].data() : nullptr;
         if (firMode == FirMode::linear)
         {
-            for (int k = 0; k <= half; ++k)   // zero phase (real part) * exp(-j pi k): centre at N/2
+            for (int k = k0; k < k1; ++k)   // zero phase (real part) * exp(-j pi k): centre at N/2
             {
-                const double v = bin (k).real();
+                double v = a[k].real();
+                if (b != nullptr) v += src.sign * b[k].real();
+                v = cleanReal (v);
                 specRe[(size_t) k] = (k & 1) ? -v : v;
+                specIm[(size_t) k] = 0.0;
             }
-            std::fill (specIm.begin(), specIm.end(), 0.0);
+            return;
         }
-        else
+        for (int k = k0; k < k1; ++k)
         {
-            for (int k = 0; k <= half; ++k)
+            Cd t = a[k];
+            if (b != nullptr) t += src.sign * b[k];
+            t = cleanBin (t);
+            double cr = rotRe[(size_t) k], ci = rotIm[(size_t) k];
+            if (k >= easeFrom)
             {
-                const Cd t = bin (k);
-                const double cr = rotRe[(size_t) k], ci = rotIm[(size_t) k];
-                specRe[(size_t) k] = t.real() * cr - t.imag() * ci;
-                specIm[(size_t) k] = t.real() * ci + t.imag() * cr;
+                const double e = easeW[(size_t) (k - easeFrom)] * ease;   // rotate the ramp by exp(j e)
+                const double c = std::cos (e), s = std::sin (e);
+                const double r = cr * c - ci * s;
+                ci = cr * s + ci * c;
+                cr = r;
             }
+            specRe[(size_t) k] = t.real() * cr - t.imag() * ci;
+            specIm[(size_t) k] = t.real() * ci + t.imag() * cr;
         }
-        designFft.inverse (specRe.data(), specIm.data(), designIr.data());
-        double* g = designIr.data();
+    }
 
-        // 2. window
+    static float toFloat (double v) noexcept { return std::abs (v) < kTapFloor ? 0.0f : (float) v; }
+
+    /** Window of the inverse-transformed kernel (designIr), then the head taps g[0..B) (reversed for the dot). */
+    void windowKernel (KernelSet& ks, int kernel) noexcept
+    {
+        double* g = designIr.data();
         if (firMode == FirMode::linear)
         {
-            const int L = latency, hw = (int) window.size() - 1;
-            std::fill (g, g + (L - hw), 0.0);
-            std::fill (g + L + hw + 1, g + nKernel, 0.0);
+            const int L = latency, hw = (int) window.size() - 1;   // hw = L - 1: span [1, N - 1]
+            g[0] = 0.0;
             g[L] *= window[0];
             for (int mm = 1; mm <= hw; ++mm)
             {
@@ -638,19 +1011,22 @@ private:
                 g[i] *= window[(size_t) (i - taperStart)];
             for (size_t i = 0; i < fadeIn.size(); ++i)
                 g[i] *= fadeIn[i];
-            float* head = ks.head.data() + (size_t) kernel * (size_t) blockSize;
-            for (int j = 0; j < blockSize; ++j)
-                head[j] = (float) g[blockSize - 1 - j];
         }
+        float* head = ks.head.data() + (size_t) kernel * (size_t) blockSize;
+        for (int j = 0; j < blockSize; ++j)
+            head[j] = toFloat (g[blockSize - 1 - j]);
+    }
 
-        // 3. tail partitions: h[p B + j] = g[B + p B + j], each zero-padded to 2B and transformed
-        const int B = blockSize;
-        std::fill (partIn.begin() + B, partIn.end(), 0.0f);
-        for (int p = 0; p < numParts; ++p)
+    /** Partitions p0 .. p0 + partChunk: h[p B + j] = g[B + p B + j], each zero-padded to 2B and transformed. */
+    void transformPartitions (KernelSet& ks, int kernel, int p0) noexcept
+    {
+        const int B = blockSize, p1 = std::min (numParts, p0 + partChunk);
+        const double* g = designIr.data();
+        for (int p = p0; p < p1; ++p)
         {
-            const double* src = g + B + p * B;   // B + numParts * B <= N
+            const double* src = g + B + p * B;   // B + numParts * B == N
             for (int j = 0; j < B; ++j)
-                partIn[(size_t) j] = (float) src[j];
+                partIn[(size_t) j] = toFloat (src[j]);
             const size_t off = ((size_t) kernel * (size_t) numParts + (size_t) p) * (size_t) kStride;
             designBlockFft.forward (partIn.data(), ks.re.data() + off, ks.im.data() + off);
         }
@@ -661,8 +1037,7 @@ private:
 
     static float cleanSample (float x) noexcept
     {
-        if (! std::isfinite (x)) return 0.0f;
-        if (std::abs (x) < 1.0e-30f) return 0.0f;
+        if (! std::isfinite (x) || std::abs (x) < kInputFloor) return 0.0f;   // below -300 dBFS: 0
         return std::max (-1.0e6f, std::min (1.0e6f, x));
     }
 
@@ -675,7 +1050,6 @@ private:
         float* r = inBuf[1].data() + blockSize + pos;
         for (int i = 0; i < len; ++i)
             r[i] = ch1 != nullptr ? cleanSample (ch1[offset + i]) : 0.0f;
-        if (numTimeDomains < 4) return;
         float* mid = inBuf[2].data() + blockSize + pos;
         float* side = inBuf[3].data() + blockSize + pos;
         for (int i = 0; i < len; ++i)
@@ -689,12 +1063,6 @@ private:
     {
         const float* o0 = outBuf[0].data() + pos;
         const float* o1 = outBuf[1].data() + pos;
-        if (! useHead)
-        {
-            if (ch0 != nullptr) std::memcpy (ch0 + offset, o0, sizeof (float) * (size_t) len);
-            if (ch1 != nullptr) std::memcpy (ch1 + offset, o1, sizeof (float) * (size_t) len);
-            return;
-        }
         float* h0 = headCur[0].data();
         float* h1 = headCur[1].data();
         computeHead (sets[cur], len, h0, h1);
@@ -761,7 +1129,8 @@ private:
     void blockBoundary() noexcept
     {
         if (fading) { cur = next; next = -1; fading = false; }          // the fade block has been emitted
-        if (pend >= 0) { next = pend; pend = -1; fading = true; }      // the next block crossfades
+        runDesign (kDesignBudget);                                     // bounded design work (no fade running)
+        if (ready >= 0) { next = ready; ready = -1; fading = true; }   // the next block crossfades
 
         // new input block -> FDL (L, R by FFT; M, S as their linear combinations)
         fdlPos = fdlPos + 1 == numParts ? 0 : fdlPos + 1;
@@ -779,7 +1148,7 @@ private:
                 sr[k] = 0.5f * (lr[k] - rr[k]); si[k] = 0.5f * (li[k] - ri[k]);
             }
         }
-        for (int d = 0; d < numTimeDomains; ++d)
+        for (int d = 0; d < numDomains; ++d)
             std::memcpy (inBuf[d].data(), inBuf[d].data() + blockSize, sizeof (float) * (size_t) blockSize);
 
         // next output block (tail taps)
@@ -852,21 +1221,33 @@ private:
     }
 
     //==============================================================================================================
+    // step costs (cost units per element, measured on the reference machine; see prepareDesignProgram)
+    static constexpr int kSpecChunk = 4096;
+    static constexpr double kCostStep = 0.3;                                         // per step
+    static constexpr double kCostSpecLinear = 0.0017, kCostSpecNatural = 0.0025, kCostEase = 0.005;   // per bin
+    static constexpr double kCostFftPoint = 0.0009;                                  // per complex point and pass
+    static constexpr double kCostWindowLinear = 0.0005, kCostWindowNatural = 0.00035; // per tap
+    static constexpr double kCostPartPoint = 0.0025;                                  // per point of a 2B FFT
+
     double fs = 48000.0;
     int chans = 1, nKernel = 0, blockSize = 256, numBinsBlock = 257, kStride = 264, numParts = 0;
-    int latency = 0, taperStart = 0, numDomains = 1, numTimeDomains = 1;
+    int latency = 0, taperStart = 0, numDomains = 1, easeFrom = 0;
     FirMode firMode = FirMode::linear;
-    bool useHead = false, prepared = false;
+    bool prepared = false;
 
     FirTarget target;
+    Staged staged[2];
     firdetail::SplitRealFft<float> blockFft, designBlockFft;
     firdetail::SplitRealFft<double> designFft;
-    std::vector<double> specRe, specIm, designIr, window, fadeIn, rotRe, rotIm;
+    std::vector<double> specRe, specIm, designIr, window, fadeIn, rotRe, rotIm, easeW, stepCost;
     std::vector<float> partIn, fadeWin, ifftBuf;
+    int nSpec = 0, nFft = 0, nPart = 0, partChunk = 16, kernelSteps = 0;
 
     KernelSet sets[3];
-    int cur = 0, next = -1, pend = -1;        // kernel sets: active, fading in, designed and waiting
-    bool fading = false, fresh = true;        // fresh: no audio since prepare / reset
+    int cur = 0, next = -1, ready = -1;   // kernel sets: active, fading in, designed and waiting for its fade
+    int queued = -1;                      // staged commit waiting for the design job (staging buffer index)
+    Job job;
+    bool fading = false, fresh = true;    // fresh: no audio since prepare / reset
 
     std::vector<float> inBuf[4];            // [L, R, M, S][2B]: previous block | current block
     std::vector<float> fdlRe, fdlIm;        // [domain][partition slot][kStride]

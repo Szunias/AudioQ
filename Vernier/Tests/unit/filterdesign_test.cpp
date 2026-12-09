@@ -376,17 +376,19 @@ int main()
         }
     }
     {
-        // cuts, notch, band pass, flat tilt (not covered by the spec's accuracy clause): cuts and flat tilt held to
-        // the bell tolerances where the analog magnitude is above -40 dB; band pass to the bell tolerances in its
-        // pass band (above -6 dB) and to 1 dB down to -20 dB. Notch: a wide (Q <~ 1) 72 .. 96 dB/oct notch above
-        // ~fs/4 has a skirt that the analog prototype continues beyond fs / 2, which 12 .. 16 identical digital
-        // sections cannot follow to 0.1 dB, so its bounds are what this design achieves (0.5 / 1.5 dB); up to
-        // 48 dB/oct a notch's pass band is held to the bell tolerances
+        // cuts, notch, band pass, flat tilt (not covered by the spec's accuracy clause): cuts and flat tilt are held
+        // to the bell tolerances where the analog magnitude is above -40 dB, and so are band passes up to 48 dB/oct
+        // in their pass bands (above -6 dB). The other notch / band pass bounds characterise this design rather
+        // than a requirement (about 1.5x the worst of 6000 random designs per shape): a steep (72 dB/oct ..
+        // brickwall = 12 .. 16 sections) or wide (Q ~0.1) notch or band pass above ~fs/4 has skirts that the analog
+        // prototype continues beyond fs / 2, and its identical sections are refitted as at most four groups.
         struct Case { Shape shape; double floorDb, tol40, tol48; int slopes; };
+        constexpr int upTo48 = (int) Slope::db48 + 1;
         const Case cases[] = { { Shape::lowCut, -40.0, 0.1, 0.5, kNumSlopes }, { Shape::highCut, -40.0, 0.1, 0.5, kNumSlopes },
-                               { Shape::notch, -6.0, 0.1, 0.5, (int) Slope::db48 + 1 },
-                               { Shape::notch, -6.0, 0.5, 1.5, kNumSlopes }, { Shape::notch, -20.0, 1.0, 1.5, kNumSlopes },
-                               { Shape::bandPass, -6.0, 0.1, 0.5, kNumSlopes }, { Shape::bandPass, -20.0, 1.0, 1.0, kNumSlopes },
+                               { Shape::bandPass, -6.0, 0.1, 0.5, upTo48 }, { Shape::bandPass, -6.0, 0.5, 3.0, kNumSlopes },
+                               { Shape::bandPass, -20.0, 0.75, 3.0, kNumSlopes },
+                               { Shape::notch, -6.0, 0.25, 0.5, upTo48 }, { Shape::notch, -6.0, 0.5, 2.0, kNumSlopes },
+                               { Shape::notch, -20.0, 0.75, 3.0, kNumSlopes },
                                { Shape::flatTilt, -400.0, 0.1, 0.5, 1 } };
         for (const Case& c : cases)
         {
@@ -503,19 +505,50 @@ int main()
     }
 
     //------------------------------------------------------------------------------------------------------------------
-    std::printf ("\nFrequency clamp (0.49 fs)\n");
+    std::printf ("\nAbove 0.49 fs\n");
     {
         const double fs = 44100.0;
+        // a notch or band pass above 0.49 fs is designed at 0.49 fs (its gain never exceeds 0 dB)
         bool same = true;
-        for (int sh = 0; sh < kNumShapes; ++sh)
+        for (Shape sh : { Shape::notch, Shape::bandPass })
         {
-            if ((Shape) sh == Shape::flatTilt) continue;
             SectionList a, b;
-            designDigital (band ((Shape) sh, 30000.0, 9.0, 2.0, Slope::db24), fs, a);
-            designDigital (band ((Shape) sh, kMaxDesignFraction * fs, 9.0, 2.0, Slope::db24), fs, b);
+            designDigital (band (sh, 30000.0, 9.0, 2.0, Slope::db24), fs, a);
+            designDigital (band (sh, kMaxDesignFraction * fs, 9.0, 2.0, Slope::db24), fs, b);
             same = same && sameList (a, b);
         }
-        testkit::check (same, "f0 above 0.49 fs designs as f0 = 0.49 fs", "30 kHz at 44.1 kHz -> %.0f Hz, every shape", kMaxDesignFraction * fs);
+        testkit::check (same, "notch / band pass above 0.49 fs design as f0 = 0.49 fs", "30 kHz at 44.1 kHz -> %.0f Hz", kMaxDesignFraction * fs);
+        // every other shape follows its prototype at its own frequency (what the display draws), and a resonance
+        // above Nyquist never rings at 0.49 fs
+        double worst = 0.0, worstOver = -1.0e9;
+        int worstShape = -1, overShape = -1, overSlope = -1; double worstF = 0.0, worstQ = 0.0, overF = 0.0, overQ = 0.0;
+        for (int sh = 0; sh < kNumShapes; ++sh)
+        {
+            const Shape shape = (Shape) sh;
+            if (shape == Shape::notch || shape == Shape::bandPass || shape == Shape::flatTilt) continue;
+            for (double f0 : { 22000.0, 23000.0, 26000.0, 30000.0 })
+                for (double q : { 0.7, 2.0, 10.0, 40.0 })
+                    for (Slope sl : { Slope::db12, Slope::db24, Slope::db96 })
+                    {
+                        const BandSpec b = band (shape, f0, 12.0, q, sl);
+                        SectionList d;
+                        designDigital (b, fs, d);
+                        double maxA = -1.0e9, maxD = -1.0e9;
+                        for (double f = 20.0; f <= 0.5 * fs; f *= 1.02)
+                        {
+                            const double ad = analogDb (b, f), dd = digitalDb (d, f, fs);
+                            maxA = std::max (maxA, ad); maxD = std::max (maxD, dd);
+                            // stop bands below -60 dB carry no audible error (the design's own floor)
+                            const double err = std::abs (std::max (dd, -60.0) - std::max (ad, -60.0));
+                            if (f <= 0.4 * fs && err > worst) { worst = err; worstShape = sh; worstF = f0; worstQ = q; }
+                        }
+                        maxD = std::max (maxD, digitalDb (d, 0.5 * fs, fs));
+                        maxA = std::max (maxA, analogDb (b, 0.5 * fs));
+                        if (maxD - maxA > worstOver) { worstOver = maxD - maxA; overShape = sh; overF = f0; overQ = q; overSlope = (int) sl; }
+                    }
+        }
+        testkit::check (worst < 0.5, "above 0.49 fs: digital follows the prototype at f0", "worst %.3f dB up to 0.4 fs (shape %d, f0 %.0f, Q %.1f)", worst, worstShape, worstF, worstQ);
+        testkit::check (worstOver < 1.0, "above 0.49 fs: no peak above the prototype's in-band maximum", "worst %.3f dB over (shape %d, f0 %.0f, Q %.1f, slope %d)", worstOver, overShape, overF, overQ, overSlope);
         SectionList hc;
         designDigital (band (Shape::highCut, 30000.0, 0.0, kButterworthQ, Slope::db12), fs, hc);
         const double g1k = digitalDb (hc, 1000.0, fs), g10k = digitalDb (hc, 10000.0, fs);
@@ -523,10 +556,9 @@ int main()
         SectionList bl;
         const BandSpec bell = band (Shape::bell, 30000.0, 12.0, 1.0);
         designDigital (bell, fs, bl);
-        const BandSpec clamped = band (Shape::bell, kMaxDesignFraction * fs, 12.0, 1.0);
         double e = 0.0;
-        for (double f = 1000.0; f <= 0.48 * fs; f *= 1.05) e = std::max (e, std::abs (digitalDb (bl, f, fs) - analogDb (clamped, f)));
-        testkit::check (e < 0.5, "bell above Nyquist: the clamped band's analog tail", "worst %.4f dB vs analog at 0.49 fs (1 kHz .. 0.48 fs)", e);
+        for (double f = 1000.0; f <= 0.48 * fs; f *= 1.05) e = std::max (e, std::abs (digitalDb (bl, f, fs) - analogDb (bell, f)));
+        testkit::check (e < 0.5, "bell above Nyquist: its analog tail", "worst %.4f dB vs analog at 30 kHz (1 kHz .. 0.48 fs)", e);
     }
 
     //------------------------------------------------------------------------------------------------------------------

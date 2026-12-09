@@ -1,10 +1,12 @@
 // SpectrumAnalyzer (Analyzer.h): calibration (a full-scale sine reads 0 dB in renderRaw within 0.5 dB at any
-// frequency between bins: every order, sample rate, smoothing and level; the display and dense / sparse render
-// grids too), white noise flat with 1/3-octave smoothing (and at the predicted level), tones kept over a clean
-// floor by the peak-preserving smoothing, tilt exact, decay rate, peak hold, resonance finder on pink noise +
-// resonance (two resonances, no false positives on plain pink noise), update() cost per frame at orders 13 and
-// 15, order switch, update() return value, frequencies outside the spectrum, no allocation after prepare, NaN
-// safety, determinism. Every check prints the measured value.
+// frequency between bins: every order 10 .. 16, sample rates 44.1 .. 192 kHz, every smoothing and level, up to
+// 1.25 bins from DC and Nyquist; the display and dense / sparse render grids too), white noise flat with
+// 1/3-octave smoothing (renderRaw and display, at the predicted level; and the default ballistics), the
+// peak-preserving smoothing (a tone over noise, a weak steady tone, a tone that jumps, the clean floor beside a
+// full-scale tone, the band energy kept in renderRaw), tilt exact, decay rate, peak hold, resonance finder on pink
+// noise + resonance (rates, orders, two resonances, no false positives on plain pink noise or silence), update()
+// cost per frame at orders 13 and 15, order switch and limit, update() return value, frequencies outside the
+// spectrum, no allocation after prepare, NaN safety, determinism. Every check prints the measured value.
 #include "TestKit.h"
 #include "../../Source/dsp/Analyzer.h"
 
@@ -90,8 +92,6 @@ static void resonate (Vec& v, double fs, double f0, double gainDb, double q)
         x = (float) y;
     }
 }
-
-static Vec concat (Vec a, const Vec& b) { a.insert (a.end(), b.begin(), b.end()); return a; }
 
 /** Pushes x in chunks, one update per chunk (dt seconds each). */
 static void feed (SpectrumAnalyzer& a, const Vec& x, size_t chunk, double dt)
@@ -203,6 +203,41 @@ static void testCalibration()
         testkit::check (worst <= 0.5, "any position between bins (1/32-bin steps)", "worst %.3f dB at offset %.3f bin", worst, worstT);
     }
 
+    // the extreme orders and rates, down to 1.25 bins from DC and up to 1.25 bins from Nyquist (closer, a real
+    // tone interferes with its own mirror image inside the window's main lobe: documented, printed)
+    {
+        struct Edge { double fs; int order; };
+        for (const Edge c : { Edge { 48000, 10 }, Edge { 48000, 16 }, Edge { 192000, 12 } })
+        {
+            SpectrumAnalyzer a;
+            a.prepare (c.fs, 16);
+            a.setSettings (settings (c.order));
+            const int n = 1 << c.order, last = n / 2;
+            const double bin = c.fs / n;
+            double worst = 0, worstNear = 0;
+            int cases = 0;
+            const auto measure = [&] (double xb)
+            {
+                for (double ph : { 0.0, 0.7, 1.9 })
+                {
+                    a.reset();
+                    const Vec x = sineWave (c.fs, xb * bin, (size_t) (n + n / 4), 1.0, ph);
+                    a.push (x.data(), (int) x.size());
+                    a.update (0.0);
+                    const double e = std::abs (readRaw (a, xb * bin));
+                    const double dist = std::min (xb, last - xb);
+                    if (dist >= 1.25) { worst = std::max (worst, e); ++cases; }
+                    else worstNear = std::max (worstNear, e);
+                }
+            };
+            for (double xb = 0.5; xb <= 12.0; xb += 0.25) measure (xb);
+            for (double xb = last - 12.0; xb <= last - 0.5; xb += 0.25) measure (xb);
+            char what[96];
+            std::snprintf (what, sizeof (what), "near DC and Nyquist, fs %g order %d (bin %.2f Hz)", c.fs, c.order, bin);
+            testkit::check (worst <= 0.5, what, "%d tones >= 1.25 bins from the edges: worst %.3f dB (closer: up to %.2f dB)", cases, worst, worstNear);
+        }
+    }
+
     // every smoothing: the peak-preserving smoothing keeps tones at their level
     for (double sm : { 0.0, 1.0 / 24.0, 1.0 / 3.0, 1.0, 2.0 })
     {
@@ -289,6 +324,39 @@ static void testWhiteNoise()
         std::snprintf (what, sizeof (what), "white noise flat on the display too, order %d", order);
         testkit::check (loS >= -1.0 && hiS <= 1.0 && std::abs (meanS - mean) <= 0.5, what, "%+.2f / %+.2f dB around %.2f dB", loS, hiS, meanS);
     }
+
+    // with the default ballistics (30 dB/s fall, updates at 60 Hz) the display rides the upper envelope of each
+    // frame's fluctuation, which is larger where a band holds few bins: measured as the mean of the drawn dB
+    {
+        SpectrumAnalyzer a;
+        a.prepare (fs, 15);
+        a.setSettings (settings (13, 1.0 / 6.0, 0.0, 30.0));
+        const Vec x = whiteNoise ((size_t) (fs * 30), rms, 17u);
+        std::vector<double> sum (f.size(), 0.0), sq (f.size(), 0.0);
+        std::vector<float> v (f.size());
+        int count = 0;
+        for (size_t i = 0; i + 800 <= x.size(); i += 800)
+        {
+            a.push (x.data() + i, 800);
+            a.update (1.0 / 60.0);
+            if (i < (size_t) fs * 2) continue;
+            a.render (f.data(), (int) f.size(), v.data());
+            for (size_t k = 0; k < f.size(); ++k) { sum[k] += v[k]; sq[k] += (double) v[k] * v[k]; }
+            ++count;
+        }
+        const double expected = toDbPow (12.0 * rms * rms / 8192);
+        double lo = 1e9, hi = -1e9, sdMax = 0, sdHi = 0;
+        for (size_t k = 0; k < f.size(); ++k)
+        {
+            const double m = sum[k] / count, sd = std::sqrt (std::max (0.0, sq[k] / count - m * m));
+            lo = std::min (lo, m - expected); hi = std::max (hi, m - expected);
+            sdMax = std::max (sdMax, sd);
+            if (f[k] >= 1000.0) sdHi = std::max (sdHi, sd);
+        }
+        testkit::check (lo >= -1.0 && hi <= 2.5, "display of white noise with default ballistics (1/6 oct, 30 dB/s)",
+                        "drawn level %+.2f .. %+.2f dB from the calibrated noise level; jitter (sd) <= %.2f dB, above 1 kHz <= %.2f dB",
+                        lo, hi, sdMax, sdHi);
+    }
 }
 
 //======================================================================================================================
@@ -331,6 +399,49 @@ static void testToneOverNoise()
     const double expectRaw = toDbPow (std::pow (10.0, floorDb / 10.0) + 3.0 * std::pow (10.0, toneDb / 10.0) / bandBins);
     testkit::check (std::abs (raw[1] - expectRaw) <= 1.0 && std::abs (raw[2] - expectRaw) <= 1.0, "renderRaw: the band keeps the tone's energy",
                     "1/12 oct below / above: %.2f / %.2f dB, floor + tone power / band = %.2f dB", raw[1], raw[2], expectRaw);
+
+    // a weak steady tone, 18 dB above the noise in its 3-bin reading (tonal on the short average; a single frame
+    // would need 16 .. 22 dB), keeps its level (reading = tone + noise in 3 bins)
+    {
+        SpectrumAnalyzer w;
+        w.prepare (fs, 15);
+        w.setSettings (settings (13, 1.0 / 3.0, 0.0, 1000.0));
+        const double noise3 = 12.0 * rms * rms / n, tonePow = std::pow (10.0, 1.8) * noise3;
+        Vec y = whiteNoise ((size_t) (fs * 20), rms, 6u);
+        const Vec t = sineWave (fs, f0, y.size(), std::sqrt (tonePow));
+        for (size_t i = 0; i < y.size(); ++i) y[i] += t[i];
+        double sumRaw = 0, sumShown = 0;
+        int count = 0;
+        for (size_t i = 0; i + (size_t) hop <= y.size(); i += (size_t) hop)
+        {
+            w.push (y.data() + i, hop);
+            w.update (1.0);
+            if (i < (size_t) n) continue;
+            sumRaw += std::pow (10.0, readRaw (w, f0) / 10.0);
+            sumShown += std::pow (10.0, readShown (w, f0) / 10.0);
+            ++count;
+        }
+        const double expect = toDbPow (tonePow + noise3), gotRaw = toDbPow (sumRaw / count), gotShown = toDbPow (sumShown / count);
+        const double diluted = toDbPow (std::pow (10.0, floorDb / 10.0) + 3.0 * tonePow / bandBins);
+        testkit::check (std::abs (gotRaw - expect) <= 1.0 && std::abs (gotShown - expect) <= 1.0, "a weak steady tone (18 dB over its noise) keeps its level",
+                        "%.1f dBFS tone: renderRaw %.2f dB, display %.2f dB, expected %.2f dB (band mean alone: %.2f dB)",
+                        toDbPow (tonePow), gotRaw, gotShown, expect, diluted);
+    }
+
+    // a full-scale pure tone: the display floor beside it is clean (its leakage is not smeared into the band)
+    {
+        SpectrumAnalyzer p;
+        p.prepare (fs, 15);
+        p.setSettings (settings (15, 1.0 / 6.0, 0.0, 1000.0));
+        feed (p, sineWave (fs, 1000.3, (size_t) 8192 * 12), 8192, 1.0 / 60.0);   // one frame per update: shows the latest
+        const double nearShown = std::max (readShown (p, 1000.3 + 23.4), readShown (p, 1000.3 - 23.4));
+        const double octShown = std::max (readShown (p, 1000.3 * std::exp2 (1.0 / 12.0)), readShown (p, 1000.3 * std::exp2 (-1.0 / 12.0)));
+        const double octRaw = readRaw (p, 1000.3 * std::exp2 (1.0 / 12.0));
+        testkit::check (nearShown <= -80.0 && octShown <= -80.0 && std::abs (readShown (p, 1000.3)) <= 0.5,
+                        "display: clean floor beside a full-scale pure tone (order 15, 1/6 oct)",
+                        "tone %.2f dB; +-23 Hz %.1f dB, +-1/12 oct %.1f dB (renderRaw there, the band's energy: %.1f dB)",
+                        readShown (p, 1000.3), nearShown, octShown, octRaw);
+    }
 }
 
 //======================================================================================================================
@@ -499,6 +610,9 @@ static void testResonances()
 }
 
 //======================================================================================================================
+// Gates: the UI thread runs three analysers (pre, post, side-chain). At 48 kHz order 13 makes 23.4 frames/s each,
+// so 1 ms per frame keeps all three under 7 % of the message thread; order 15 makes 5.9 frames/s, so 4 ms keeps
+// them under 7 % too (about 2 ms of it is RealFft's order-15 transform).
 static void testCpu()
 {
     std::printf ("CPU (thread time)\n");
@@ -512,18 +626,21 @@ static void testCpu()
         a.setSettings (settings (order));
         const Vec x = whiteNoise ((size_t) hop * (size_t) (frames + 8), 0.2, 9u);
         for (int i = 0; i < 8; ++i) { a.push (x.data() + (size_t) i * (size_t) hop, hop); a.update (1.0 / 60.0); }
-        double t = 0;
+        double t = 0, worst = 0;
         for (int i = 8; i < frames + 8; ++i)
         {
             a.push (x.data() + (size_t) i * (size_t) hop, hop);
-            t += testkit::timeIt ([&] { a.update (1.0 / 60.0); });   // exactly one frame (+ resonance analysis)
+            const double ti = testkit::timeIt ([&] { a.update (1.0 / 60.0); });   // exactly one frame (+ resonance analysis)
+            t += ti;
+            worst = std::max (worst, ti);
         }
         const double perFrameMs = 1e3 * t / frames;
         const double gateMs = (order == 13 ? 1.0 : 4.0) * scale;
         char what[96];
         std::snprintf (what, sizeof (what), "update() per frame, order %d (gate %.1f ms)", order, gateMs);
         const double fps = 48000.0 / hop;
-        testkit::check (perFrameMs <= gateMs, what, "%.3f ms/frame; at 48 kHz %.1f frames/s = %.2f %% of a core", perFrameMs, fps, perFrameMs * fps / 10.0);
+        testkit::check (perFrameMs <= gateMs, what, "%.3f ms/frame (worst %.3f); at 48 kHz %.1f frames/s = %.2f %% of a core",
+                        perFrameMs, worst * 1e3, fps, perFrameMs * fps / 10.0);
 
         const auto f = logFreqs (10, 30000, 1024);
         std::vector<float> v (f.size());
@@ -557,20 +674,49 @@ static void testBehaviour()
                         "order 15: %.3f dB, then order 12: %.3f dB", v15, v12);
     }
 
-    // maxFftOrder limits the order (and a larger prepare restores the requested one)
+    // maxFftOrder limits the order (and a larger prepare restores the requested one): the displayed width of a
+    // tone (within 20 dB of its peak) follows the bin width
     {
+        const auto toneWidthHz = [] (const SpectrumAnalyzer& a, double f0)
+        {
+            std::vector<double> f;
+            for (double x = f0 - 120.0; x <= f0 + 120.0; x += 0.25) f.push_back (x);
+            std::vector<float> v (f.size());
+            a.render (f.data(), (int) f.size(), v.data());
+            const float top = *std::max_element (v.begin(), v.end());
+            return 0.25 * (double) std::count_if (v.begin(), v.end(), [top] (float y) { return y >= top - 20.0f; });
+        };
         SpectrumAnalyzer a;
-        a.setSettings (settings (15));
+        a.setSettings (settings (15, 1.0 / 6.0, 0.0, 1000.0));
         a.prepare (fs, 12);
         feed (a, sineWave (fs, 1000, (size_t) fs), 800, 1.0 / 60.0);
-        const double v12 = readRaw (a, 1000);
-        // at order 12 a bin is 11.7 Hz: the peak at 1 kHz + 2 bins is well below; at order 15 it would be gone
-        const double side = readRaw (a, 1000 + 2.0 * fs / 4096);
+        const double v12 = readRaw (a, 1000), w12 = toneWidthHz (a, 1000);
         a.prepare (fs, 15);
         feed (a, sineWave (fs, 1000, (size_t) fs), 800, 1.0 / 60.0);
-        const double side15 = readRaw (a, 1000 + 2.0 * fs / 4096);
-        testkit::check (std::abs (v12) <= 0.5 && side > -20.0 && side15 < -60.0, "the order is limited by prepare's maxFftOrder",
-                        "max 12: tone %.2f dB, +23 Hz %.1f dB; max 15 (order 15 restored): +23 Hz %.1f dB", v12, side, side15);
+        const double v15 = readRaw (a, 1000), w15 = toneWidthHz (a, 1000);
+        testkit::check (std::abs (v12) <= 0.5 && std::abs (v15) <= 0.5 && w12 / w15 > 6.0 && w12 / w15 < 10.0,
+                        "the order is limited by prepare's maxFftOrder",
+                        "max 12: tone %.2f dB, %.1f Hz wide (%.1f bins); max 15 (restored): %.2f dB, %.1f Hz wide (%.1f bins)",
+                        v12, w12, w12 / (fs / 4096), v15, w15, w15 / (fs / 32768));
+    }
+
+    // a tone that jumps 5 bins reads its level in the first frame that holds only the new note (the short
+    // average still holds the old one there: the current-frame tonality keeps it)
+    {
+        SpectrumAnalyzer a;
+        a.prepare (fs, 15);
+        a.setSettings (settings (13, 1.0 / 6.0, 0.0));
+        const int hop = 2048;
+        const double bin = fs / 8192, fa = 170.4 * bin, fb = fa + 5.0 * bin;
+        const Vec x = sineWave (fs, fa, (size_t) hop * 48);
+        const Vec y = sineWave (fs, fb, (size_t) hop * 4);
+        for (size_t i = 0; i < x.size(); i += (size_t) hop) { a.push (x.data() + i, hop); a.update (1.0 / 60.0); }
+        double worstRaw = 0, worstShown = 0;
+        for (size_t i = 0; i < y.size(); i += (size_t) hop) { a.push (y.data() + i, hop); a.update (1.0 / 60.0); }
+        worstRaw = std::abs (readRaw (a, fb));
+        worstShown = std::abs (readShown (a, fb));
+        testkit::check (worstRaw <= 0.5 && worstShown <= 0.5, "a tone that jumps reads its level in its first clean frame",
+                        "%.0f -> %.0f Hz (5 bins): renderRaw %.3f dB, display %.3f dB from 0", fa, fb, -worstRaw, -worstShown);
     }
 
     // update() reports changes: nothing to do -> false; a frame -> true; decaying -> true; fully decayed -> false

@@ -32,7 +32,8 @@ of where your track collides with the others. VST3, AU (macOS) and standalone, b
 - **Band table**: every band and every setting in one list, editable in place, with each dynamic band's live
   gain change.
 - **Output**: gain scale (negative values invert the curve), output level and pan, auto gain (from the static
-  curve, so it never pumps with the dynamics), polarity, **delta** (hear only what the EQ adds or removes),
+  curve of the tonal bands, so it never pumps with the dynamics and a cut never turns the rest up; at most
+  +-24 dB), polarity, **delta** (hear only what the EQ adds or removes),
   solo per band, bypass with the same latency as the processed signal.
 - Presets (factory and user), A / B with copy, undo / redo of your own edits, resizable interface 75 - 200 %.
 

@@ -376,6 +376,21 @@ void v5Output()
         report ("V5", "auto gain compensates the static curve (offset > 0 dB, output level near the input)",
                 rig.p->getAutoGainDb() < -0.5f, "auto " + juce::String (rig.p->getAutoGainDb(), 2) + " dB, white-noise change " + juce::String (change, 2) + " dB");
     }
+    {
+        // auto gain leaves cuts alone and never exceeds +-24 dB
+        vernier::EngineParams ep;
+        ep.bands[0].used = ep.bands[0].on = true;
+        ep.bands[0].spec = { vernier::dsp::Shape::bandPass, 1000.0, 0.0, 30.0, vernier::dsp::Slope::db96 };
+        ep.bands[1].used = ep.bands[1].on = true;
+        ep.bands[1].spec = { vernier::dsp::Shape::lowCut, 2000.0, 0.0, 0.7, vernier::dsp::Slope::db48 };
+        const double cuts = vernier::EqEngine::autoGainCompensation (ep, 48000.0);
+        ep.bands[2].used = ep.bands[2].on = true;
+        ep.bands[2].spec = { vernier::dsp::Shape::bell, 1000.0, 30.0, 0.1, vernier::dsp::Slope::db12 };
+        ep.gainScale = 2.0;
+        const double huge = vernier::EqEngine::autoGainCompensation (ep, 48000.0);
+        report ("V5", "auto gain ignores cuts / band pass and stays within +-24 dB", std::abs (cuts) < 1.0e-9 && std::abs (huge + 24.0) < 1.0e-9,
+                "cuts only " + juce::String (cuts, 2) + " dB, +60 dB broad bell " + juce::String (huge, 2) + " dB");
+    }
 }
 
 void v6Dynamics()
@@ -481,6 +496,91 @@ double curveBoundDb (const vernier::EngineParams& ep, double sr)
     return worst + 6.0 + ep.outGainDb + 3.0;
 }
 
+/** What the settings of the last few blocks can legitimately produce (dB re the input peak, before margin):
+    parameters glide (~20 ms) and discrete changes cross-fade, so the running filter can be any mix of the
+    recent settings, including combinations no single snapshot holds (the gain of one and the Q of another).
+    Per band and per (shape, slope) the envelope of gain (with the dynamic range and gain scale), Q and
+    frequency over the window is evaluated at its corners, spread over the frequencies the band visited, and
+    the positive parts are summed per frequency. (The output gain is tracked separately: OutputGainTracker.) */
+double windowBoundDb (const std::vector<vernier::EngineParams>& win, double sr)
+{
+    namespace vd = vernier::dsp;
+    constexpr int kPts = 120;
+    std::array<double, kPts> grid {}, sum {};
+    int np = 0;
+    for (int k = 0; k < kPts; ++k) { const double f = 10.0 * std::pow (2400.0, k / (kPts - 1.0)); if (f <= 0.5 * sr) grid[(size_t) np++] = f; }
+    struct Env { vd::Shape shape; vd::Slope slope; double gMin, gMax, qMax, fMin, fMax; };
+    for (int b = 0; b < vernier::kNumBands; ++b)
+    {
+        std::vector<Env> envs;
+        double sMin = 1.0e9, sMax = -1.0e9;   // gain scale glides on its own: any scale of the window with any gain
+        for (const auto& ep : win) { sMin = std::min (sMin, ep.gainScale); sMax = std::max (sMax, ep.gainScale); }
+        for (const auto& ep : win)
+        {
+            const auto& bp = ep.bands[(size_t) b];
+            if (! bp.used || ! bp.on) continue;
+            Env* e = nullptr;
+            for (auto& x : envs) if (x.shape == bp.spec.shape && x.slope == bp.spec.slope) e = &x;
+            if (e == nullptr) { envs.push_back ({ bp.spec.shape, bp.spec.slope, 1.0e9, -1.0e9, 0.0, 1.0e9, 0.0 }); e = &envs.back(); }
+            const double r0 = bp.spec.gainDb, r1 = r0 + (bp.dynamic ? bp.dyn.rangeDb : 0.0);
+            for (double raw : { r0, r1 })
+                for (double sc : { sMin, sMax })
+                {
+                    const double g = vd::usesGain (bp.spec.shape) ? juce::jlimit (-60.0, 60.0, raw * sc) : raw;
+                    e->gMin = std::min (e->gMin, g); e->gMax = std::max (e->gMax, g);
+                }
+            const double f = juce::jlimit (10.0, 30000.0, bp.spec.freq), q = juce::jlimit (0.025, 40.0, bp.spec.q);
+            e->qMax = std::max (e->qMax, q); e->fMin = std::min (e->fMin, f); e->fMax = std::max (e->fMax, f);
+        }
+        std::array<double, kPts> bandMax {};
+        for (const auto& e : envs)
+            for (double g : { e.gMin, e.gMax })
+                for (double f0 : { e.fMin, std::sqrt (e.fMin * e.fMax), e.fMax })
+                {
+                    const vd::BandSpec spec { e.shape, f0, g, e.qMax, e.slope };
+                    double peak = 0.0;
+                    std::array<double, kPts> db {};
+                    for (int k = 0; k < np; ++k) { db[(size_t) k] = vd::gainToDb (std::abs (vd::analogResponse (spec, grid[(size_t) k]))); peak = std::max (peak, db[(size_t) k]); }
+                    for (int k = 0; k < np; ++k)
+                    {
+                        const double f = grid[(size_t) k];
+                        const bool visited = f >= e.fMin / 2.0 && f <= e.fMax * 2.0;   // the band may have peaked anywhere it passed
+                        bandMax[(size_t) k] = std::max (bandMax[(size_t) k], visited ? peak : db[(size_t) k]);
+                    }
+                }
+        for (int k = 0; k < np; ++k) sum[(size_t) k] += std::max (0.0, bandMax[(size_t) k]);
+    }
+    double worst = 0.0;
+    for (int k = 0; k < np; ++k) worst = std::max (worst, sum[(size_t) k]);
+    return worst;
+}
+
+/** The engine's output gain (output level + auto gain) glides linearly (one pole, 20 ms): after a large cut it
+    takes a while to settle in dB. This follows it per block and returns the largest gain (dB) of the block. */
+struct OutputGainTracker
+{
+    double lin = -1.0, prevTarget = 1.0;
+    int sinceBypass = 1000;
+    /** Largest gain of this block given the band bound (dB): bypass (and its 20 ms fade) passes the dry. */
+    double bound (double bandsDb, const vernier::EngineParams& ep, double sr, int blockSize)
+    {
+        const double processed = bandsDb + next (ep, sr, blockSize);
+        sinceBypass = ep.bypass ? 0 : sinceBypass + 1;
+        return sinceBypass * blockSize <= (int) (0.030 * sr) ? std::max (processed, 0.0) : processed;
+    }
+    double next (const vernier::EngineParams& ep, double sr, int blockSize)
+    {
+        const double ag = ep.autoGain ? vernier::EqEngine::autoGainCompensation (ep, sr) : 0.0;
+        const double target = juce::Decibels::decibelsToGain (ep.outGainDb + ag);
+        if (lin < 0.0) lin = target;
+        const double before = lin;
+        lin += (target - lin) * (1.0 - std::exp (-(double) blockSize / (0.020 * sr)));
+        const double worst = std::max ({ before, target, prevTarget });   // (auto gain is re-evaluated every ~10 ms)
+        prevTarget = target;
+        return juce::Decibels::gainToDecibels (worst, -200.0);
+    }
+};
+
 // DIAG-BEGIN (development aid: run with the argument VD)
 void vdDiag()
 {
@@ -540,6 +640,81 @@ void vdDiag()
     runCase ("24 bands bell f/g/q", 0, only ({ "freq", "gain", "q" }), false);
     runCase ("24 bands all", -1, all, false);
 }
+
+void veDiag()
+{
+    // V8's fuzz with only one band allowed on: which band exceeds the window bound, and with what settings?
+    const int seed = std::getenv ("VERNIER_FUZZ_SEED") != nullptr ? std::atoi (std::getenv ("VERNIER_FUZZ_SEED")) : 99;
+    auto run = [seed] (int only, bool dump, int traceAt = -1)
+    {
+        Rig rig (48000.0, 256);
+        vparams::Pointers ptrs;
+        ptrs.attach (rig.p->getAPVTS());
+        auto& params = rig.p->getParameters();
+        auto& ap = rig.p->getAPVTS();
+        juce::Random r (seed);
+        juce::AudioBuffer<float> io (2, 256);
+        juce::MidiBuffer midi;
+        vernier::EngineParams ep;
+        std::vector<vernier::EngineParams> window;
+        OutputGainTracker outTrack;
+        double worst = -1.0e9; int at = -1; std::vector<vernier::EngineParams> worstWin;
+        for (int b = 0; b < 3000; ++b)
+        {
+            if (b % 8 == 0)
+            {
+                for (auto* prm : params)
+                    if (r.nextInt (3) == 0 && prm != ap.getParameter (vparams::ids::mode))
+                        prm->setValueNotifyingHost (r.nextFloat());
+                for (int k = 0; k < 24; ++k)
+                    if (k != only && only >= 0) ap.getParameter (vparams::bandId (k, "on"))->setValueNotifyingHost (0.0f);
+            }
+            ptrs.snapshot (ep);
+            window.push_back (ep);
+            if (window.size() > 12) window.erase (window.begin());
+            const double bound = outTrack.bound (windowBoundDb (window, rig.sr), ep, rig.sr, 256);
+            for (int c = 0; c < 2; ++c) for (int i = 0; i < 256; ++i) io.setSample (c, i, (r.nextFloat() * 2.0f - 1.0f) * 0.7f);
+            rig.p->processBlock (io, midi);
+            const double pk = juce::Decibels::gainToDecibels ((double) std::max (io.getMagnitude (0, 0, 256), io.getMagnitude (1, 0, 256)), -200.0);
+            const double ex = pk - (juce::Decibels::gainToDecibels (0.7) + bound);
+            if (ex > worst) { worst = ex; at = b; worstWin = window; }
+            if (traceAt >= 0 && b >= traceAt - 4 && b <= traceAt + 1)
+            {
+                std::printf ("      block %d (bound %.1f dB, excess %.1f): 32-sample peaks dBFS L/R:", b, bound, ex);
+                for (int i = 0; i < 256; i += 32)
+                    std::printf (" %.0f/%.0f", juce::Decibels::gainToDecibels ((double) io.getMagnitude (0, i, 32), -200.0), juce::Decibels::gainToDecibels ((double) io.getMagnitude (1, i, 32), -200.0));
+                std::printf ("\n");
+            }
+        }
+        if (dump)
+        {
+            std::printf ("    worst block %d, excess %.1f dB. Band %d over the window (oldest first):\n", at, worst, only + 1);
+            for (const auto& w : worstWin)
+            {
+                const auto& bp = w.bands[(size_t) std::max (0, only)];
+                std::printf ("      used %d on %d shape %d slope %d f %9.2f g %7.2f q %7.4f place %d dyn %d range %6.2f thr %6.1f ratio %5.2f ext %d | scale %5.2f out %6.2f ag %d delta %d pol %d pan %5.2f byp %d solo %d\n",
+                             bp.used, bp.on, (int) bp.spec.shape, (int) bp.spec.slope, bp.spec.freq, bp.spec.gainDb, bp.spec.q, (int) bp.place, bp.dynamic, bp.dyn.rangeDb,
+                             bp.dyn.thresholdDb, bp.dyn.ratio, bp.externalSidechain, w.gainScale, w.outGainDb, w.autoGain, w.delta, w.polarity, w.outPan, w.bypass, w.soloBand);
+            }
+        }
+        return std::make_pair (worst, at);
+    };
+    if (std::getenv ("VE_BAND") != nullptr)
+    {
+        const int k = std::atoi (std::getenv ("VE_BAND")) - 1;
+        auto [w, at] = run (k, false);
+        std::printf ("  only band %2d on: worst excess %.1f dB at block %d\n", k + 1, w, at);
+        run (k, true, at);
+        return;
+    }
+    auto [w0, a0] = run (-1, false);
+    std::printf ("  seed %d, all bands: worst excess %.1f dB at block %d\n", seed, w0, a0);
+    for (int k = 0; k < 24; ++k)
+    {
+        auto [w, at] = run (k, false);
+        if (w > 12.0) { std::printf ("  only band %2d on: worst excess %.1f dB at block %d\n", k + 1, w, at); run (k, true, at); }
+    }
+}
 // DIAG-END
 
 void v8Robustness()
@@ -551,13 +726,15 @@ void v8Robustness()
         vparams::Pointers ptrs;
         ptrs.attach (rig.p->getAPVTS());
         auto& params = rig.p->getParameters();
-        juce::Random r (99);
+        juce::Random r (std::getenv ("VERNIER_FUZZ_SEED") != nullptr ? std::atoi (std::getenv ("VERNIER_FUZZ_SEED")) : 99);   // (another seed: explore)
         juce::AudioBuffer<float> io (2, 256);
         juce::MidiBuffer midi;
         vernier::EngineParams ep;
         ptrs.snapshot (ep);
-        double prevBound = curveBoundDb (ep, rig.sr), worstExcess = -1.0e9, peakDb = -200.0;
+        double worstExcess = -1.0e9, peakDb = -200.0;
         int violations = 0;
+        std::vector<vernier::EngineParams> window;   // the last 12 blocks' settings (64 ms: glides have settled)
+        OutputGainTracker outTrack;
         const int blocks = quick ? 1500 : 3000;
         for (int b = 0; b < blocks; ++b)
         {
@@ -566,19 +743,22 @@ void v8Robustness()
                     if (r.nextInt (3) == 0 && prm != rig.p->getAPVTS().getParameter (vparams::ids::mode))
                         prm->setValueNotifyingHost (r.nextFloat());
             ptrs.snapshot (ep);
-            const double bound = curveBoundDb (ep, rig.sr);
+            window.push_back (ep);
+            if (window.size() > 12) window.erase (window.begin());
+            const double bound = outTrack.bound (windowBoundDb (window, rig.sr), ep, rig.sr, 256);
             for (int c = 0; c < 2; ++c)
                 for (int i = 0; i < 256; ++i) io.setSample (c, i, (r.nextFloat() * 2.0f - 1.0f) * 0.7f);
             rig.p->processBlock (io, midi);
             const double pk = juce::Decibels::gainToDecibels ((double) std::max (io.getMagnitude (0, 0, 256), io.getMagnitude (1, 0, 256)), -200.0);
             peakDb = std::max (peakDb, pk);
-            // transitions glide over ~20 ms (4 blocks): allow the larger of this and the previous bound
-            const double allowed = juce::Decibels::gainToDecibels (0.7) + std::max (bound, prevBound) + 3.0;
-            if (pk > allowed) { ++violations; worstExcess = std::max (worstExcess, pk - allowed); }
-            if (b % 4 == 0) prevBound = bound;
+            // margin: filtered noise has a higher crest factor than the input (~ +6 dB), mid / side placement
+            // and delta add up to +6 dB
+            const double excess = pk - (juce::Decibels::gainToDecibels (0.7) + bound);
+            if (excess > 12.0) ++violations;
+            worstExcess = std::max (worstExcess, excess);
         }
         report ("V8", "parameter fuzz: output within what the settings allow (no instability)", violations == 0,
-                juce::String (violations) + " blocks over, worst " + juce::String (worstExcess, 1) + " dB over; peak " + juce::String (peakDb, 1) + " dBFS");
+                juce::String (violations) + " blocks over; largest excess over the bound " + juce::String (worstExcess, 1) + " dB (12 allowed); peak " + juce::String (peakDb, 1) + " dBFS");
     }
     {
         Rig rig;
@@ -703,9 +883,9 @@ int main (int argc, char** argv)
 
     struct G { const char* name; void (*fn)(); };
     const G all[] = { { "V1", v1Basics }, { "V2", v2Shapes }, { "V3", v3Modes }, { "V4", v4Placement }, { "V5", v5Output },
-                      { "V6", v6Dynamics }, { "V7", v7State }, { "V8", v8Robustness }, { "V9", v9Editor }, { "VD", vdDiag } };   // (VD only on request)
+                      { "V6", v6Dynamics }, { "V7", v7State }, { "V8", v8Robustness }, { "V9", v9Editor }, { "VD", vdDiag }, { "VE", veDiag } };   // (VD / VE only on request)
     for (const auto& g : all)
-        if ((groups.isEmpty() && juce::String (g.name) != "VD") || groups.contains (g.name))
+        if ((groups.isEmpty() && ! juce::String (g.name).startsWith ("VD") && juce::String (g.name) != "VE") || groups.contains (g.name))
         {
             std::printf ("\n%s\n", g.name);
             g.fn();
