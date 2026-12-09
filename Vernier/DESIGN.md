@@ -82,7 +82,9 @@ struct SectionList { std::array<Biquad, kMaxSections> s {}; int n = 0; };
 int  slopeOrder (Slope) noexcept;          // 1..16; brickwall -> 16 in IIR form
 bool usesGain (Shape) noexcept; bool usesQ (Shape) noexcept; bool usesSlope (Shape) noexcept;
 
-void designDigital  (const BandSpec&, double sampleRate, SectionList& out) noexcept;   // zero-latency filter
+void designDigital  (const BandSpec&, double sampleRate, SectionList& out, bool refine) noexcept;   // zero-latency filter
+void designDigital  (const BandSpec&, double sampleRate, SectionList& out) noexcept;   // = refine true
+// SectionList also carries `bool refined` (a numerical fit was kept: the sections are not the closed-form ones)
 std::complex<double> analogResponse (const BandSpec&, double freqHz) noexcept;        // analog prototype H(j 2 pi f)
 double linearPhaseMagnitude (const BandSpec&, double freqHz) noexcept;                // |analog|, ideal brickwall
 std::complex<double> digitalResponse (const SectionList&, double freqHz, double sampleRate) noexcept;
@@ -106,9 +108,26 @@ Requirements:
   "Matched Second Order Digital Filters", 2016; one-pole matched shelves for first-order sections). Required
   accuracy against |analogResponse|: within 0.1 dB up to 0.4 fs and 0.5 dB up to 0.48 fs for bells and shelves
   at fs >= 44.1 kHz, for f0 in 20 Hz .. 20 kHz, |G| <= 24, Q in 0.1 .. 20. Cuts: corner within 0.1 dB of -3 dB
-  (Butterworth, Q 0.7071) for f0 < 0.3 fs; correct ultimate slope (+-1 dB/oct). Frequencies at or above
-  Nyquist: a band whose frequency is above 0.49 fs is clamped so the filter stays stable and meaningful
-  (a high cut there passes everything; a bell there acts as a high shelf-like tail of its analog response).
+  (Butterworth, Q 0.7071) for f0 < 0.3 fs; correct ultimate slope (+-1 dB/oct). Frequencies above 0.49 fs
+  (up to 30 kHz at any rate): the digital filter follows the analog prototype at the band's true frequency in
+  the audio band (a high cut there passes the band; a bell there is the tail of its analog response), never
+  ringing at 0.49 fs with a resonance the prototype does not show in band; a notch or band pass above 0.49 fs
+  is designed at 0.49 fs.
+- Two realisations, and how the engine uses them (EqEngine, zero-latency mode):
+  - `refine = false`, the *motion design*: the closed-form matched sections only (correction slot = identity).
+    Microseconds per call, continuous in every parameter (a band that glides or is modulated by its dynamics
+    redesigns every 32 samples and simply updates its state-variable sections), and bounded: its magnitude
+    never exceeds max(analog in-band peak, 0 dB) by more than a few dB (no mid-band bulge near Nyquist, no
+    resonance at 0.49 fs for a band above Nyquist). The accuracy requirements above apply to it below fs/4;
+    above, it may fall a little short of the analog curve.
+  - `refine = true`, the *rest design*: the matched cascade refined by a numerical fit where it misses the
+    analog magnitude; this is what the accuracy requirements above are measured on. It is NOT required to be
+    continuous in the parameters and may cost milliseconds: the engine asks for it only once a band's
+    parameters have been still for a few control steps, computes it on a worker thread (in place when
+    rendering offline), and switches to it (and away from it when the band moves again) by a 64-sample
+    cross-fade from the running cascade to a copy of the new one pre-rolled over the band's recent input.
+    Keep the worst case per call within a few milliseconds (offline renders and the worker pay for it) and the
+    section count fixed per shape and slope (the same layout refined or not).
 - All poles strictly inside the unit circle for every allowed parameter combination at 44.1 .. 384 kHz.
 - Brickwall: `designDigital` uses 16th-order Butterworth; `linearPhaseMagnitude` returns an ideal brickwall
   (1 in the pass band, 0 beyond, a raised-cosine transition 1/24 octave wide).

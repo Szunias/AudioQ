@@ -40,11 +40,11 @@
 //    before the target arrives.
 // The window is therefore short next to the time constants: each of its two stages has the time constant
 // min (kWindowAttackShare * attack, kWindowReleaseShare * release, kWindowSpanShare * release / span), the last
-// term shrinking it for long active spans (span: dB of level between the floor or the knee's bottom and the top of
-// the active region). The window's mean lag (its DC group delay, 2 stages = 2 tau) is then folded into the
-// smoother: the attack time constant is shortened by kAttackFold window delays and the release by kReleaseFold (the
-// release lag is larger on average: the capped window first falls back to the active region, then ramps through
-// it). Two stages instead of one: the same lag spread with a third of the 2f ripple from 1 kHz up (12 dB / octave).
+// term shrinking it for long active spans (span: the dB of level over which the curve moves, above the floor).
+// The window's mean lag (its DC group delay, 2 stages = 2 tau) is then folded into the smoother: the attack time
+// constant is shortened by kAttackFold window delays and the release by kReleaseFold (the release lag is larger on
+// average: the capped window first falls back to the active region, then ramps through it). Two stages instead of
+// one: the same lag spread with a third of the 2f ripple from 1 kHz up (12 dB / octave).
 // Measured over seeded sweeps of the spec's ranges (6000 DC level steps, 44.1 .. 384 kHz, both modes, ratio
 // 1 .. inf, knee 0 .. 24, offset moving >= 0.5 dB): attack 63 % times -6.0 .. +6.9 %, release -2.6 .. +4.3 % of
 // the settings. A step that moves the offset by a few hundredths of a dB at the knee's bottom waits for the

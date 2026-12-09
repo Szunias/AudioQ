@@ -219,7 +219,7 @@ public:
 
     /** Number of passes of inverse(): packing, for n >= 2 kTiledMin the bit-reversal permutation, the complex FFT
         passes, unpacking. Packing and permutation are cut into `parts` slices (one per 8192 complex points), so
-        every stage touches at most about 8192 complex points. */
+        none of those stages costs more than one butterfly pass over the whole transform. */
     int inverseStages() const noexcept { return (int) passes.size() + 1 + (tiled ? 2 * parts : parts); }
 
     /** Stage s of inverse(): the first stages read the input bins, the last one writes `out`. Running the stages
@@ -244,7 +244,8 @@ public:
     }
 
     /** Relative cost of inverseStage (s) per point of the transform, in units of one butterfly pass (measured,
-        x86-64 SSE2: the packing and the permutation move data in a cache-unfriendly order). */
+        x86-64 SSE2, inside the engine with caches as process() leaves them: the packing and the permutation move
+        data in a cache-unfriendly order). */
     double inverseStageCost (int s) const noexcept
     {
         if (s < parts) return (tiled ? 1.7 : 2.5) / parts;

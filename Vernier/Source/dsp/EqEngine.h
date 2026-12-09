@@ -107,6 +107,9 @@ public:
 private:
     void run()
     {
+        // polls (the audio thread never signals: no syscall on its side). 2 ms while bands are being edited,
+        // 20 ms once nothing has been asked for a while (many idle instances cost next to nothing)
+        int idle = 0;
         while (! quit.load (std::memory_order_relaxed))
         {
             bool worked = false;
@@ -117,7 +120,8 @@ private:
                 j.state.store (kDone, std::memory_order_release);
                 worked = true;
             }
-            if (! worked) std::this_thread::sleep_for (std::chrono::milliseconds (2));
+            idle = worked ? 0 : std::min (idle + 1, 1000);
+            if (! worked) std::this_thread::sleep_for (std::chrono::milliseconds (idle < 250 ? 2 : 20));
         }
     }
 
