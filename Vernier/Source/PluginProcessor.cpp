@@ -409,7 +409,8 @@ void VernierAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
 // and the APVTS ignores changes within a float epsilon, so after replaceState() a parameter can sit an ulp or
 // two away from where it was saved (a 26 kHz band a few hundredths of a hertz). A state this plugin wrote
 // carries the exact normalised value the host saw and the exact plain value the DSP read; both are put back
-// as they were. Only when they agree with the plain "value" (a hand-edited or foreign state keeps that).
+// as they were. Each only when it matches the plain "value" to within those few ulps: anything further is a
+// hand edit or a foreign state, and the plain value (already in place) stands.
 void VernierAudioProcessor::restoreExactly (const juce::ValueTree& c)
 {
     if (! c.hasType ("PARAM") || ! c.hasProperty ("value")) return;
@@ -417,36 +418,44 @@ void VernierAudioProcessor::restoreExactly (const juce::ValueTree& c)
     auto* p = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (id));
     auto* raw = apvts.getRawParameterValue (id);
     if (p == nullptr || raw == nullptr) return;
+    const auto& range = p->getNormalisableRange();
     const double v = c.getProperty ("value");
-    const auto agrees = [&] (double x) { return std::isfinite (x) && std::abs (x - v) <= 1.0e-3 * std::max (1.0, std::abs (v)); };
+    const double tol = 16.0 * (double) std::numeric_limits<float>::epsilon()
+                     * std::max (std::abs (v), 1.0e-6 * (double) (range.end - range.start));
+    const auto agrees = [&] (double x) { return std::isfinite (x) && std::abs (x - v) <= tol; };
 
     if (c.hasProperty ("norm"))
     {
         const double n = c.getProperty ("norm");
-        if (std::isfinite (n) && n >= 0.0 && n <= 1.0 && agrees (p->convertFrom0to1 ((float) n)))
+        const float target = (float) n;
+        if (std::isfinite (n) && n >= 0.0 && n <= 1.0 && agrees (p->convertFrom0to1 (target))
+            && ! juce::exactlyEqual (p->getValue(), target))
         {
-            // setValue() keeps convertFrom0to1 (x) and getValue() reports convertTo0to1 of that, so look for
-            // an x near n whose round trip lands exactly on n (n itself almost always does)
-            const float target = (float) n;
-            const auto lands = [&] (float x) { return juce::exactlyEqual (p->convertTo0to1 (p->convertFrom0to1 (x)), target); };
-            float best = target, up = target, down = target;
-            for (int k = 0; k < 64 && ! lands (best); ++k)
+            // setValue (x) keeps convertFrom0to1 (x) and getValue() reports convertTo0to1 of that: look for an
+            // x near n whose round trip lands exactly on n (n itself almost always does), else the nearest
+            const auto miss = [&] (float x) { return std::abs (p->convertTo0to1 (p->convertFrom0to1 (x)) - target); };
+            float best = target, bestMiss = miss (target), up = target, down = target;
+            for (int k = 0; k < 64 && bestMiss > 0.0f; ++k)
             {
                 up = std::nextafter (up, 1.0f);
                 down = std::nextafter (down, 0.0f);
-                best = lands (up) ? up : lands (down) ? down : target;
+                for (const float x : { up, down })
+                    if (const float m = miss (x); m < bestMiss) { best = x; bestMiss = m; }
             }
-            if (! juce::exactlyEqual (p->getValue(), target))
-                p->setValueNotifyingHost (best);
+            p->setValueNotifyingHost (best);
         }
     }
 
     if (c.hasProperty ("raw"))
     {
+        // only where the adapter's own invariant holds (the raw value is convertFrom0to1 (getValue()) up to its
+        // epsilon gate), and never over a value that host automation wrote meanwhile: compare-exchange against
+        // what the restore itself left there
         const double r = c.getProperty ("raw");
-        const auto& range = p->getNormalisableRange();
-        if (agrees (r) && r >= (double) range.start && r <= (double) range.end)
-            raw->store ((float) r);
+        float expected = raw->load();
+        if (agrees (r) && r >= (double) range.start && r <= (double) range.end
+            && juce::approximatelyEqual ((float) r, p->convertFrom0to1 (p->getValue())))
+            raw->compare_exchange_strong (expected, (float) r);
     }
 }
 

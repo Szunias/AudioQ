@@ -15,6 +15,22 @@ namespace
                  [] (float start, float end, float x) { return jlimit (start, end, x); } };
     }
 
+    // A float parameter whose default setValue() can reproduce: AudioParameterFloat keeps only values of the
+    // form convertFrom0to1 (x), and a default outside that set (band 10's 372.707642 Hz) cannot be returned to
+    // bit for bit once the parameter has moved, so a saved untouched band would not restore exactly. The
+    // default is moved onto the set (by under a float ulp; the APVTS already played that value).
+    std::unique_ptr<AudioParameterFloat> floatParam (const ParameterID& id, const String& name, NormalisableRange<float> range,
+                                                     float def, const AudioParameterFloatAttributes& attributes = {})
+    {
+        for (int k = 0; k < 4; ++k)
+        {
+            const float d = range.convertFrom0to1 (range.convertTo0to1 (def));
+            if (exactlyEqual (d, def)) break;
+            def = d;
+        }
+        return std::make_unique<AudioParameterFloat> (id, name, range, def, attributes);
+    }
+
     AudioParameterFloatAttributes msAttr()
     {
         return AudioParameterFloatAttributes().withLabel ("ms")
@@ -36,17 +52,17 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
         group->addChild (std::make_unique<AudioParameterBool> (ParameterID { bandId (b, ids::used), 1 }, n + "Used", false));
         group->addChild (std::make_unique<AudioParameterBool> (ParameterID { bandId (b, ids::on), 1 }, n + "Enabled", true));
         group->addChild (std::make_unique<AudioParameterChoice> (ParameterID { bandId (b, ids::shape), 1 }, n + "Shape", shapeNames(), 0));
-        group->addChild (std::make_unique<AudioParameterFloat> (ParameterID { bandId (b, ids::freq), 1 }, n + "Frequency",
+        group->addChild (floatParam (ParameterID { bandId (b, ids::freq), 1 }, n + "Frequency",
             logRange (10.0f, 30000.0f), defaultFreq (b),
             AudioParameterFloatAttributes().withLabel ("Hz")
                 .withStringFromValueFunction ([] (float v, int) { return freqText (v); })
                 .withValueFromStringFunction (freqFromText)));
-        group->addChild (std::make_unique<AudioParameterFloat> (ParameterID { bandId (b, ids::gain), 1 }, n + "Gain",
+        group->addChild (floatParam (ParameterID { bandId (b, ids::gain), 1 }, n + "Gain",
             NormalisableRange<float> (-30.0f, 30.0f, 0.0f), 0.0f,
             AudioParameterFloatAttributes().withLabel ("dB")
                 .withStringFromValueFunction ([] (float v, int) { return dbText (v, 2); })
                 .withValueFromStringFunction ([] (const String& t) { return jlimit (-30.0f, 30.0f, firstNumber (t)); })));
-        group->addChild (std::make_unique<AudioParameterFloat> (ParameterID { bandId (b, ids::q), 1 }, n + "Q",
+        group->addChild (floatParam (ParameterID { bandId (b, ids::q), 1 }, n + "Q",
             logRange (0.025f, 40.0f), 1.0f,
             AudioParameterFloatAttributes()
                 .withStringFromValueFunction ([] (float v, int) { return String (v, v < 1.0f ? 3 : 2); })
@@ -54,24 +70,24 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
         group->addChild (std::make_unique<AudioParameterChoice> (ParameterID { bandId (b, ids::slope), 1 }, n + "Slope", slopeNames(), 1));
         group->addChild (std::make_unique<AudioParameterChoice> (ParameterID { bandId (b, ids::place), 1 }, n + "Placement", placeNames(), 0));
         group->addChild (std::make_unique<AudioParameterBool> (ParameterID { bandId (b, ids::dyn), 1 }, n + "Dynamic", false));
-        group->addChild (std::make_unique<AudioParameterFloat> (ParameterID { bandId (b, ids::range), 1 }, n + "Dynamic Range",
+        group->addChild (floatParam (ParameterID { bandId (b, ids::range), 1 }, n + "Dynamic Range",
             NormalisableRange<float> (-30.0f, 30.0f, 0.0f), -6.0f,
             AudioParameterFloatAttributes().withLabel ("dB")
                 .withStringFromValueFunction ([] (float v, int) { return dbText (v); })
                 .withValueFromStringFunction ([] (const String& t) { return jlimit (-30.0f, 30.0f, firstNumber (t)); })));
-        group->addChild (std::make_unique<AudioParameterFloat> (ParameterID { bandId (b, ids::thresh), 1 }, n + "Threshold",
+        group->addChild (floatParam (ParameterID { bandId (b, ids::thresh), 1 }, n + "Threshold",
             NormalisableRange<float> (-80.0f, 0.0f, 0.0f), -24.0f,
             AudioParameterFloatAttributes().withLabel ("dBFS")
                 .withStringFromValueFunction ([] (float v, int) { return String (v, 1) + " dBFS"; })
                 .withValueFromStringFunction ([] (const String& t) { return jlimit (-80.0f, 0.0f, firstNumber (t)); })));
-        group->addChild (std::make_unique<AudioParameterFloat> (ParameterID { bandId (b, ids::ratio), 1 }, n + "Ratio",
+        group->addChild (floatParam (ParameterID { bandId (b, ids::ratio), 1 }, n + "Ratio",
             logRange (1.0f, 20.0f), 4.0f,
             AudioParameterFloatAttributes()
                 .withStringFromValueFunction ([] (float v, int) { return v >= 19.95f ? String ("inf : 1") : String (v, 1) + " : 1"; })
                 .withValueFromStringFunction ([] (const String& t) { return t.containsIgnoreCase ("inf") ? 20.0f : jlimit (1.0f, 20.0f, firstNumber (t)); })));
-        group->addChild (std::make_unique<AudioParameterFloat> (ParameterID { bandId (b, ids::attack), 1 }, n + "Attack",
+        group->addChild (floatParam (ParameterID { bandId (b, ids::attack), 1 }, n + "Attack",
             logRange (0.1f, 300.0f), 10.0f, msAttr()));
-        group->addChild (std::make_unique<AudioParameterFloat> (ParameterID { bandId (b, ids::release), 1 }, n + "Release",
+        group->addChild (floatParam (ParameterID { bandId (b, ids::release), 1 }, n + "Release",
             logRange (5.0f, 3000.0f), 150.0f, msAttr()));
         group->addChild (std::make_unique<AudioParameterChoice> (ParameterID { bandId (b, ids::sc), 1 }, n + "Side-chain",
             StringArray { "Internal", "External" }, 0));
@@ -80,17 +96,17 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     }
 
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { ids::mode, 1 }, "Processing Mode", modeNames(), 0));
-    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ids::gainScale, 1 }, "Gain Scale",
+    layout.add (floatParam (ParameterID { ids::gainScale, 1 }, "Gain Scale",
         NormalisableRange<float> (-100.0f, 200.0f, 0.0f), 100.0f,
         AudioParameterFloatAttributes().withLabel ("%")
             .withStringFromValueFunction ([] (float v, int) { return String (roundToInt (v)) + " %"; })
             .withValueFromStringFunction ([] (const String& t) { return jlimit (-100.0f, 200.0f, firstNumber (t)); })));
-    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ids::outGain, 1 }, "Output Gain",
+    layout.add (floatParam (ParameterID { ids::outGain, 1 }, "Output Gain",
         NormalisableRange<float> (-36.0f, 36.0f, 0.0f), 0.0f,
         AudioParameterFloatAttributes().withLabel ("dB")
             .withStringFromValueFunction ([] (float v, int) { return dbText (v, 2); })
             .withValueFromStringFunction ([] (const String& t) { return jlimit (-36.0f, 36.0f, firstNumber (t)); })));
-    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ids::outPan, 1 }, "Output Pan",
+    layout.add (floatParam (ParameterID { ids::outPan, 1 }, "Output Pan",
         NormalisableRange<float> (-100.0f, 100.0f, 0.0f), 0.0f,
         AudioParameterFloatAttributes()
             .withStringFromValueFunction ([] (float v, int)

@@ -838,6 +838,46 @@ void v8Robustness()
                 worst < 0.4e-3 * cpuGateScale() && switches >= 3 * (quick ? 3 : 5),
                 "worst " + juce::String (worst * 1.0e3, 3) + " ms, mean " + juce::String (mean * 1.0e6, 1) + " us, refined at rest " + juce::String (switches));
     }
+    {
+        // 24 of the costliest bands (steep notches near and above Nyquist) set at once, then left alone: all of
+        // them settle together. Their refined designs are scheduled a slot apart and made by the worker, so in
+        // real time no block comes near its period, and the output is the very same as an offline render
+        // (which makes every design on the audio thread when it is due)
+        const auto render = [&] (bool offline, double& worstSeconds)
+        {
+            Rig rig (48000.0, 512);
+            if (offline)
+            {
+                rig.p->setNonRealtime (true);
+                rig.p->prepareToPlay (rig.sr, rig.block);
+            }
+            for (int b = 0; b < vernier::kNumBands; ++b)
+                rig.band (b, 5, (b % 2) ? 23000.0f + 200.0f * (float) b : 18000.0f + 10.0f * (float) b, 0.0f,
+                          (b % 2) ? 8.0f : 2.0f, (b % 2) ? 7 : 9);
+            const auto n = noise (rig.sr, quick ? 0.6 : 1.2, 0.3f, 21);
+            Vec outL;
+            worstSeconds = 0.0;
+            for (size_t pos = 0; pos + 512 <= n.size(); pos += 512)
+            {
+                const Vec in (n.begin() + (long) pos, n.begin() + (long) pos + 512);
+                const double t0 = threadSeconds();
+                const auto out = rig.run (in, in);
+                worstSeconds = std::max (worstSeconds, threadSeconds() - t0);
+                outL.insert (outL.end(), out.first.begin(), out.first.end());
+                if (! offline) juce::Thread::sleep (10);   // about real time (a block is 10.7 ms)
+            }
+            return std::make_pair (outL, rig.p->getRefinedBandCount());
+        };
+        double worstRt = 0.0, worstOffline = 0.0;
+        const auto rt = render (false, worstRt);
+        const auto off = render (true, worstOffline);
+        const bool same = rt.first.size() == off.first.size()
+                       && std::memcmp (rt.first.data(), off.first.data(), rt.first.size() * sizeof (float)) == 0;
+        report ("V8", "24 steep bands settling at once, 512-sample blocks in real time: every block < 40 % of its period (10.7 ms), output identical to an offline render",
+                worstRt < 0.4 * (512.0 / 48000.0) * cpuGateScale() && same && rt.second > 0,
+                "worst " + juce::String (worstRt * 1.0e3, 2) + " ms (offline: " + juce::String (worstOffline * 1.0e3, 2)
+                + " ms), refined " + juce::String (rt.second) + (same ? ", identical" : ", OUTPUT DIFFERS"));
+    }
 }
 
 void v9Editor()

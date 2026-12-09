@@ -126,6 +126,10 @@ Requirements:
     parameters have been still for a few control steps, computes it on a worker thread (in place when
     rendering offline), and switches to it (and away from it when the band moves again) by a 64-sample
     cross-fade from the running cascade to a copy of the new one pre-rolled over the band's recent input.
+    The switch sample is fixed when the request is made: 50 ms (at least two host blocks) later, and bands
+    that settle together are a 6 ms slot apart; the worker takes them earliest-due first, and should it still
+    be late the audio thread makes the design itself at that sample. The output therefore never depends on
+    thread timing (a real-time render equals an offline one) and the worker keeps ahead of the switches.
     Keep the worst case per call within a few milliseconds (offline renders and the worker pay for it) and the
     section count fixed per shape and slope (the same layout refined or not).
 - All poles strictly inside the unit circle for every allowed parameter combination at 44.1 .. 384 kHz.
