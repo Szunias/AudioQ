@@ -381,14 +381,19 @@ void VernierAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
     abStates[(size_t) abSlot] = captureSound();
     auto state = apvts.copyState();
     // exact recall: the plain values in the state go through a float round trip of the (skewed) normalised
-    // ranges on restore, which moves a 26 kHz band by a few hundredths of a hertz; the normalised value is
-    // stored too and restored as is
+    // ranges on restore, which moves a 26 kHz band by a few hundredths of a hertz. The normalised value the
+    // host sees and the plain value the DSP reads are stored too (both exact in a double) and restored as is.
     for (int i = 0; i < state.getNumChildren(); ++i)
     {
         auto c = state.getChild (i);
         if (c.hasType ("PARAM"))
-            if (auto* p = apvts.getParameter (c.getProperty ("id").toString()))
+        {
+            const auto id = c.getProperty ("id").toString();
+            if (auto* p = apvts.getParameter (id))
                 c.setProperty ("norm", (double) p->getValue(), nullptr);
+            if (auto* raw = apvts.getRawParameterValue (id))
+                c.setProperty ("raw", (double) raw->load(), nullptr);
+        }
     }
     auto ab = state.getOrCreateChildWithName ("AB", nullptr);
     ab.removeAllChildren (nullptr);
@@ -398,6 +403,51 @@ void VernierAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
     if (presets) state.setProperty ("preset", presets->getCurrentName(), nullptr);
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, dest);
+}
+
+// The plain value of a skewed range does not survive the float round trip through its normalised value,
+// and the APVTS ignores changes within a float epsilon, so after replaceState() a parameter can sit an ulp or
+// two away from where it was saved (a 26 kHz band a few hundredths of a hertz). A state this plugin wrote
+// carries the exact normalised value the host saw and the exact plain value the DSP read; both are put back
+// as they were. Only when they agree with the plain "value" (a hand-edited or foreign state keeps that).
+void VernierAudioProcessor::restoreExactly (const juce::ValueTree& c)
+{
+    if (! c.hasType ("PARAM") || ! c.hasProperty ("value")) return;
+    const auto id = c.getProperty ("id").toString();
+    auto* p = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (id));
+    auto* raw = apvts.getRawParameterValue (id);
+    if (p == nullptr || raw == nullptr) return;
+    const double v = c.getProperty ("value");
+    const auto agrees = [&] (double x) { return std::isfinite (x) && std::abs (x - v) <= 1.0e-3 * std::max (1.0, std::abs (v)); };
+
+    if (c.hasProperty ("norm"))
+    {
+        const double n = c.getProperty ("norm");
+        if (std::isfinite (n) && n >= 0.0 && n <= 1.0 && agrees (p->convertFrom0to1 ((float) n)))
+        {
+            // setValue() keeps convertFrom0to1 (x) and getValue() reports convertTo0to1 of that, so look for
+            // an x near n whose round trip lands exactly on n (n itself almost always does)
+            const float target = (float) n;
+            const auto lands = [&] (float x) { return juce::exactlyEqual (p->convertTo0to1 (p->convertFrom0to1 (x)), target); };
+            float best = target, up = target, down = target;
+            for (int k = 0; k < 64 && ! lands (best); ++k)
+            {
+                up = std::nextafter (up, 1.0f);
+                down = std::nextafter (down, 0.0f);
+                best = lands (up) ? up : lands (down) ? down : target;
+            }
+            if (! juce::exactlyEqual (p->getValue(), target))
+                p->setValueNotifyingHost (best);
+        }
+    }
+
+    if (c.hasProperty ("raw"))
+    {
+        const double r = c.getProperty ("raw");
+        const auto& range = p->getNormalisableRange();
+        if (agrees (r) && r >= (double) range.start && r <= (double) range.end)
+            raw->store ((float) r);
+    }
 }
 
 void VernierAudioProcessor::setStateInformation (const void* data, int size)
@@ -417,16 +467,7 @@ void VernierAudioProcessor::setStateInformation (const void* data, int size)
     }
     apvts.replaceState (tree);
     for (int i = 0; i < tree.getNumChildren(); ++i)
-    {
-        const auto c = tree.getChild (i);
-        if (! c.hasType ("PARAM") || ! c.hasProperty ("norm") || ! c.hasProperty ("value")) continue;
-        auto* p = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (c.getProperty ("id").toString()));
-        const double n = c.getProperty ("norm"), v = c.getProperty ("value");
-        if (p == nullptr || ! std::isfinite (n) || n < 0.0 || n > 1.0) continue;
-        // only when it agrees with the plain value (a hand-edited or foreign state keeps its plain value)
-        if (std::abs ((double) p->convertFrom0to1 ((float) n) - v) <= 1.0e-3 * std::max (1.0, std::abs (v)))
-            p->setValueNotifyingHost ((float) n);
-    }
+        restoreExactly (tree.getChild (i));
     auto ab = apvts.state.getChildWithName ("AB");
     if (ab.isValid() && ab.getNumChildren() == 2)
     {

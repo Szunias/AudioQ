@@ -346,7 +346,10 @@ int main (int argc, char** argv)
         plugin->releaseResources();
         expect (finite, "finite output under parameter fuzzing");
         std::printf ("  peak under fuzz %.3f (%.1f dBFS)\n", peak, juce::Decibels::gainToDecibels (peak));
-        expect (peak < 16.0f, "bounded output under parameter fuzzing");
+        // Random settings stack up to 24 bands of +30 dB with output gain on top, so a loud but correct
+        // result reaches tens of dBFS; what this catches is a filter that diverges (it would run away to
+        // 1e5 within a few blocks). VernierTests V8 holds every block to the bound its settings allow.
+        expect (peak < 1.0e5f, "no runaway output under parameter fuzzing (peak below 100 dBFS)");
 
         for (auto* p : params)
             p->setValueNotifyingHost (p->getDefaultValue());

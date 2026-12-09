@@ -22,10 +22,14 @@
 //     as kRegistrySilenceDb (the analyser's reading of silence), anything above kRegistryCeilingDb (+inf included)
 //     as kRegistryCeilingDb, and a null spectrum as silence. A publish with a non-finite time is ignored.
 //
-// "Process-wide" means one table per loaded plug-in binary: instance() is an inline function with a function-local
-// static, which the one-definition rule makes a single object across all translation units that link into it.
-// The table is constructed by the first call to instance() (an instance's constructor, which calls add()), so it
-// is destroyed after every instance that registered itself, even one with static storage duration.
+// "Process-wide" means one table per loaded plug-in binary: instance() is an inline function with function-local
+// statics, which the one-definition rule makes a single object across all translation units that link into it.
+// The table is built in static storage by the first call to instance() and is never destroyed (the "no-destructor"
+// singleton, as absl::NoDestructor): a destructor would be registered with atexit at that first call, so it would
+// run before the destructors of every static object constructed earlier, such as a host's list of plug-in
+// instances that exit() tears down, and their remove() would then reach a freed table. The table needs no clean-up
+// at exit (no handles, no threads), and remove() gives its slot storage back when the last instance removes
+// itself, so a binary unloaded with no instance alive leaves nothing behind.
 //
 // Registry bins: 256 cells of equal width on a log axis that tile 20 Hz .. 20 kHz exactly. Bin i spans
 // [20 * 1000^(i / 256), 20 * 1000^((i + 1) / 256)] Hz (1 / 25.7 octave) and binFrequency (i) is the geometric mean
@@ -50,6 +54,7 @@
 #include <cmath>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -92,11 +97,15 @@ public:
 
     static InstanceRegistry& instance()
     {
-        static InstanceRegistry registry;   // initialised once, thread-safe (C++11 [stmt.dcl]/4)
-        return registry;
+        // Constructed in place in static storage, never destroyed (see the top of this file). The buffer is
+        // zero-initialised at load time and the pointer is initialised once, thread-safe (C++11 [stmt.dcl]/4);
+        // neither has a destructor to register.
+        alignas (InstanceRegistry) static unsigned char storage[sizeof (InstanceRegistry)];
+        static InstanceRegistry* const registry = new (storage) InstanceRegistry();
+        return *registry;
     }
 
-    ~InstanceRegistry() = default;
+    ~InstanceRegistry() = default;   // runs only for the unit test's isolated tables, never for instance()
     InstanceRegistry (const InstanceRegistry&) = delete;
     InstanceRegistry& operator= (const InstanceRegistry&) = delete;
 
@@ -119,9 +128,12 @@ public:
 
     void remove (int id)
     {
+        std::vector<Slot> released;   // the storage given back when the table empties, freed outside the lock
         const std::lock_guard<std::mutex> lock (mutex);
         const auto it = find (id);
-        if (it != slots.end()) slots.erase (it);
+        if (it == slots.end()) return;
+        slots.erase (it);
+        if (slots.empty()) released.swap (slots);   // the table is never destroyed: hold no memory while empty
     }
 
     void rename (int id, const std::string& name)

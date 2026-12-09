@@ -8,7 +8,10 @@
 // (outside its window, or below the audible floor: an idle instance) or where they are closeDb apart, the formula
 // in between, monotonic, symmetric, invariant to a common level change, the worst of two overlapping tracks at
 // their crossing, NaN / inf safe, parameters, aliasing, determinism; no allocation in publish / remove /
-// collisionSeverity / binFrequency; CPU per call. Every check prints the measured value.
+// collisionSeverity / binFrequency; CPU per call. Teardown: instances that a host destroys from its own static
+// destructors at exit (constructed before the table) still find a live table (run in a forked child, so this test
+// process's first instance() call can come after the host's list), and the table gives its storage back when the
+// last instance leaves. Every check prints the measured value.
 #include "TestKit.h"
 #include "../../Source/dsp/Common.h"
 #include "../../Source/dsp/Registry.h"
@@ -26,6 +29,14 @@
 #include <thread>
 #include <vector>
 
+#if defined (__unix__) || defined (__APPLE__)
+ #include <sys/wait.h>
+ #include <unistd.h>
+ #define REGISTRY_TEST_FORK 1
+#else
+ #define REGISTRY_TEST_FORK 0
+#endif
+
 using namespace vernier::dsp;
 
 #if defined (__SANITIZE_THREAD__) || defined (__SANITIZE_ADDRESS__)
@@ -40,9 +51,12 @@ using namespace vernier::dsp;
 #endif
 
 //======================================================================================================================
-// allocation counter (counted only while the main thread alone runs)
+// allocation counter (counted only while the main thread alone runs) and a watch on one block: gWatchFreed is set
+// when the block at gWatch is deleted (the teardown test watches the table's slot storage)
 static std::atomic<long long> gAllocs { 0 };
 static std::atomic<bool> gCounting { false };
+static std::atomic<void*> gWatch { nullptr };
+static std::atomic<bool> gWatchFreed { false };
 
 // malloc / free through opaque pointers so the compiler does not pair the inlined free() with this operator new
 static void* (*volatile gMalloc) (std::size_t) = std::malloc;
@@ -54,8 +68,13 @@ void* operator new (std::size_t n)
     if (void* p = gMalloc (n != 0 ? n : 1)) return p;
     throw std::bad_alloc();
 }
-void operator delete (void* p) noexcept { gFree (p); }
-void operator delete (void* p, std::size_t) noexcept { gFree (p); }
+static void release (void* p) noexcept
+{
+    if (p != nullptr && p == gWatch.load (std::memory_order_relaxed)) gWatchFreed.store (true, std::memory_order_relaxed);
+    gFree (p);
+}
+void operator delete (void* p) noexcept { release (p); }
+void operator delete (void* p, std::size_t) noexcept { release (p); }
 
 //======================================================================================================================
 // test access: isolated tables (the singleton is shared by the whole test) and id exhaustion
@@ -66,6 +85,8 @@ struct RegistryTestAccess
     static std::unique_ptr<InstanceRegistry> make() { return std::unique_ptr<InstanceRegistry> (new InstanceRegistry()); }
     static void setNextId (InstanceRegistry& r, long long next) { const std::lock_guard<std::mutex> l (r.mutex); r.nextId = next; }
     static size_t size (InstanceRegistry& r) { const std::lock_guard<std::mutex> l (r.mutex); return r.slots.size(); }
+    static size_t capacity (InstanceRegistry& r) { const std::lock_guard<std::mutex> l (r.mutex); return r.slots.capacity(); }
+    static void* storage (InstanceRegistry& r) { const std::lock_guard<std::mutex> l (r.mutex); return r.slots.data(); }
 };
 } // namespace vernier::dsp
 
@@ -151,6 +172,138 @@ int violations (const std::vector<Entry>& list, int excludeId)
     return bad;
 }
 } // namespace
+
+//======================================================================================================================
+// Teardown order. A host may keep its plug-in instances in a static list that exit() destroys, and that list can be
+// constructed before the plug-in's first instance() call (the list exists before the binary is loaded). exit()
+// runs destructors in the reverse order of construction (C++17 [basic.start.term]/3), so anything the table
+// registered at that first call is torn down before the list, and the instances' remove() must still find a live
+// table. The child process of runExitScenario() plays that host: its list is a function-local static built before
+// the child's first instance() call, holds three published instances and is destroyed by exit(). Its destructor
+// first asks whether the table's slot storage was already freed (the watch above), touches the table only if not
+// (otherwise it would be a use after free), then removes the instances and reports through a pipe.
+namespace
+{
+struct ExitReport
+{
+    bool ran = false;                    // the child reported (fork available, report parsed, clean exit)
+    int status = -1;                     // the child's exit status (-1: did not exit normally)
+    int freedEarly = -1;                 // 1: the table's storage was freed before the host's instances left
+    long before = -1, after = -1, listed = -1;   // entries before / after the removes, entries others() lists after
+    int released = -1;                   // 1: the last remove freed the slot storage and left no capacity
+};
+
+#if REGISTRY_TEST_FORK
+struct ExitTimeHost
+{
+    int fd = -1;
+    std::vector<int> ids;
+
+    ~ExitTimeHost()
+    {
+        const bool freedEarly = gWatchFreed.load();
+        long before = -1, after = -1, listed = -1;
+        bool released = false;
+        if (! freedEarly)
+        {
+            auto& reg = InstanceRegistry::instance();
+            before = (long) RegistryTestAccess::size (reg);
+            for (int id : ids) reg.remove (id);
+            after = (long) RegistryTestAccess::size (reg);
+            listed = (long) reg.others (-1, 1.0, std::numeric_limits<double>::infinity()).size();
+            released = gWatchFreed.load() && RegistryTestAccess::capacity (reg) == 0;
+        }
+        char line[128];
+        const int n = std::snprintf (line, sizeof line, "%d %ld %ld %ld %d\n", freedEarly ? 1 : 0, before, after, listed, released ? 1 : 0);
+        if (fd >= 0 && n > 0)
+        {
+            const ssize_t written = write (fd, line, (size_t) n);
+            (void) written;
+            close (fd);
+        }
+    }
+};
+#endif
+
+/** Must run before this process's first instance() call (the start of main), with no other thread alive. */
+ExitReport runExitScenario()
+{
+    ExitReport report;
+#if REGISTRY_TEST_FORK
+    int fds[2];
+    if (pipe (fds) != 0) return report;
+    std::fflush (stdout);
+    std::fflush (stderr);
+    const pid_t pid = fork();
+    if (pid < 0) { close (fds[0]); close (fds[1]); return report; }
+    if (pid == 0)
+    {
+        close (fds[0]);
+        static ExitTimeHost host;   // constructed now, before the first instance() call in this process
+        host.fd = fds[1];
+        auto& reg = InstanceRegistry::instance();
+        for (int i = 0; i < 3; ++i)
+        {
+            host.ids.push_back (reg.add ("exit " + std::to_string (i)));
+            reg.publish (host.ids.back(), flat (-20.0f).data(), flat (-30.0f).data(), 1.0);
+        }
+        gWatch = RegistryTestAccess::storage (reg);
+        std::exit (0);   // destroys the statics in reverse order of construction: the host's list last
+    }
+    close (fds[1]);
+    std::string text;
+    char buf[256];
+    ssize_t got;
+    while ((got = read (fds[0], buf, sizeof buf)) > 0) text.append (buf, (size_t) got);
+    close (fds[0]);
+    int wstatus = 0;
+    if (waitpid (pid, &wstatus, 0) == pid && WIFEXITED (wstatus)) report.status = WEXITSTATUS (wstatus);
+    report.ran = std::sscanf (text.c_str(), "%d %ld %ld %ld %d", &report.freedEarly, &report.before, &report.after,
+                              &report.listed, &report.released) == 5;
+#endif
+    return report;
+}
+} // namespace
+
+static void testTeardown (const ExitReport& r)
+{
+    std::printf ("Teardown: instances removed by a host's static destructors at exit\n");
+    if (! REGISTRY_TEST_FORK)
+    {
+        testkit::check (true, "exit-time teardown (forked host)", "skipped: no fork() on this platform");
+    }
+    else
+    {
+        testkit::check (r.ran && r.status == 0 && r.freedEarly == 0 && r.before == 3 && r.after == 0 && r.listed == 0,
+                        "a host list built before the table and destroyed by exit() removes its instances from a live table",
+                        "child reported %s, exit status %d; table storage freed before the host's teardown: %s; entries %ld -> %ld after 3 removes, %ld listed",
+                        r.ran ? "yes" : "no", r.status, r.freedEarly == 1 ? "YES (use after free)" : r.freedEarly == 0 ? "no" : "-",
+                        r.before, r.after, r.listed);
+        testkit::check (r.ran && r.released == 1, "the last remove at exit gives the table's storage back (nothing left on unload)",
+                        "storage freed and capacity 0: %s", r.released == 1 ? "yes" : "no");
+    }
+
+    // the same on an isolated table, portable: storage is kept while any entry lives, given back when the last
+    // leaves (without allocating), and the table works as before afterwards
+    auto t = RegistryTestAccess::make();
+    const int a = t->add ("a"), b = t->add ("b"), c = t->add ("c");
+    t->remove (b);
+    const size_t capWhileUsed = RegistryTestAccess::capacity (*t);
+    t->remove (a);
+    gAllocs = 0; gCounting = true;
+    t->remove (c);
+    gCounting = false;
+    const long long allocs = gAllocs.load();
+    const size_t capEmpty = RegistryTestAccess::capacity (*t);
+    t->remove (c); t->remove (-1);
+    const int d = t->add ("d");
+    t->publish (d, flat (-6.0f).data(), flat (-7.0f).data(), 1.0);
+    const auto list = t->others (-1, 1.0);
+    testkit::check (capWhileUsed >= 2 && capEmpty == 0 && allocs == 0 && d > c && list.size() == 1 && list[0].id == d && list[0].name == "d",
+                    "emptying the table frees its storage without allocating; later adds work (ids keep rising)",
+                    "capacity %zu with 2 entries, %zu when empty; %lld allocations in the last remove; new id %d (last %d), %d listed",
+                    capWhileUsed, capEmpty, allocs, d, c, (int) list.size());
+}
 
 //======================================================================================================================
 static void testBins()
@@ -716,6 +869,8 @@ static void testAllocationAndCpu()
 
 int main()
 {
+    const ExitReport exitReport = runExitScenario();   // first: before any instance() call or thread in this process
+    testTeardown (exitReport);
     testBins();
     testSingleton();
     testLifecycle();

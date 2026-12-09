@@ -125,6 +125,7 @@ public:
 
     /** All parameters that make the sound (not bypass / mode / output) as a value tree, and back. */
     juce::ValueTree captureSound() const;
+    void restoreExactly (const juce::ValueTree& paramState);
     void restoreSound (const juce::ValueTree&, const juce::String& undoName);
 
 private:

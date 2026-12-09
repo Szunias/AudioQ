@@ -79,6 +79,7 @@ public:
     struct Job
     {
         std::atomic<int> state { kFree };
+        uint32_t ticket = 0;                    // which request of its band this is (a newer one makes it stale)
         dsp::BandSpec spec;
         double sampleRate = 48000.0;
         dsp::SectionList result;
@@ -150,6 +151,7 @@ public:
         scratchIn.assign ((size_t) 2, std::vector<double> ((size_t) maxBlockSize, 0.0));
         soloBuf.assign ((size_t) numCh, std::vector<float> ((size_t) maxBlockSize, 0.0f));
 
+        refineDelay = (int) std::ceil (kRefineDelaySeconds * sr / kControl) * kControl;
         worker.stop();   // no job in flight may carry the old rate
         for (auto& b : bands) b = BandState {};
         for (auto& d : dyn) { d.prepare (sr); d.reset(); }
@@ -177,16 +179,18 @@ public:
         reset();
     }
 
-    /** Offline rendering (and tests): refined designs are computed in place, at the sample they are wanted, so the
-        output does not depend on thread timing. Real time (the default): they come from the worker thread and the
-        band switches to them when they arrive. Call from the message thread (e.g. before prepare). */
+    /** Where refined designs are made. Either way a band switches to its refined design at the same sample (a
+        fixed delay after its parameters came to rest), so the output never depends on thread timing.
+        Real time (the default): a worker thread makes them during that delay; should it fall behind, the audio
+        thread makes the design itself when it is due. Offline (synchronous): always made in place when due, no
+        thread. Call from the message thread (e.g. before prepare). */
     void setSynchronousRefine (bool shouldBeSynchronous)
     {
         if (shouldBeSynchronous == synchronousRefine) return;
         synchronousRefine = shouldBeSynchronous;
         if (synchronousRefine) worker.stop();
         else if (! dry.empty()) worker.start();   // prepared: start now (else prepare starts it)
-        for (auto& b : bands) { b.jobPending = false; b.refineTried = false; b.still = 0; }
+        for (auto& b : bands) b.jobPending = false;
     }
     bool isSynchronousRefine() const noexcept { return synchronousRefine; }
 
@@ -344,7 +348,9 @@ private:
         dsp::BandSpec designSpec;               // what `design` was designed for (gain = effective gain)
         int still = 0;                          // control steps since the design inputs last changed
         bool refineTried = false;               // a refined design for designSpec was made (kept or not)
-        bool jobPending = false;                // the worker holds this band's job
+        bool jobPending = false;                // the worker's slot holds a job of this band (any ticket)
+        uint32_t ticket = 0;                    // the current refinement request
+        int64_t refineDue = -1;                 // sample at which the requested refined design goes in (-1: none)
         // FIR target cache
         bool gridValid = false;
         dsp::BandSpec gridSpec;
@@ -476,11 +482,14 @@ private:
         design: continuous in the parameters and microseconds to make, so the coefficients simply follow (the
         state-variable sections stay clean under modulation). Once they have been still for kSettleSteps control
         steps, the numerically refined design (closer to the analog prototype near Nyquist, but up to milliseconds
-        to make) is asked for, from the worker thread in real time or in place offline. A refined design is not
-        continuous with its neighbours, so switching to or from one is a cross-fade from the running cascade to
-        the new one, whose state is first rebuilt by running it over the band's recent input (pre-roll): two
-        settled filters, mixed. While a cross-fade runs the next redesign waits (one switch per kCrossfade). */
+        to make) is requested, and it goes in exactly refineDelay samples later: made meanwhile by the worker
+        thread, or in place if the worker has not delivered it by then (offline: always in place). A fixed switch
+        sample keeps the output independent of thread timing. A refined design is not continuous with its
+        neighbours, so switching to or from one is a cross-fade from the running cascade to the new one, whose
+        state is first rebuilt by running it over the band's recent input (pre-roll): two settled filters, mixed.
+        While a cross-fade runs the next redesign waits (one switch per kCrossfade). */
     static constexpr int kSettleSteps = 4;
+    static constexpr double kRefineDelaySeconds = 0.05;
 
     void updateCoefficients (int b, const EngineParams& p, int pos, int numPaths) noexcept
     {
@@ -498,50 +507,62 @@ private:
         s.lastDesignedGain = g; s.lastDesignedFreq = s.cur.freq; s.lastDesignedQ = s.cur.q;
         s.designSpec = spec;
         s.still = 0;
-        s.refineTried = false;     // a job still in flight is for older inputs: dropped when it returns
+        s.refineTried = false;
+        s.refineDue = -1;
+        ++s.ticket;                // a job still in flight is for older inputs: dropped when it returns
         dsp::SectionList d;
         dsp::designDigital (spec, sr, d, false);
         switchDesign (b, d, first, pos, numPaths);
     }
 
-    /** The band's inputs are unchanged: take a finished refined design, or ask for one once they have settled. */
+    /** The band's inputs are unchanged: request the refined design once they have settled, hand it to the worker
+        when its slot is free, and put it in when it is due. */
     void pollRefinement (int b, int pos, int numPaths) noexcept
     {
         auto& s = bands[(size_t) b];
         auto& job = worker.jobs[(size_t) b];
-        if (s.jobPending)
-        {
-            if (job.state.load (std::memory_order_acquire) != RefineWorker::kDone) return;
-            s.jobPending = false;
-            const bool current = sameSpec (job.spec, s.designSpec);
-            if (current)
-            {
-                s.refineTried = true;
-                if (job.result.refined) switchDesign (b, job.result, false, pos, numPaths);
-            }
-            job.state.store (RefineWorker::kFree, std::memory_order_release);
-            return;
-        }
-        if (s.refineTried || ++s.still < kSettleSteps) return;
-        if (synchronousRefine || ! worker.running())
-        {
-            s.refineTried = true;
-            dsp::SectionList d;
-            dsp::designDigital (s.designSpec, sr, d, true);
-            if (d.refined) switchDesign (b, d, false, pos, numPaths);
-            return;
-        }
-        if (job.state.load (std::memory_order_acquire) != RefineWorker::kFree) return;
-        job.spec = s.designSpec;
-        job.sampleRate = sr;
-        job.state.store (RefineWorker::kQueued, std::memory_order_release);
-        s.jobPending = true;
-    }
+        const auto now = (int64_t) (historyBase + (uint64_t) pos);
 
-    static bool sameSpec (const dsp::BandSpec& a, const dsp::BandSpec& b) noexcept
-    {
-        return a.shape == b.shape && a.slope == b.slope && dsp::same (a.freq, b.freq) && dsp::same (a.q, b.q)
-            && dsp::same (a.gainDb, b.gainDb);
+        // a finished job of an older request frees the slot
+        if (s.jobPending && job.ticket != s.ticket && job.state.load (std::memory_order_acquire) == RefineWorker::kDone)
+        {
+            job.state.store (RefineWorker::kFree, std::memory_order_release);
+            s.jobPending = false;
+        }
+
+        if (s.refineDue < 0)
+        {
+            if (s.refineTried || ++s.still < kSettleSteps) return;
+            s.refineDue = now + (int64_t) refineDelay;
+        }
+
+        // hand the request to the worker as soon as its slot is free (real time only)
+        if (! s.jobPending && ! synchronousRefine && worker.running()
+            && job.state.load (std::memory_order_acquire) == RefineWorker::kFree)
+        {
+            job.ticket = s.ticket;
+            job.spec = s.designSpec;
+            job.sampleRate = sr;
+            job.state.store (RefineWorker::kQueued, std::memory_order_release);
+            s.jobPending = true;
+        }
+
+        if (now < s.refineDue) return;
+
+        // due: the worker's design if it is ready, else made here (identical either way: deterministic design)
+        s.refineDue = -1;
+        s.refineTried = true;
+        if (s.jobPending && job.ticket == s.ticket && job.state.load (std::memory_order_acquire) == RefineWorker::kDone)
+        {
+            job.state.store (RefineWorker::kFree, std::memory_order_release);
+            s.jobPending = false;
+            if (job.result.refined) switchDesign (b, job.result, false, pos, numPaths);
+            return;
+        }
+        if (s.jobPending && job.ticket == s.ticket) ++s.ticket;   // the worker's late copy is dropped when it returns
+        dsp::SectionList d;
+        dsp::designDigital (s.designSpec, sr, d, true);
+        if (d.refined) switchDesign (b, d, false, pos, numPaths);
     }
 
     /** Puts design d in place: a plain coefficient update when both designs are closed-form (or nothing has run
@@ -1045,6 +1066,7 @@ private:
     double agTarget = 0.0, agShown = 0.0;
     double gainScaleCur = 1.0;
     bool synchronousRefine = false;
+    int refineDelay = 2400;              // samples from a refinement request to its switch (kRefineDelaySeconds)
     RefineWorker worker;   // the gain scale as running (glides toward EngineParams::gainScale)
     std::vector<float> history;  // [band][path][kHistory] ring of each band's filter input (zero-latency path)
     uint64_t historyBase = 0;    // ring position of sample 0 of the current block

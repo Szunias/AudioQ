@@ -829,7 +829,7 @@ void v8Robustness()
                 rig.run (in, in);
                 const double dt = threadSeconds() - t0;
                 if (cycle > 0) { worst = std::max (worst, dt); total += dt; ++blocks; }
-                if (! moving && k % 4 == 0) juce::Thread::sleep (1);   // resting: the worker gets its time
+                juce::Thread::sleep (1);   // about real time (a block is 1.33 ms): the worker has its time
             }
             switches += rig.p->getRefinedBandCount();
         }
