@@ -565,7 +565,12 @@ inline Biquad matchDirect (const ASection& a, double fs, double wMax) noexcept
         Biquad q; q.b0 = g; q.b1 = -2.0 * g * std::cos (wz); q.b2 = g; q.a1 = p.a1; q.a2 = p.a2;
         return q;
     }
-    return matchedNumerator (p, h0, hN, hm, wm);
+    // The third point is at most fs/4: a section close to Nyquist matched there would have DC and two nearly
+    // coincident points near Nyquist, nothing in between, and the numerator could bulge by several dB in the
+    // middle of the band (a 96 dB/oct high cut at 0.49 fs: +7 dB per section, +52 dB in all). Matched at fs/4
+    // a section stays at or below its analog magnitude there; refinement (at rest) fits the rest.
+    const double wc = std::min (wm, 0.5 * kPi);
+    return matchedNumerator (p, h0, hN, wc < wm ? a.mag (fs * wc / kTwoPi) : hm, wc);
 }
 
 /** The inverse section (numerator and denominator swapped). */
@@ -1570,16 +1575,19 @@ inline void designRegion (Shape shape, double f0, double q, double fs, bool audi
 
 /** The prototype a band above 0.49 fs is realised from at 0.49 fs (see designDigital): each resonance moved down
     to fDesign with the distance from the analog root to j 2 pi fDesign kept (sigma' = |s_root - j 2 pi fDesign|,
-    Q' = fDesign / (2 sigma')) for the shapes whose resonance sits at f0 (bell, cuts; a shelf keeps its Q: one of
-    its two resonances lies below f0, inside the audio band, and the one above is realised as zeros of the
-    inverse orientation, which cannot alias), and a bell takes the prototype's gain at fDesign. */
-inline BandSpec aboveLimitStart (const BandSpec& b, double fDesign, const ACascade& target) noexcept
+    Q' = fDesign / (2 sigma')) for the shapes whose resonance sits at f0 (bell, cuts; to be refined, a shelf keeps
+    its Q: one of its two resonances lies below f0, inside the audio band, and the one above is realised as zeros
+    of the inverse orientation, which cannot alias; in the motion design every shape's is moved), and a bell
+    takes the prototype's gain at fDesign. */
+inline BandSpec aboveLimitStart (const BandSpec& b, double fDesign, const ACascade& target, bool motion = false) noexcept
 {
     double qr = 0.0;
     for (int i = 0; i < target.n; ++i)
         sectionResonances (target.s[(size_t) i], [&qr] (double, double q) { qr = std::max (qr, q); });
     BandSpec start = b;
-    const bool resonanceAtF0 = b.shape == Shape::bell || b.shape == Shape::lowCut || b.shape == Shape::highCut;
+    // the motion design (not refined) moves every shape's resonance down: a shelf or tilt keeping its Q at 0.49 fs
+    // would ring there with the resonance gain of a band that is really above Nyquist
+    const bool resonanceAtF0 = motion || b.shape == Shape::bell || b.shape == Shape::lowCut || b.shape == Shape::highCut;
     if (resonanceAtF0 && qr > 0.5)
     {
         const double sigma = b.freq / (2.0 * qr), dist = b.freq - fDesign;
@@ -1648,7 +1656,7 @@ inline void designDigital (const BandSpec& spec, double sampleRate, SectionList&
     // full resonance gain, so it starts from fdetail::aboveLimitStart.
     fdetail::ACascade target;
     fdetail::buildAnalog (b, b.freq, fs, target);
-    fdetail::buildAnalog (fdetail::aboveLimitStart (b, fDesign, target), fDesign, fs, a);
+    fdetail::buildAnalog (fdetail::aboveLimitStart (b, fDesign, target, ! refine), fDesign, fs, a);
     fdetail::realise (a, fs, true, out, &target, refine);
 }
 

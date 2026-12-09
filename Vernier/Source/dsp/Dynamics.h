@@ -33,21 +33,22 @@
 // price is lag, and the lag that matters depends on where the curve changes:
 //  - a rising level reaches its last fraction of a dB slowly (the mean square approaches the new value
 //    exponentially), so a step that ends just inside the active region (knee, edge of the range limit, a below-mode
-//    gate opening only partly) waits up to ~4 window time constants, while a step that saturates the curve early
+//    gate opening only partly) waits several window time constants, while a step that saturates the curve early
 //    waits almost nothing;
-//  - a falling mean square falls by a fixed number of dB per window time constant (4.3 dB for one pole, ~8.7 dB
-//    for two), so the release must ramp through the curve's whole active span (|range| / slope dB of level, which
-//    is 180 dB for range 30 at ratio 1.2) before the target arrives.
+//  - a falling mean square falls by a fixed number of dB per window time constant (about 4.3 dB), so a release
+//    ramps through the curve's whole active span (|range| / slope dB of level: 180 dB for range 30 at ratio 1.2)
+//    before the target arrives.
 // The window is therefore short next to the time constants: each of its two stages has the time constant
 // min (kWindowAttackShare * attack, kWindowReleaseShare * release, kWindowSpanShare * release / span), the last
-// term shrinking it for long active spans (span in dB of level, between the floor and the top of the active region).
-// The window's mean lag (its DC group delay, 2 stages = 2 tau) is then folded into the smoother: the attack time
-// constant is shortened by kAttackFold window delays and the release by kReleaseFold (the release lag is larger on
-// average: the capped window first falls back to the active region, then ramps through it). Two stages instead of
-// one: the same lag spread with three times less 2f ripple from 1 kHz up (12 dB / octave). Measured over a seeded
-// sweep of the spec's ranges (44.1 .. 384 kHz, both modes, ratio 1 .. inf, knee 0 .. 24, steps changing the
-// offset by >= 0.5 dB): attack 63 % times -6.0 .. +6.5 %, release -2.6 .. +4.2 % of the settings. A step that
-// moves the offset by a few hundredths of a dB inside the knee waits for the window's very last 0.1 dB: +8 %.
+// term shrinking it for long active spans (span: dB of level between the floor or the knee's bottom and the top of
+// the active region). The window's mean lag (its DC group delay, 2 stages = 2 tau) is then folded into the
+// smoother: the attack time constant is shortened by kAttackFold window delays and the release by kReleaseFold (the
+// release lag is larger on average: the capped window first falls back to the active region, then ramps through
+// it). Two stages instead of one: the same lag spread with a third of the 2f ripple from 1 kHz up (12 dB / octave).
+// Measured over seeded sweeps of the spec's ranges (6000 DC level steps, 44.1 .. 384 kHz, both modes, ratio
+// 1 .. inf, knee 0 .. 24, offset moving >= 0.5 dB): attack 63 % times -6.0 .. +6.9 %, release -2.6 .. +4.3 % of
+// the settings. A step that moves the offset by a few hundredths of a dB at the knee's bottom waits for the
+// window's very last 0.1 dB: +8 %.
 // The window state that drives the gain computer is capped kCapDb above the top of the curve's active region
 // (where the offset reaches |range| in above mode, the knee's top in below mode): a level that far up already gives
 // the same target, and without the cap a very loud signal would have to decay through tens of dB of irrelevant
@@ -58,14 +59,14 @@
 // peaks (attack catches them, release lets go slowly). The band therefore acts on a steady tone as if it were
 // louder than its RMS, by at most the tone's crest factor (3.01 dB for a sine): with the defaults (10 / 150 ms)
 // measured +1.8 dB at 20 .. 100 Hz, +1.1 dB at 300 Hz, +0.2 dB at 1 kHz, 0 dB at 5 kHz; attacks of 1 ms and less
-// make the detector peak-sensitive at all but the highest frequencies (+2.6 .. +2.95 dB), which is what a
-// sub-millisecond attack means on any compressor. The same ripple makes a low tone burst reach 63 % of its settled
-// change later than a level step: by at most one period of the tone (measured worst 0.86 periods, 40 Hz .. 2 kHz,
-// attack 1 .. 100 ms); tones whose period is short next to the attack keep the 10 %. Releases are not affected.
-// Flooring the window instead (2 ms or more) would remove the bias only by giving up the spec's attack accuracy for
-// attacks under ~20 ms, so the bias is kept and exposed: levelDb() is the RMS readout (a steady number for the
-// meter), and levelForOffset() gives the level on the static curve where the band is acting right now, for the
-// display's live point (on a steady tone it sits that bias above levelDb()).
+// make the detector peak-sensitive below 5 kHz (+2.5 .. +2.95 dB), which is what a sub-millisecond attack means
+// on any compressor. The same ripple makes a low tone burst reach 63 % of its settled change later than a level
+// step: by at most one period of the tone (measured: at most 0.92 periods, 20 Hz .. 5 kHz, attack 0.3 .. 100 ms);
+// tones whose period is short next to the attack keep the 10 %. Releases are not affected. Flooring the window
+// instead (2 ms or more) would remove the bias only by giving up the spec's attack accuracy for attacks under
+// ~20 ms, so the bias is kept and exposed: levelDb() is the RMS readout (a steady number for the meter), and
+// levelForOffset() gives the level on the static curve where the band is acting right now, for the display's live
+// point (on a steady tone it sits that bias above levelDb()).
 //
 // Real-time safe after prepare (no allocation, locks, exceptions or I/O), deterministic, NaN-safe (non-finite input
 // is treated as silence and never reaches the state; settings are sanitised), denormal-free.
@@ -152,7 +153,8 @@ public:
     /** Inverse of the gain computer: the level at which staticOffset gives `offsetDb`, i.e. where on the static
         curve the band is acting (for the display's live point: draw it at (levelForOffset (s, offsetDb()),
         offsetDb())). Exact for offsets strictly between 0 and the range; an offset of 0 (or of the wrong sign) maps
-        to where the curve starts to move, an offset at or beyond the range to where it reaches the range. A curve
+        to where the curve starts to move, an offset at or beyond the range to where it reaches the range (never
+        below kFloorDb, where the curve stops: a low-ratio below-mode curve may not reach its range before it). A curve
         that never moves (range 0 or ratio 1) maps everything to its knee's start. */
     static double levelForOffset (const DynSettings& settings, double offsetDb) noexcept
     {
@@ -164,7 +166,7 @@ public:
         m = std::isnan (m) ? 0.0 : std::min (absR, std::max (0.0, m));
         const double g = m / slope;                              // = kneeCurve (e, w); invert it
         const double e = 2.0 * g >= w ? g : std::sqrt (2.0 * w * g) - 0.5 * w;
-        return s.thresholdDb + dir * e;
+        return std::max (kFloorDb, s.thresholdDb + dir * e);
     }
 
     /** Time constant in seconds of each of the RMS window's two stages (for tests and the UI). */

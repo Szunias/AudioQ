@@ -36,8 +36,8 @@
 //            frequency-sampled impulse response smooths the target (spectral convolution with W); one Van Cittert
 //            correction step (design, measure, add the error back, design again) is exactly this window, so it is
 //            applied directly. It keeps the Kaiser's far side lobes (x2) but is much flatter around the centre
-//            (measured, N 16384 at 48 kHz: a +12 dB bell 10 bins wide is off by 0.25 dB with it, 0.58 dB with a plain
-//            Kaiser beta 10; a brickwall low cut keeps a stop band near -105 dB).
+//            (measured, N 16384 at 48 kHz: a +12 dB bell 10 bins wide is off by 0.21 dB with it, 0.58 dB with a plain
+//            Kaiser beta 10; a brickwall low cut keeps a stop band near -107 dB).
 //   Natural: one-sided half-Hann taper over the second half of the kernel (the causal response is never touched
 //            before N/2). The acausal pre-ringing kept in front of the pre-delay is faded in over its first half,
 //            [0, P/2): cutting it off abruptly at -P was the dominant error (10x lower complex error up to 0.45 fs
@@ -51,16 +51,20 @@
 //            then exact below 0.46 fs, at most 90 degrees off at fs/2, and the magnitude holds to fs/2.
 //
 // Design scheduling: commitTarget() copies the bins the target's topology reads into one of two staging buffers
-// (so the caller may keep editing) and returns. The design itself runs in steps at partition boundaries inside
-// process(), at most kDesignBudget of work per boundary (steps: spectrum chunks of 4096 bins, the passes of the
-// N-point inverse FFT one at a time, the window, groups of partition FFTs; each costs a fixed, precomputed weight,
-// so the schedule is deterministic and independent of the host's block size). Once a kernel set is complete it
-// crossfades in. A commit that arrives while a design is running is staged and designed next (the latest staged
-// commit wins), so a continuous stream of commits still updates the sound at the design rate instead of
-// restarting forever. A commit with no audio history (after prepare() or reset(), before the next process()) is
-// designed at once inside commitTarget() and applies without a fade: there is nothing to fade from. reset() also
-// finishes any outstanding design at once. Those two calls can therefore cost a whole design (see the unit test
-// for the measured times); everything on the running audio path is bounded by the per-boundary budget.
+// (so the caller may keep editing) and returns. The design runs in steps at partition boundaries inside process(),
+// at most kDesignBudget of work per boundary. Steps: spectrum chunks of 4096 bins; the N-point inverse FFT in
+// slices (packing and bit reversal in slices of 8192 points, then one butterfly pass each); the window; groups of
+// 4096 / B partition FFTs. Each step has a fixed weight precomputed from its size (cost units of about one
+// microsecond, calibrated against measured step times), so the schedule is deterministic and independent of the
+// host's block size. Once a kernel set is complete it crossfades in. A commit that arrives while a design is
+// running is staged and designed next (the latest staged commit wins), so a continuous stream of commits still
+// updates the sound at the design rate instead of restarting forever. A commit with no audio history (after
+// prepare() or reset(), before the next process()) runs up to kImmediateBudget of the design inside
+// commitTarget(): when that completes the set (designCost (kernels) <= kImmediateBudget) it applies without a fade,
+// as there is nothing to fade from; otherwise the rest runs at the next boundaries and fades in. reset() continues
+// an outstanding design the same way. prepare() (not real time) designs the identity to completion. So every
+// real-time call is bounded: kDesignBudget per boundary in process(), kImmediateBudget in commitTarget() / reset()
+// (measured times in the unit test).
 //
 // Channel matrix (stereo): out_L = H_LL in_L + H_LR in_R, out_R = H_RL in_L + H_RR in_R. Fast paths:
 //   diagonal && identicalLR   one kernel (ll) for both channels
@@ -84,7 +88,8 @@
 // serialise them). After prepare() nothing allocates, locks or throws. Non-finite input samples are read as 0,
 // |x| is limited to 1e6 and |x| < 1e-15 (-300 dBFS) is read as 0; design taps below 1e-20 are stored as 0. The
 // floors keep the float FFT / multiply-accumulate path out of subnormal numbers on quiet input without relying on
-// the host's flush-to-zero mode (a decaying tail at 1e-29 rms was 20x slower before them, measured). Non-finite
+// the host's flush-to-zero mode (measured, linear N 16384 stereo at 1e-29 rms input: 30 % of a core with a 1e-30 input floor and no
+// tap floor, 0.5 % with these). Non-finite
 // target bins read as 0 and |target| is limited to 1e6 (+120 dB), so the state is always finite. Processing is
 // deterministic and independent of how the host chunks the audio.
 
@@ -159,6 +164,7 @@ public:
         wr.assign ((size_t) m, (T) 0);
         wi.assign ((size_t) m, (T) 0);
         tiled = m >= kTiledMin;
+        parts = tiled ? std::max (1, m / 8192) : 1;
         tr.assign (tiled ? (size_t) m : 0, (T) 0);
         ti.assign (tiled ? (size_t) m : 0, (T) 0);
 
@@ -211,27 +217,38 @@ public:
             inverseStage (s, inRe, inIm, out);
     }
 
-    /** Number of passes of inverse(): packing (plus, for n >= 2 kTiledMin, the bit-reversal permutation as a
-        pass of its own), the complex FFT passes, unpacking. Each touches about n/2 complex points. */
-    int inverseStages() const noexcept { return (int) passes.size() + (tiled ? 3 : 2); }
+    /** Number of passes of inverse(): packing, for n >= 2 kTiledMin the bit-reversal permutation, the complex FFT
+        passes, unpacking. Packing and permutation are cut into `parts` slices (one per 8192 complex points), so
+        every stage touches at most about 8192 complex points. */
+    int inverseStages() const noexcept { return (int) passes.size() + 1 + (tiled ? 2 * parts : parts); }
 
-    /** Pass s of inverse(): stage 0 reads the input bins, the last stage writes `out`. Running the stages
+    /** Stage s of inverse(): the first stages read the input bins, the last one writes `out`. Running the stages
         0 .. inverseStages() - 1 in order is exactly inverse(); in between, the instance may not be used for
         anything else (the work buffers hold the transform in flight). */
     void inverseStage (int s, const T* inRe, const T* inIm, T* out) noexcept
     {
-        if (s <= 0) { packInverse (inRe, inIm); return; }
-        if (tiled && --s == 0) { permuteTiled(); return; }
-        if (s <= (int) passes.size()) runPass (passes[(size_t) (s - 1)], wr.data(), wi.data());
+        if (s < parts)
+        {
+            if (tiled) packInverseTo<true> (inRe, inIm, tr.data(), ti.data(), s);
+            else       packInverseTo<false> (inRe, inIm, wr.data(), wi.data(), s);
+            return;
+        }
+        s -= parts;
+        if (tiled)
+        {
+            if (s < parts) { permuteTiled (s); return; }
+            s -= parts;
+        }
+        if (s < (int) passes.size()) runPass (passes[(size_t) s], wr.data(), wi.data());
         else unpackInverse (out);
     }
 
-    /** Relative cost of inverseStage (s) per point, in units of one butterfly pass (measured, x86-64 SSE2: the
-        packing and the permutation move data in a cache-unfriendly order). */
+    /** Relative cost of inverseStage (s) per point of the transform, in units of one butterfly pass (measured,
+        x86-64 SSE2: the packing and the permutation move data in a cache-unfriendly order). */
     double inverseStageCost (int s) const noexcept
     {
-        if (s <= 0) return tiled ? 1.7 : 2.5;
-        if (tiled && s == 1) return 6.0;
+        if (s < parts) return (tiled ? 1.7 : 2.5) / parts;
+        if (tiled && s < 2 * parts) return 9.5 / parts;
         return s == inverseStages() - 1 ? 1.1 : 1.0;
     }
 
@@ -240,19 +257,14 @@ private:
 
     /** From this half size on, inverse() packs in natural order and permutes in 8 x 8 tiles: a direct scatter to
         bit-reversed positions misses the cache on every store once the arrays leave L1 (measured: 207 us of a
-        467 us inverse at n = 65536). */
+        467 us inverse at n = 65536, 162 us scattered vs 130 us packed + tiled in a warm loop). */
     static constexpr int kTiledMin = 2048;
-
-    void packInverse (const T* inRe, const T* inIm) noexcept
-    {
-        if (tiled) packInverseTo<true> (inRe, inIm, tr.data(), ti.data());
-        else       packInverseTo<false> (inRe, inIm, wr.data(), wi.data());
-    }
 
     /** Bit-reversal permutation tr / ti -> wr / wi by tiles (Carter & Gatlin 1998, "Towards an optimal
         bit-reversal permutation program"): with i = a 2^(b-3) + c 2^3 + d (a, d < 8), rev(i) = rev3(d) 2^(b-3) +
-        rev(c 2^3) + rev3(a), so for one c the 64 moves read 8 whole cache lines and write 8 whole lines. */
-    void permuteTiled() noexcept
+        rev(c 2^3) + rev3(a), so for one c the 64 moves read 8 whole cache lines and write 8 whole lines. Slice
+        `part` of `parts` handles its share of the tiles c. */
+    void permuteTiled (int part) noexcept
     {
         static constexpr int rev3[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };
         int b = 0;
@@ -263,7 +275,8 @@ private:
         T* re = wr.data();
         T* im = wi.data();
         T bufRe[64], bufIm[64];
-        for (int c = 0; c < (m >> 6); ++c)
+        const int tiles = (m >> 6) / parts;
+        for (int c = part * tiles; c < (part + 1) * tiles; ++c)
         {
             // through a 64-element buffer: whole source lines in, whole destination lines out (the 8 rows of a
             // tile are 2^(b-3) apart, i.e. in one cache set; interleaving reads and writes thrashed it)
@@ -282,20 +295,23 @@ private:
         }
     }
 
-    /** Z[k] of the inverse into re / im, at k (Natural, permuted afterwards) or at bitrev[k]. */
+    /** Z[k] of the inverse into re / im, at k (Natural, permuted afterwards) or at bitrev[k]; slice `part` of
+        `parts` handles its share of the pairs (k, m - k). */
     template <bool Natural>
-    void packInverseTo (const T* inRe, const T* inIm, T* re, T* im) noexcept
+    void packInverseTo (const T* inRe, const T* inIm, T* re, T* im, int part) noexcept
     {
         auto at = [this] (int k) noexcept { return Natural ? k : bitrev[(size_t) k]; };
         // Z[k] = E + j O with E = (X[k] + conj X[m-k]) / 2 and O = (X[k] - conj X[m-k]) conj(W^k) / 2 (the 1/2 is
         // folded into the final scale). The inverse complex FFT runs as conj (FFT (conj Z)). With a = X[k] +
         // conj X[m-k], p = conj(W^k) (X[k] - conj X[m-k]): Z[k] = a + j p and Z[m-k] = conj a + j conj p.
+        if (part == 0)
         {
             const T a = inRe[0] + inRe[m], d = inRe[0] - inRe[m];   // DC and Nyquist are real
             re[0] = a;
             im[0] = -d;
         }
-        for (int k = 1; k <= m / 2; ++k)
+        const int pairs = (m / 2) / parts;
+        for (int k = 1 + part * pairs; k <= (part + 1) * pairs; ++k)
         {
             const int c = m - k;
             const T xr = inRe[k], xi = inIm[k], yr = inRe[c], yi = -inIm[c];   // X[k], conj X[m-k]
@@ -404,7 +420,7 @@ private:
             runPass (p, re, im);
     }
 
-    int n = 0, m = 0;
+    int n = 0, m = 0, parts = 1;
     bool tiled = false;
     std::vector<int> bitrev;
     std::vector<T> twr, twi, spr, spi, wr, wi, tr, ti;
@@ -463,11 +479,12 @@ public:
     static constexpr double kTapFloor = 1.0e-20;
     /** Design work done per partition boundary, in the cost units of the step weights (about one microsecond
         each on the reference machine, x86-64 SSE2 at -O2; see prepareDesignProgram). */
-    static constexpr double kDesignBudget = 200.0;
-    /** Design work commitTarget() / reset() may do at once when there is no audio history (cost units as above).
-        It covers a whole kernel set in every configuration except the full 2x2 matrix at N = 65536, whose
-        remaining steps then run at the following partition boundaries and fade in. */
-    static constexpr double kImmediateBudget = 1500.0;
+    static constexpr double kDesignBudget = 250.0;
+    /** Design work commitTarget() / reset() may do at once when there is no audio history (cost units as above;
+        about 1.1 ms measured on cold caches right after reset()). A set whose designCost() fits (e.g. 2 kernels up
+        to N 16384, 1 up to N 32768, 4 up to N 8192) then applies at once; a larger one finishes at the following
+        partition boundaries and fades in. */
+    static constexpr double kImmediateBudget = 700.0;
 
     void prepare (double sampleRate, int maxBlockSize, int kernelLength /*power of 2, 1024..65536*/, FirMode mode,
                   int numChannels /*1 or 2*/)
@@ -611,7 +628,11 @@ public:
         job = Job {};
         fading = false;
         fresh = true;
-        commitTarget();   // no history: designs the identity at once
+        stageTarget (0);  // prepare() is not real-time: the identity design runs to completion here
+        queued = 0;
+        runDesign (1.0e30);
+        cur = ready;
+        ready = -1;
         reset();
     }
 
@@ -630,6 +651,13 @@ public:
     bool isDesigning() const noexcept { return job.active || queued >= 0; }
     /** True while a committed target has not yet fully replaced the previous one (designing, waiting or fading). */
     bool isTransitioning() const noexcept { return fading || ready >= 0 || isDesigning(); }
+    /** Total design work of a kernel set of `kernels` kernels (cost units; compare with kImmediateBudget). */
+    double designCost (int kernels) const noexcept
+    {
+        double w = 0.0;
+        for (double c : stepCost) w += c;
+        return w * kernels;
+    }
     /** Partition boundaries one full design of a kernel set of `kernels` kernels takes at kDesignBudget. */
     int designBoundaries (int kernels) const noexcept
     {
@@ -846,7 +874,7 @@ private:
         const int half = nKernel / 2 + 1;
         nSpec = (half + kSpecChunk - 1) / kSpecChunk;
         nFft = designFft.inverseStages();
-        partChunk = 8192 / blockSize;
+        partChunk = 4096 / blockSize;
         nPart = (numParts + partChunk - 1) / partChunk;
         kernelSteps = nSpec + nFft + 1 + nPart;
         stepCost.assign ((size_t) kernelSteps, 0.0);
@@ -1238,11 +1266,11 @@ private:
     //==============================================================================================================
     // step costs (cost units per element, measured on the reference machine; see prepareDesignProgram)
     static constexpr int kSpecChunk = 4096;
-    static constexpr double kCostStep = 0.3;                                          // per step
-    static constexpr double kCostSpecLinear = 0.0015, kCostSpecNatural = 0.0018, kCostEase = 0.0042;  // per bin
-    static constexpr double kCostFftPoint = 0.00065;                                  // per complex point and pass
-    static constexpr double kCostWindowLinear = 0.0005, kCostWindowNatural = 0.00025; // per tap
-    static constexpr double kCostPartPoint = 0.0019;                                  // per point of a 2B FFT
+    static constexpr double kCostStep = 0.5;                                          // per step
+    static constexpr double kCostSpecLinear = 0.002, kCostSpecNatural = 0.0026, kCostEase = 0.008;   // per bin
+    static constexpr double kCostFftPoint = 0.0009;                                   // per complex point and pass
+    static constexpr double kCostWindowLinear = 0.0007, kCostWindowNatural = 0.00035; // per tap
+    static constexpr double kCostPartPoint = 0.0032;                                  // per point of a 2B FFT
 
     double fs = 48000.0;
     int chans = 1, nKernel = 0, blockSize = 256, numBinsBlock = 257, kStride = 264, numParts = 0;
