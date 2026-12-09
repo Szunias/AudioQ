@@ -343,6 +343,7 @@ private:
         bool active = false;              // used && on (the target)
         double mix = 0.0, mixTarget = 0.0;   // 0 = band out, 1 = band in (fades on discrete changes)
         bool pendingSwitch = false;       // a discrete change waits until mix reaches 0
+        double committedMix = -1.0;       // the mix the FIR target was last built with (fades are committed too)
         dsp::BandSpec pendingSpec;
         Placement pendingPlace = Placement::stereo;
         dsp::SectionList design;                // the designed cascade (biquads)
@@ -414,9 +415,12 @@ private:
                 else { s.pendingSwitch = true; s.pendingSpec = target; s.pendingPlace = bp.place; s.mixTarget = 0.0; }
                 targetDirty = true;
             }
-            else if (! discrete)
+            else if (! discrete && s.pendingSwitch)
             {
+                // the discrete parameters went back to what is running before the fade-out finished: cancel
+                // the switch and fade back in (else the band would stay faded out for good)
                 s.pendingSwitch = false;
+                s.mixTarget = s.active ? 1.0 : 0.0;
             }
             if (! discrete)
             {
@@ -877,6 +881,7 @@ private:
             auto& s = bands[(size_t) b];
             const bool contributes = s.mix > 0.0 || s.mixTarget > 0.0;
             if (! contributes) { if (s.gridValid) { s.gridValid = false; changed = true; } continue; }
+            if (! dsp::same (s.mix, s.committedMix)) changed = true;   // a fade in progress (or just finished)
             auto spec = s.cur;
             spec.gainDb = effectiveGain (b, p);
             const bool isDyn = p.bands[(size_t) b].dynamic;
@@ -907,9 +912,10 @@ private:
         }
         for (int b = 0; b < kNumBands; ++b)
         {
-            const auto& s = bands[(size_t) b];
+            auto& s = bands[(size_t) b];
             if (! s.gridValid) continue;
             const double mix = s.mix;
+            s.committedMix = mix;
             const auto& grid = bandGrid[(size_t) b];
             Placement place = s.place;
             if (numCh == 1 && place != Placement::side) place = Placement::stereo;

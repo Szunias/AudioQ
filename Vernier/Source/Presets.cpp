@@ -58,18 +58,11 @@ namespace
 
     juce::File& folderOverride() { static juce::File f; return f; }
 
-    void setParam (juce::AudioProcessorValueTreeState& s, const juce::String& id, float plain)
+    /** Puts a plain value into a SOUND tree as the parameter's normalised value. */
+    void setParam (juce::ValueTree& sound, juce::AudioProcessorValueTreeState& s, const juce::String& id, float plain)
     {
         if (auto* p = s.getParameter (id))
-        {
-            const float v = p->convertTo0to1 (plain);
-            if (std::abs (v - p->getValue()) > 1.0e-7f)
-            {
-                p->beginChangeGesture();
-                p->setValueNotifyingHost (v);
-                p->endChangeGesture();
-            }
-        }
+            sound.setProperty (id, p->convertTo0to1 (plain), nullptr);
     }
 }
 
@@ -104,8 +97,9 @@ void PresetManager::rescan()
             entries.push_back ({ f.getFileNameWithoutExtension(), "User", false, f });
     }
     // keep the selection by name (the list order can change)
+    const auto name = getCurrentName();
     for (int i = 0; i < (int) entries.size(); ++i)
-        if (entries[(size_t) i].name == currentName) { currentIndex = i; return; }
+        if (entries[(size_t) i].name == name) { currentIndex = i; return; }
 }
 
 void PresetManager::load (int index)
@@ -117,31 +111,31 @@ void PresetManager::load (int index)
 
     if (e.factory)
     {
+        // the whole target sound (every parameter the preset does not set at its default), written in one go:
+        // only what changes is written, bands turning off first and bands turning on last (restoreSound)
         const auto& f = factory()[(size_t) index];
-        const ParamUndo::Scope step (proc.getParamUndo(), "Load preset " + juce::String (f.name));
-        // everything back to its default first, then the preset's bands
-        juce::ValueTree defaults ("SOUND");
-        proc.restoreSound (defaults, {});
+        juce::ValueTree sound ("SOUND");
         for (int b = 0; b < (int) f.bands.size() && b < vparams::kNumBands; ++b)
         {
             const auto& fb = f.bands[(size_t) b];
-            setParam (s, bandId (b, ids::used), 1.0f);
-            setParam (s, bandId (b, ids::on), 1.0f);
-            setParam (s, bandId (b, ids::shape), (float) fb.shape);
-            setParam (s, bandId (b, ids::freq), fb.freq);
-            setParam (s, bandId (b, ids::gain), fb.gain);
-            setParam (s, bandId (b, ids::q), fb.q);
-            setParam (s, bandId (b, ids::slope), (float) fb.slope);
-            setParam (s, bandId (b, ids::place), (float) fb.place);
-            setParam (s, bandId (b, ids::dyn), fb.dynamic ? 1.0f : 0.0f);
-            setParam (s, bandId (b, ids::range), fb.range);
-            setParam (s, bandId (b, ids::thresh), fb.thresh);
-            setParam (s, bandId (b, ids::ratio), fb.ratio);
-            setParam (s, bandId (b, ids::attack), fb.attack);
-            setParam (s, bandId (b, ids::release), fb.release);
+            setParam (sound, s, bandId (b, ids::used), 1.0f);
+            setParam (sound, s, bandId (b, ids::on), 1.0f);
+            setParam (sound, s, bandId (b, ids::shape), (float) fb.shape);
+            setParam (sound, s, bandId (b, ids::freq), fb.freq);
+            setParam (sound, s, bandId (b, ids::gain), fb.gain);
+            setParam (sound, s, bandId (b, ids::q), fb.q);
+            setParam (sound, s, bandId (b, ids::slope), (float) fb.slope);
+            setParam (sound, s, bandId (b, ids::place), (float) fb.place);
+            setParam (sound, s, bandId (b, ids::dyn), fb.dynamic ? 1.0f : 0.0f);
+            setParam (sound, s, bandId (b, ids::range), fb.range);
+            setParam (sound, s, bandId (b, ids::thresh), fb.thresh);
+            setParam (sound, s, bandId (b, ids::ratio), fb.ratio);
+            setParam (sound, s, bandId (b, ids::attack), fb.attack);
+            setParam (sound, s, bandId (b, ids::release), fb.release);
         }
-        setParam (s, ids::gainScale, f.gainScale);
-        setParam (s, ids::autoGain, f.autoGain ? 1.0f : 0.0f);
+        setParam (sound, s, ids::gainScale, f.gainScale);
+        setParam (sound, s, ids::autoGain, f.autoGain ? 1.0f : 0.0f);
+        proc.restoreSound (sound, "Load preset " + juce::String (f.name));
     }
     else
     {
@@ -154,9 +148,23 @@ void PresetManager::load (int index)
 
 void PresetManager::markLoaded (int index)
 {
+    const auto sound = proc.captureSound();
+    const juce::ScopedLock sl (lock);
     currentIndex = index;
     currentName = entries[(size_t) index].name;
-    loadedSound = proc.captureSound();
+    loadedSound = sound;
+}
+
+juce::String PresetManager::getCurrentName() const
+{
+    const juce::ScopedLock sl (lock);
+    return currentName;
+}
+
+std::pair<juce::String, juce::ValueTree> PresetManager::getLoadedInfo() const
+{
+    const juce::ScopedLock sl (lock);
+    return { currentName, loadedSound.createCopy() };
 }
 
 bool PresetManager::saveUser (const juce::String& rawName)
@@ -186,20 +194,30 @@ void PresetManager::previous()
     if (! entries.empty()) load ((currentIndex - 1 + (int) entries.size()) % (int) entries.size());
 }
 
-void PresetManager::restoreName (const juce::String& name)
+void PresetManager::restoreName (const juce::String& name, const juce::ValueTree& soundAsLoaded)
 {
-    currentName = name.isNotEmpty() ? name : juce::String ("Default");
+    // a session saved before the sound was stored with the name counts as unmodified
+    const auto sound = soundAsLoaded.isValid() && soundAsLoaded.hasType ("SOUND") ? soundAsLoaded : proc.captureSound();
+    {
+        const juce::ScopedLock sl (lock);
+        currentName = name.isNotEmpty() ? name : juce::String ("Default");
+        loadedSound = sound;
+    }
     rescan();
-    loadedSound = proc.captureSound();
 }
 
 bool PresetManager::isModified() const
 {
     const auto now = proc.captureSound();
+    juce::ValueTree loaded;
+    {
+        const juce::ScopedLock sl (lock);
+        loaded = loadedSound;
+    }
     for (int i = 0; i < now.getNumProperties(); ++i)
     {
         const auto id = now.getPropertyName (i);
-        const float a = (float) now.getProperty (id), b = (float) loadedSound.getProperty (id, a);
+        const float a = (float) now.getProperty (id), b = (float) loaded.getProperty (id, a);
         if (std::abs (a - b) > 1.0e-5f) return true;
     }
     return false;

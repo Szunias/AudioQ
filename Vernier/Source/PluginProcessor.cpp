@@ -4,7 +4,7 @@
 
 namespace
 {
-    constexpr int kFadeInSamples = 256;   // after an engine swap (mode change)
+    constexpr int kFadeSamples = 256;     // out of the old engine and into the new one (mode change)
 
     /** Parameters that belong to the session, not to the sound: presets and A/B leave them alone. */
     bool isSessionParam (const juce::String& id)
@@ -74,7 +74,8 @@ void VernierAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBloc
     engineLatency.store (e->latencySamples());
     engine = std::move (e);
     setLatencySamples (engineLatency.load());
-    fadeInRemaining = 0;
+    swapPhase = SwapPhase::none;
+    swapCount = 0;
 
     tapScratch.assign ((size_t) currentBlockSize, 0.0f);
     for (auto& t : taps) t.fifo.reset();
@@ -100,8 +101,18 @@ juce::AudioProcessorParameter* VernierAudioProcessor::getBypassParameter() const
 }
 
 //==============================================================================
+// A mode change swaps engines with a different latency. The old engine is faded out first (kFadeSamples), the
+// swap happens at the next block boundary, the output stays silent while the new engine's latency fills with
+// audio (it would be silence anyway: its delay lines start empty), then fades in. No hard edge at either end.
 void VernierAudioProcessor::pickUpPendingEngine() noexcept
 {
+    if (swapPhase == SwapPhase::none && pendingEngine.load() != nullptr)
+    {
+        swapPhase = SwapPhase::fadingOut;
+        swapCount = kFadeSamples;
+        return;
+    }
+    if (swapPhase != SwapPhase::readyToSwap) return;
     if (auto* next = pendingEngine.exchange (nullptr))
     {
         // the old engine goes back to the message thread for deletion (never freed here). The slot is empty: the
@@ -110,8 +121,39 @@ void VernierAudioProcessor::pickUpPendingEngine() noexcept
         engine.reset (next);
         engineMode.store ((int) engine->mode());
         engineLatency.store (engine->latencySamples());
-        fadeInRemaining = kFadeInSamples;
+        swapPhase = SwapPhase::muted;
+        swapCount = engine->latencySamples();
         triggerAsyncUpdate();   // the host must learn the new latency (message thread)
+    }
+    else
+        swapPhase = SwapPhase::fadingIn, swapCount = kFadeSamples;   // (the pending engine was withdrawn)
+}
+
+void VernierAudioProcessor::applySwapGain (juce::AudioBuffer<float>& main, int ch, int n) noexcept
+{
+    for (int i = 0; i < n && swapPhase != SwapPhase::none; ++i)
+    {
+        float g = 1.0f;
+        switch (swapPhase)
+        {
+            case SwapPhase::fadingOut:
+                g = (float) swapCount / (float) kFadeSamples;
+                if (--swapCount <= 0) swapPhase = SwapPhase::readyToSwap;
+                break;
+            case SwapPhase::readyToSwap:
+                g = 0.0f;   // the rest of the block after the fade-out
+                break;
+            case SwapPhase::muted:
+                g = 0.0f;
+                if (--swapCount <= 0) { swapPhase = SwapPhase::fadingIn; swapCount = kFadeSamples; }
+                break;
+            case SwapPhase::fadingIn:
+                g = 1.0f - (float) swapCount / (float) kFadeSamples;
+                if (--swapCount <= 0) swapPhase = SwapPhase::none;
+                break;
+            case SwapPhase::none: break;
+        }
+        for (int c = 0; c < ch; ++c) main.getWritePointer (c)[i] *= g;
     }
 }
 
@@ -162,14 +204,8 @@ void VernierAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     }
     telemetry.autoGain.store (engine->autoGainDb(), std::memory_order_relaxed);
 
-    if (fadeInRemaining > 0)
-    {
-        for (int i = 0; i < n && fadeInRemaining > 0; ++i, --fadeInRemaining)
-        {
-            const float g = 1.0f - (float) fadeInRemaining / (float) kFadeInSamples;
-            for (int c = 0; c < ch; ++c) main.getWritePointer (c)[i] *= g;
-        }
-    }
+    if (swapPhase == SwapPhase::muted && swapCount <= 0) { swapPhase = SwapPhase::fadingIn; swapCount = kFadeSamples; }
+    applySwapGain (main, ch, n);
 
     pushTap (taps[AnalysisHub::post], main.getArrayOfReadPointers(), ch, n);
     for (int c = 0; c < 2; ++c)
@@ -346,39 +382,83 @@ void VernierAudioProcessor::restoreSound (const juce::ValueTree& t, const juce::
 {
     if (! t.isValid()) return;
     const ParamUndo::Scope step (*paramUndo, undoName);
-    for (auto* p : getParameters())
-        if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (p))
-        {
-            const auto id = r->getParameterID();
-            if (isSessionParam (id)) continue;
-            const float v = t.hasProperty (id) ? (float) t.getProperty (id) : r->getDefaultValue();
-            if (std::abs (v - r->getValue()) > 1.0e-7f)
+    // The audio thread reads the parameters once per block and may see this half-way. So the bands that turn
+    // off go first, then every setting, then the bands that turn on: a band never plays with a stale shape.
+    const auto usedSuffix = juce::String ("_") + vparams::ids::used;
+    for (int pass = 0; pass < 3; ++pass)
+        for (auto* p : getParameters())
+            if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (p))
             {
+                const auto id = r->getParameterID();
+                if (isSessionParam (id)) continue;
+                float v = t.hasProperty (id) ? (float) t.getProperty (id) : r->getDefaultValue();
+                v = juce::jlimit (0.0f, 1.0f, std::isfinite (v) ? v : r->getDefaultValue());
+                const bool isUsed = id.endsWith (usedSuffix);
+                const int when = ! isUsed ? 1 : (v < 0.5f ? 0 : 2);
+                if (when != pass || std::abs (v - r->getValue()) <= 1.0e-7f) continue;
                 r->beginChangeGesture();
-                r->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, std::isfinite (v) ? v : r->getDefaultValue()));
+                r->setValueNotifyingHost (v);
                 r->endChangeGesture();
             }
+}
+
+namespace
+{
+    /** The A / B slot that is lit, as part of the "Switch to A / B" undo step (the sound itself is the step's
+        parameter changes): undoing the switch lights the slot whose sound is back. */
+    class ABSlotAction : public juce::UndoableAction
+    {
+    public:
+        ABSlotAction (std::function<void (int)> setSlotFn, int fromSlot, int toSlot)
+            : setSlot (std::move (setSlotFn)), from (fromSlot), to (toSlot) {}
+        bool perform() override
+        {
+            if (firstPerform) { firstPerform = false; return true; }   // already lit
+            setSlot (to);
+            return true;
         }
+        bool undo() override { setSlot (from); return true; }
+        int getSizeInUnits() override { return 8; }
+    private:
+        std::function<void (int)> setSlot;
+        int from, to;
+        bool firstPerform = true;
+    };
 }
 
 void VernierAudioProcessor::selectAB (int slot)
 {
     slot = juce::jlimit (0, 1, slot);
-    if (slot == abSlot) return;
-    abStates[(size_t) abSlot] = captureSound();
-    abSlot = slot;
-    restoreSound (abStates[(size_t) abSlot], slot == 0 ? "Switch to A" : "Switch to B");
+    const int from = abSlot.load();
+    if (slot == from) return;
+    const auto current = captureSound();
+    juce::ValueTree target;
+    {
+        const juce::ScopedLock sl (abLock);
+        abStates[(size_t) from] = current;
+        abSlot.store (slot);
+        target = abStates[(size_t) slot];
+    }
+    const int serialBefore = paramUndo->getSerial();
+    restoreSound (target, slot == 0 ? "Switch to A" : "Switch to B");
+    // joins the step just recorded (no new transaction); when both slots sound the same nothing was recorded
+    if (paramUndo->getSerial() != serialBefore)
+        undoManager.perform (new ABSlotAction ([this] (int s) { abSlot.store (s); }, from, slot));
 }
 
 void VernierAudioProcessor::copyCurrentToOtherAB()
 {
-    abStates[(size_t) (1 - abSlot)] = captureSound();
+    const auto current = captureSound();
+    const juce::ScopedLock sl (abLock);
+    abStates[(size_t) (1 - abSlot.load())] = current;
 }
 
 //==============================================================================
 void VernierAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
-    abStates[(size_t) abSlot] = captureSound();
+    // may be called from any thread (VST3 hosts save from worker threads): reads only, under the locks the
+    // message thread takes when it changes the A / B slots or the preset
+    const auto current = captureSound();
     auto state = apvts.copyState();
     // exact recall: the plain values in the state go through a float round trip of the (skewed) normalised
     // ranges on restore, which moves a 26 kHz band by a few hundredths of a hertz. The normalised value the
@@ -397,10 +477,24 @@ void VernierAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
     }
     auto ab = state.getOrCreateChildWithName ("AB", nullptr);
     ab.removeAllChildren (nullptr);
-    ab.setProperty ("slot", abSlot, nullptr);
-    ab.appendChild (abStates[0].createCopy(), nullptr);
-    ab.appendChild (abStates[1].createCopy(), nullptr);
-    if (presets) state.setProperty ("preset", presets->getCurrentName(), nullptr);
+    {
+        const juce::ScopedLock sl (abLock);
+        const int slot = abSlot.load();
+        ab.setProperty ("slot", slot, nullptr);
+        for (int k = 0; k < 2; ++k)
+            ab.appendChild (k == slot ? current.createCopy() : abStates[(size_t) k].createCopy(), nullptr);
+    }
+    if (presets)
+    {
+        // the preset's name and its sound as loaded (so a reloaded session still shows whether it was modified)
+        const auto info = presets->getLoadedInfo();
+        state.setProperty ("preset", info.first, nullptr);
+        state.removeChild (state.getChildWithName ("PRESET"), nullptr);
+        juce::ValueTree pt ("PRESET");
+        pt.setProperty ("name", info.first, nullptr);
+        if (info.second.isValid()) pt.appendChild (info.second.createCopy(), nullptr);
+        state.appendChild (pt, nullptr);
+    }
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, dest);
 }
@@ -478,19 +572,29 @@ void VernierAudioProcessor::setStateInformation (const void* data, int size)
     for (int i = 0; i < tree.getNumChildren(); ++i)
         restoreExactly (tree.getChild (i));
     auto ab = apvts.state.getChildWithName ("AB");
-    if (ab.isValid() && ab.getNumChildren() == 2)
     {
-        abSlot = juce::jlimit (0, 1, (int) ab.getProperty ("slot", 0));
-        abStates[0] = ab.getChild (0).createCopy();
-        abStates[1] = ab.getChild (1).createCopy();
+        const auto current = captureSound();
+        const juce::ScopedLock sl (abLock);
+        if (ab.isValid() && ab.getNumChildren() == 2)
+        {
+            abSlot.store (juce::jlimit (0, 1, (int) ab.getProperty ("slot", 0)));
+            abStates[0] = ab.getChild (0).createCopy();
+            abStates[1] = ab.getChild (1).createCopy();
+        }
+        else
+        {
+            abSlot.store (0);
+            abStates[0] = current;
+            abStates[1] = current.createCopy();
+        }
     }
-    else
+    if (presets)
     {
-        abSlot = 0;
-        abStates[0] = captureSound();
-        abStates[1] = abStates[0].createCopy();
+        const auto pt = apvts.state.getChildWithName ("PRESET");
+        const auto loaded = pt.getChildWithName ("SOUND");
+        presets->restoreName (pt.isValid() ? pt.getProperty ("name").toString() : apvts.state.getProperty ("preset").toString(),
+                              loaded.isValid() ? loaded.createCopy() : juce::ValueTree());
     }
-    if (presets) presets->restoreName (apvts.state.getProperty ("preset").toString());
     undoManager.clearUndoHistory();
     triggerAsyncUpdate();   // the mode may have changed
 }

@@ -95,7 +95,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
         layout.add (std::move (group));
     }
 
-    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { ids::mode, 1 }, "Processing Mode", modeNames(), 0));
+    // the mode changes the latency (the host re-aligns the track): a session setting, not something to automate
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { ids::mode, 1 }, "Processing Mode", modeNames(), 0,
+                                                        AudioParameterChoiceAttributes().withAutomatable (false)));
     layout.add (floatParam (ParameterID { ids::gainScale, 1 }, "Gain Scale",
         NormalisableRange<float> (-100.0f, 200.0f, 0.0f), 100.0f,
         AudioParameterFloatAttributes().withLabel ("%")
@@ -116,8 +118,15 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
             })
             .withValueFromStringFunction ([] (const String& t)
             {
-                const float v = std::abs (firstNumber (t));
-                return t.containsIgnoreCase ("l") && ! t.containsIgnoreCase ("centre") ? -v : v;
+                // "-50" and "50 L" are left, "50" and "50 R" right, "Centre" / "Center" the middle
+                float v = firstNumber (t);
+                const auto lower = t.toLowerCase();
+                if (! lower.contains ("cent"))
+                {
+                    if (lower.containsChar ('l')) v = -std::abs (v);
+                    else if (lower.containsChar ('r')) v = std::abs (v);
+                }
+                return jlimit (-100.0f, 100.0f, v);
             })));
     layout.add (std::make_unique<AudioParameterBool> (ParameterID { ids::autoGain, 1 }, "Auto Gain", false));
     layout.add (std::make_unique<AudioParameterBool> (ParameterID { ids::polarity, 1 }, "Invert Polarity", false));

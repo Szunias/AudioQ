@@ -462,6 +462,109 @@ void v7State()
         if (presets.getList()[(size_t) i].factory) { presets.load (i); ok += presets.getCurrentName() == presets.getList()[(size_t) i].name ? 1 : 0; }
     pr.p->undo();
     report ("V7", "factory presets load (and undo)", ok > 10 && pr.p->getUndoManager().canRedo(), juce::String (ok) + " presets");
+
+    {
+        // undoing an A / B switch lights the slot whose sound is back, and neither sound is lost afterwards
+        Rig u;
+        const auto gain = [&] { return u.p->getAPVTS().getRawParameterValue (vparams::bandId (0, "gain"))->load(); };
+        u.band (0, 0, 1000, 6, 1.0f);          // A: +6
+        u.p->selectAB (1);
+        u.band (0, 0, 1000, -6, 1.0f);         // B: -6
+        u.p->selectAB (0);                     // A (+6), one undo step
+        u.p->undo();                           // back to B's sound: B must be lit
+        const int litAfterUndo = u.p->getABSlot();
+        const float gUndo = gain();
+        u.p->selectAB (0);
+        const float gA = gain();
+        u.p->selectAB (1);
+        const float gB = gain();
+        report ("V7", "undoing an A / B switch lights the right slot; both sounds survive", litAfterUndo == 1
+                && std::abs (gUndo + 6.0f) < 0.01f && std::abs (gA - 6.0f) < 0.01f && std::abs (gB + 6.0f) < 0.01f,
+                "lit " + juce::String (litAfterUndo == 0 ? "A" : "B") + " at " + juce::String (gUndo, 1) + " dB; then A "
+                + juce::String (gA, 1) + ", B " + juce::String (gB, 1) + " dB");
+    }
+    {
+        // a modified preset still shows as modified after the session is saved and reloaded
+        Rig m;
+        auto& ps = m.p->getPresets();
+        for (int i = 0; i < (int) ps.getList().size(); ++i)
+            if (ps.getList()[(size_t) i].name == "Kick Punch") ps.load (i);
+        const bool cleanAfterLoad = ! ps.isModified();
+        m.set (vparams::bandId (1, "gain"), 9.0f);
+        juce::MemoryBlock saved;
+        m.p->getStateInformation (saved);
+        Rig m2;
+        m2.p->setStateInformation (saved.getData(), (int) saved.getSize());
+        auto& ps2 = m2.p->getPresets();
+        report ("V7", "preset name and 'modified' survive a session reload", cleanAfterLoad && ps.isModified()
+                && ps2.getCurrentName() == "Kick Punch" && ps2.isModified(),
+                ps2.getCurrentName() + (ps2.isModified() ? " (modified)" : " (NOT marked modified)"));
+    }
+    {
+        // a band whose shape goes away and straight back within its 10 ms fade keeps working (it used to stay
+        // faded out for good), in every mode family
+        juce::String detail;
+        bool ok2 = true;
+        for (const int mode : { 0, 3 })
+        {
+            Rig s (48000.0, 128);
+            if (mode != 0) s.mode (mode);
+            s.band (0, 3, 100.0f, 0.0f, 0.71f, 6);                    // low cut 100 Hz, 48 dB/oct
+            const auto tone = sine (s.sr, 1.5, 30.0, 0.5f);
+            const Vec first (tone.begin(), tone.begin() + 4800);
+            s.run (first, first);
+            s.set (vparams::bandId (0, "shape"), 0.0f);               // bell ...
+            const Vec one (tone.begin() + 4800, tone.begin() + 4928);
+            s.run (one, one);
+            s.set (vparams::bandId (0, "shape"), 3.0f);               // ... and back to the low cut one block later
+            const Vec rest (tone.begin() + 4928, tone.end());
+            const auto out = s.run (rest, rest);
+            const double db = rmsDb (out.first, out.first.size() - 4800, out.first.size());
+            ok2 = ok2 && db < -45.0;
+            detail << (mode == 0 ? "zero latency " : ", linear ") << juce::String (db, 1) << " dB";
+        }
+        report ("V7", "a discrete change undone within the fade leaves the band working (30 Hz under a 100 Hz cut)", ok2, detail);
+    }
+    {
+        // a mode change while audio plays: the old engine fades out, the new one fades in after its latency (no
+        // hard edge), and the mode is not automatable (it moves the host's delay compensation)
+        Rig s (48000.0, 256);
+        const auto tone = sine (s.sr, 2.0, 1000.0, 0.5f);
+        Vec out;
+        juce::AudioBuffer<float> buf (s.numChannels(), 256);
+        juce::MidiBuffer midi;
+        bool asked = false;
+        size_t swappedAt = 0;
+        for (size_t pos = 0; pos + 256 <= tone.size(); pos += 256)
+        {
+            if (! asked && pos >= 24000) { s.set (vparams::ids::mode, 3.0f); asked = true; }
+            buf.clear();
+            for (int c = 0; c < s.numChannels(); ++c)
+                for (int i = 0; i < 256; ++i) buf.setSample (c, i, tone[pos + (size_t) i]);
+            s.p->processBlock (buf, midi);
+            for (int i = 0; i < 256; ++i) out.push_back (buf.getSample (0, i));
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (1);   // the message thread builds the engine
+            if (swappedAt == 0 && (int) s.p->getEngineMode() == 3) swappedAt = pos;
+        }
+        double maxStep = 0.0;
+        for (size_t i = 1; i < out.size(); ++i) maxStep = std::max (maxStep, (double) std::abs (out[i] - out[i - 1]));
+        const double normalStep = 0.5 * 2.0 * juce::MathConstants<double>::pi * 1000.0 / s.sr;
+        const bool backOn = swappedAt > 0 && rmsDb (out, out.size() - 4800, out.size()) > -10.0;
+        const bool automatable = s.p->getAPVTS().getParameter (vparams::ids::mode)->isAutomatable();
+        report ("V7", "mode change while playing: faded out and back in (no step larger than the signal's own), mode not automatable",
+                maxStep < 1.25 * normalStep && backOn && ! automatable,
+                "largest step " + juce::String (maxStep, 4) + " (the tone's own " + juce::String (normalStep, 4) + ")"
+                + (backOn ? "" : ", NO AUDIO AFTER THE SWAP") + (automatable ? ", AUTOMATABLE" : ""));
+    }
+    {
+        // text entry: "-50" pans left, like "50 L"
+        auto* pan = a.p->getAPVTS().getParameter (vparams::ids::outPan);
+        const float l1 = pan->convertFrom0to1 (pan->getValueForText ("-50")), l2 = pan->convertFrom0to1 (pan->getValueForText ("50 L")),
+                    r1 = pan->convertFrom0to1 (pan->getValueForText ("50")), c = pan->convertFrom0to1 (pan->getValueForText ("Centre"));
+        report ("V7", "pan text: -50 and 50 L are left, 50 is right, Centre is 0",
+                std::abs (l1 + 50.0f) < 0.01f && std::abs (l2 + 50.0f) < 0.01f && std::abs (r1 - 50.0f) < 0.01f && std::abs (c) < 0.01f,
+                juce::String (l1, 1) + " / " + juce::String (l2, 1) + " / " + juce::String (r1, 1) + " / " + juce::String (c, 1));
+    }
 }
 
 /** Upper bound (dB) of the gain the current settings can apply anywhere: every band's boost stacked at the

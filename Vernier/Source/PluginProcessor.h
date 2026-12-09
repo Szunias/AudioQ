@@ -120,7 +120,7 @@ public:
 
     // A / B comparison: two complete sound states; switching keeps the history (an undo step)
     void selectAB (int slot);
-    int getABSlot() const noexcept { return abSlot; }
+    int getABSlot() const noexcept { return abSlot.load(); }
     void copyCurrentToOtherAB();
 
     /** All parameters that make the sound (not bypass / mode / output) as a value tree, and back. */
@@ -148,7 +148,10 @@ private:
     std::atomic<vernier::EqEngine*> retiredEngine { nullptr };
     std::atomic<int> engineMode { 0 }, engineLatency { 0 };
     std::atomic<bool> rebuildRequested { false };
-    int fadeInRemaining = 0;
+    enum class SwapPhase { none, fadingOut, readyToSwap, muted, fadingIn };
+    SwapPhase swapPhase = SwapPhase::none;   // audio thread: where an engine swap stands (see pickUpPendingEngine)
+    int swapCount = 0;                       // samples left in the current phase
+    void applySwapGain (juce::AudioBuffer<float>& main, int ch, int n) noexcept;
 
     double currentSampleRate = 48000.0;
     int currentBlockSize = 512;
@@ -182,8 +185,9 @@ private:
     juce::CriticalSection nameLock;
     juce::String trackName;
 
+    juce::CriticalSection abLock;                 // abStates (getStateInformation may run on another thread)
     std::array<juce::ValueTree, 2> abStates;
-    int abSlot = 0;
+    std::atomic<int> abSlot { 0 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (VernierAudioProcessor)
 };
