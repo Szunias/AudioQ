@@ -1028,20 +1028,22 @@ inline bool solveSmall (int k, double (*M)[kMaxParams], double* b) noexcept
     Levenberg-Marquardt over the log-parameters. Stops early once the worst error is below kFitTarget of the
     tolerance. The models are replaced by the iterate with the lowest worst (weighted) error, if it beats the
     start. */
-constexpr int kLawsonPasses = 8, kIterationsPerPass = 10;
+constexpr int kLawsonPasses = 30, kIterationsPerPass = 20;
 
-/** Work budget of one refinement. A Levenberg-Marquardt step over n probes and k parameters costs about
-    n (k + 2)^2 operations (the normal equations dominate), so every evaluation of the models is charged that
-    much. The budget bounds the worst case per call (a steep notch or band pass of 16 sections: 128 probes,
-    20 parameters) to about 2 ms, while a band with few parameters (a bell: 10) gets correspondingly more
-    iterations. Counting operations, not time, keeps the result deterministic. */
-constexpr double kRefineWork = 2.0e7;
+/** Work budget of one refinement, in nanoseconds of a reference machine (any modern x86-64 at -O2). Every
+    evaluation of the models is charged its measured cost: about 1 us of fixed work (the parameter step, the
+    validity checks, the damped normal-equation solve) plus, per probe, k^2 / 2 for the normal equations
+    (k parameters) and about 1.2 for each model raised to a group power. The budget bounds the worst case per
+    call to a few milliseconds (unbounded, a few steep notches and band passes took ~5 ms), while a band with
+    few parameters (a bell: 10) gets correspondingly more iterations; the typical band converges long before.
+    Charging an operation count, not measured time, keeps the result deterministic. */
+constexpr double kRefineWork = 3.0e6;
 
 inline void fitModels (const Probes& p, RefineModel* m, int count, double& budget) noexcept
 {
-    int k = 0;
-    for (int i = 0; i < count; ++i) k += m[i].numParams();
-    const double cost = (double) p.n * (k + 2) * (k + 2);   // charged per evaluation
+    int k = 0, powered = 0;
+    for (int i = 0; i < count; ++i) { k += m[i].numParams(); powered += m[i].power > 1 ? 1 : 0; }
+    const double cost = 1000.0 + p.n * (0.5 * k * k + 1.2 * powered);   // charged per evaluation (see kRefineWork)
     double r[kMaxProbes], J[kMaxProbes][kMaxParams], lawson[kMaxProbes];
     for (int i = 0; i < p.n; ++i) lawson[i] = 1.0;
     RefineModel cur[kMaxFitModels];
