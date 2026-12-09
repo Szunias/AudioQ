@@ -60,7 +60,7 @@ struct Band
 {
     int kind = kBell;
     std::array<double, 3> p {};
-    double lambda = 1.0e-3;   // Levenberg-Marquardt damping, kept per band between visits
+    double lambda = 1.0e-3;   // Levenberg-Marquardt damping of its coordinate block, kept between visits
 };
 
 /** Box limits of p, per kind. */
@@ -84,6 +84,45 @@ inline BandSpec toSpec (int kind, const std::array<double, 3>& p) noexcept
 constexpr std::array<double, 3> kFdStep { 1.0e-4, 1.0e-3, 1.0e-4 };
 /** Largest change of p in one step (a trust region against wild Gauss-Newton steps far from the minimum). */
 constexpr std::array<double, 3> kMaxStep { 0.5, 12.0, 0.7 };
+constexpr int kMaxParams = 3 * kMaxFitBands;
+constexpr int kPacked = kMaxParams * (kMaxParams + 1) / 2;
+/** Points per chunk when the joint normal equations are accumulated (bounds the Jacobian's storage). */
+constexpr int kChunk = 16;
+
+inline size_t packed (int i, int j) noexcept { return (size_t) (i * (i + 1) / 2 + j); }   // j <= i
+
+/** Solves (A + diag (lambda A_ii + mu)) x = b for a symmetric positive semi-definite A given as its packed lower
+    triangle, by Cholesky (L: scratch of the same size). False if the damped matrix is not positive definite. */
+inline bool solveDamped (int n, const double* A, const double* b, double lambda, double mu, double* L, double* x) noexcept
+{
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j <= i; ++j)
+        {
+            double s = A[packed (i, j)];
+            if (i == j) s += lambda * s + mu;
+            for (int k = 0; k < j; ++k) s -= L[packed (i, k)] * L[packed (j, k)];
+            if (i == j)
+            {
+                if (! (s > 0.0) || ! std::isfinite (s)) return false;
+                L[packed (i, i)] = std::sqrt (s);
+            }
+            else L[packed (i, j)] = s / L[packed (j, j)];
+        }
+    for (int i = 0; i < n; ++i)
+    {
+        double s = b[i];
+        for (int k = 0; k < i; ++k) s -= L[packed (i, k)] * x[k];
+        x[i] = s / L[packed (i, i)];
+    }
+    for (int i = n - 1; i >= 0; --i)
+    {
+        double s = x[i];
+        for (int k = i + 1; k < n; ++k) s -= L[packed (k, i)] * x[k];
+        x[i] = s / L[packed (i, i)];
+    }
+    for (int i = 0; i < n; ++i) if (! std::isfinite (x[i])) return false;
+    return true;
+}
 
 struct Work
 {
@@ -96,64 +135,75 @@ struct Work
     int nb = 0;
     bool haveShelf[3] {};
     Limits lim;
-    long long budget = 0;                          // band evaluations left
+    double rho = 0.0;                              // gain penalty weight (per dB^2, see fitCurve)
+    long long budget = 0;                          // point evaluations left (one band at one frequency each)
 
-    /** dB response of a band at the working points (one band evaluation of the budget). */
-    void eval (int kind, const std::array<double, 3>& p, double* out) noexcept
+    /** dB response of a band at the working points i0 .. i0 + n - 1, into out[0 .. n - 1]. This is
+        analogResponse (the same sanitised spec, the same prototype cascade from fdetail::buildAnalog) with the
+        cascade built once per call instead of once per frequency, and |H|^2 taken per section in real
+        arithmetic (ASection::mag2) instead of through complex division: ~8x faster, equal to
+        20 log10 |analogResponse| to ~1e-14 dB (the unit test pins it). */
+    void eval (int kind, const std::array<double, 3>& p, int i0, int n, double* out) noexcept
     {
-        const BandSpec s = toSpec (kind, p);
-        for (int i = 0; i < m; ++i)
-            out[i] = 10.0 * std::log10 (std::max (1.0e-30, std::norm (analogResponse (s, f[(size_t) i]))));
-        --budget;
+        const BandSpec s = fdetail::sanitise (toSpec (kind, p));
+        fdetail::ACascade a;
+        fdetail::buildAnalog (s, s.freq, a);
+        const double g2 = a.gain * a.gain;
+        for (int i = 0; i < n; ++i)
+        {
+            double h2 = g2;
+            for (int k = 0; k < a.n; ++k) h2 *= a.s[(size_t) k].mag2 (f[(size_t) (i0 + i)]);
+            out[i] = 10.0 * std::log10 (std::max (1.0e-30, h2));
+        }
+        budget -= n;
     }
 
-    double cost() const noexcept
+    void eval (const Band& b, double* out) noexcept { eval (b.kind, b.p, 0, m, out); }
+
+    /** Sum of squared residuals (dB^2). */
+    double sse() const noexcept
     {
         double c = 0.0;
         for (int i = 0; i < m; ++i) c += r[(size_t) i] * r[(size_t) i];
         return c;
     }
 
-    double rms() const noexcept { return m > 0 ? std::sqrt (cost() / m) : 0.0; }
+    double penalty() const noexcept
+    {
+        double g2 = 0.0;
+        for (int b = 0; b < nb; ++b) g2 += band[(size_t) b].p[1] * band[(size_t) b].p[1];
+        return rho * g2;
+    }
+
+    /** What the refinement minimises: the squared residual plus the gain penalty. */
+    double cost() const noexcept { return sse() + penalty(); }
+
+    /** RMS residual (dB), what toleranceDb is compared with. */
+    double rms() const noexcept { return m > 0 ? std::sqrt (sse() / m) : 0.0; }
 
     std::array<double, 3> clampP (int kind, std::array<double, 3> p) const noexcept
     {
         for (size_t k = 0; k < 3; ++k) p[k] = std::min (lim.hi[(size_t) kind][k], std::max (lim.lo[(size_t) kind][k], p[k]));
         return p;
     }
-};
 
-/** Solves the symmetric positive definite 3 x 3 system A x = b by Cholesky; false if A is not positive definite. */
-inline bool solve3 (const double (&A)[3][3], const double (&b)[3], double (&x)[3]) noexcept
-{
-    double L[3][3] {};
-    for (int i = 0; i < 3; ++i)
-        for (int j = 0; j <= i; ++j)
-        {
-            double s = A[i][j];
-            for (int k = 0; k < j; ++k) s -= L[i][k] * L[j][k];
-            if (i == j)
-            {
-                if (! (s > 0.0)) return false;
-                L[i][i] = std::sqrt (s);
-            }
-            else L[i][j] = s / L[j][j];
-        }
-    double y[3];
-    for (int i = 0; i < 3; ++i)
+    /** p + step (each component limited to kMaxStep), clamped into the box. */
+    std::array<double, 3> stepped (int kind, std::array<double, 3> p, const double* step) const noexcept
     {
-        double s = b[i];
-        for (int k = 0; k < i; ++k) s -= L[i][k] * y[k];
-        y[i] = s / L[i][i];
+        for (size_t k = 0; k < 3; ++k) p[k] += std::min (kMaxStep[k], std::max (-kMaxStep[k], step[k]));
+        return clampP (kind, p);
     }
-    for (int i = 2; i >= 0; --i)
+
+    /** Forward-difference step of parameter k at p (backward at an upper bound: analogResponse clamps to the
+        parameter range, so a step outside the box could read as a zero derivative). */
+    double fdStep (int kind, const std::array<double, 3>& p, size_t k) const noexcept
     {
-        double s = y[i];
-        for (int k = i + 1; k < 3; ++k) s -= L[k][i] * x[k];
-        x[i] = s / L[i][i];
+        return p[k] + kFdStep[k] > lim.hi[(size_t) kind][k] ? -kFdStep[k] : kFdStep[k];
     }
-    return std::isfinite (x[0]) && std::isfinite (x[1]) && std::isfinite (x[2]);
-}
+
+    /** The cost is converged when a step gains less than this. */
+    double negligible (double cost) const noexcept { return CFIT_CONV * cost + 1.0e-12 * m; }
+};
 
 /** One block of the coordinate refinement: up to maxIter Levenberg-Marquardt steps on band bi's parameters,
     the other bands held fixed. On entry and exit w.r is the total residual. Returns the cost after. */
@@ -163,66 +213,60 @@ inline double refineBand (Work& w, int bi, int maxIter) noexcept
     const int m = w.m;
     double* r = w.r.data();
     double* rb = w.rb.data();
-    w.eval (b.kind, b.p, rb);   // this band's current response (r + rb is what it should reproduce)
+    w.eval (b, rb);   // this band's current response (r + rb is what it should reproduce)
     double cost = w.cost();
-    const auto& hi = w.lim.hi[(size_t) b.kind];
     for (int it = 0; it < maxIter && w.budget > 0; ++it)
     {
-        // Jacobian of the band's dB response, forward differences (backward at an upper bound: analogResponse
-        // clamps to the parameter range, so a step outside it would read as a zero derivative)
         for (size_t k = 0; k < 3; ++k)
         {
             auto pk = b.p;
-            const double h = pk[k] + kFdStep[k] > hi[k] ? -kFdStep[k] : kFdStep[k];
+            const double h = w.fdStep (b.kind, pk, k);
             pk[k] += h;
             double* jk = w.jac[k].data();
-            w.eval (b.kind, pk, jk);
+            w.eval (b.kind, pk, 0, m, jk);
             for (int i = 0; i < m; ++i) jk[i] = (jk[i] - rb[i]) / h;
         }
-        // Normal equations of min |r - J d|^2 (r is the residual this band's change should remove)
-        double A[3][3] {}, g[3] {};
-        for (size_t k = 0; k < 3; ++k)
+        // normal equations of min |r - J d|^2 (r is the residual this band's change should remove)
+        double A[6] {}, g[3] {};
+        for (int k = 0; k < 3; ++k)
         {
-            const double* jk = w.jac[k].data();
+            const double* jk = w.jac[(size_t) k].data();
             for (int i = 0; i < m; ++i) g[k] += jk[i] * r[i];
-            for (size_t l = 0; l <= k; ++l)
+            for (int l = 0; l <= k; ++l)
             {
-                const double* jl = w.jac[l].data();
+                const double* jl = w.jac[(size_t) l].data();
                 double s = 0.0;
                 for (int i = 0; i < m; ++i) s += jk[i] * jl[i];
-                A[k][l] = A[l][k] = s;
+                A[packed (k, l)] = s;
             }
         }
-        const double trace = A[0][0] + A[1][1] + A[2][2];
+        A[packed (1, 1)] += w.rho;   // the gain penalty rho g^2 (exactly quadratic)
+        g[1] -= w.rho * b.p[1];
+        const double trace = A[packed (0, 0)] + A[packed (1, 1)] + A[packed (2, 2)];
         if (! (trace > 0.0) || ! std::isfinite (trace)) break;
         bool accepted = false;
         for (int attempt = 0; attempt < 4 && w.budget > 0; ++attempt)
         {
             // Marquardt's scaling (damping proportional to the diagonal) plus a small floor, so a band at 0 dB
             // (whose frequency and Q have no effect) still gives a solvable system
-            double D[3][3], x[3];
-            for (int k = 0; k < 3; ++k)
-                for (int l = 0; l < 3; ++l)
-                    D[k][l] = A[k][l] + (k == l ? b.lambda * A[k][k] + 1.0e-9 * trace : 0.0);
-            if (! solve3 (D, g, x)) { b.lambda *= 4.0; continue; }
-            auto pn = b.p;
-            for (size_t k = 0; k < 3; ++k) pn[k] += std::min (kMaxStep[k], std::max (-kMaxStep[k], x[k]));
-            pn = w.clampP (b.kind, pn);
+            double L[6], x[3];
+            if (! solveDamped (3, A, g, b.lambda, 1.0e-9 * trace, L, x)) { b.lambda *= 4.0; continue; }
+            const auto pn = w.stepped (b.kind, b.p, x);
             double* tr = w.trial.data();
-            w.eval (b.kind, pn, tr);
-            double c = 0.0;
+            w.eval (b.kind, pn, 0, m, tr);
+            double c = w.penalty() + w.rho * (pn[1] * pn[1] - b.p[1] * b.p[1]);
             for (int i = 0; i < m; ++i) { const double e = r[i] + rb[i] - tr[i]; c += e * e; }
             if (c < cost)
             {
                 for (int i = 0; i < m; ++i) r[i] += rb[i] - tr[i];
                 std::swap (w.rb, w.trial);
                 rb = w.rb.data();
-                const double gain = cost - c;
+                const double gained = cost - c;
                 cost = c;
                 b.p = pn;
                 b.lambda = std::max (1.0e-7, b.lambda / 3.0);
                 accepted = true;
-                if (gain < 1.0e-7 * (cost + 1.0e-12) * m) it = maxIter;   // converged
+                if (gained < w.negligible (cost)) it = maxIter;
                 break;
             }
             b.lambda = std::min (1.0e6, b.lambda * 4.0);
@@ -238,6 +282,133 @@ inline double sweep (Work& w, int itersPerBand) noexcept
     double c = w.cost();
     for (int b = 0; b < w.nb && w.budget > 0; ++b) c = refineBand (w, b, itersPerBand);
     return c;
+}
+
+/** Joint refinement: Levenberg-Marquardt on the parameters of a block of bands at once (sub[0 .. ns - 1]; the
+    other bands held fixed). Per-band coordinate steps converge slowly where bands overlap, because their
+    parameters are coupled; a block that holds a band and its neighbours (or every band) takes the coupled step.
+    The normal equations J^T J d = J^T r are accumulated over chunks of kChunk points (forward differences per
+    band), so only a kMaxParams x kChunk slice of the Jacobian is ever stored (~50 KB of stack in all).
+    Stops after maxIter steps, at convergence, or when the budget falls to `reserve`. Returns the cost after. */
+inline double jointRefine (Work& w, const int* sub, int ns, int maxIter, long long reserve) noexcept
+{
+    const int np = 3 * ns, m = w.m;
+    double cost = w.cost();
+    if (ns <= 0) return cost;
+    std::array<double, kPacked> A {}, L {};
+    std::array<double, kMaxParams> g {}, x {};
+    std::array<std::array<double, kChunk>, kMaxParams> J {};
+    std::array<double, kChunk> base {};
+    std::array<std::array<double, 3>, kMaxFitBands> trialP {};
+    double* rest = w.jac[0].data();   // the residual without the block's bands (target - the fixed bands)
+    double lambda = 1.0e-3;
+    for (int it = 0; it < maxIter && w.budget > reserve; ++it)
+    {
+        std::fill (A.begin(), A.begin() + (long) packed (np, 0), 0.0);
+        std::fill (g.begin(), g.begin() + np, 0.0);
+        for (int c0 = 0; c0 < m; c0 += kChunk)
+        {
+            const int cn = std::min (kChunk, m - c0);
+            for (int i = 0; i < cn; ++i) rest[c0 + i] = w.r[(size_t) (c0 + i)];
+            for (int j = 0; j < ns; ++j)
+            {
+                const Band& band = w.band[(size_t) sub[j]];
+                w.eval (band.kind, band.p, c0, cn, base.data());
+                for (int i = 0; i < cn; ++i) rest[c0 + i] += base[(size_t) i];
+                for (size_t k = 0; k < 3; ++k)
+                {
+                    auto pk = band.p;
+                    const double h = w.fdStep (band.kind, pk, k);
+                    pk[k] += h;
+                    double* jk = J[(size_t) (3 * j) + k].data();
+                    w.eval (band.kind, pk, c0, cn, jk);
+                    for (int i = 0; i < cn; ++i) jk[i] = (jk[i] - base[(size_t) i]) / h;
+                }
+            }
+            for (int p = 0; p < np; ++p)
+            {
+                const double* jp = J[(size_t) p].data();
+                double s = 0.0;
+                for (int i = 0; i < cn; ++i) s += jp[i] * w.r[(size_t) (c0 + i)];
+                g[(size_t) p] += s;
+                for (int q = 0; q <= p; ++q)
+                {
+                    const double* jq = J[(size_t) q].data();
+                    double a = 0.0;
+                    for (int i = 0; i < cn; ++i) a += jp[i] * jq[i];
+                    A[packed (p, q)] += a;
+                }
+            }
+        }
+        for (int j = 0; j < ns; ++j)   // the gain penalty rho g^2
+        {
+            A[packed (3 * j + 1, 3 * j + 1)] += w.rho;
+            g[(size_t) (3 * j + 1)] -= w.rho * w.band[(size_t) sub[j]].p[1];
+        }
+        double trace = 0.0;
+        for (int p = 0; p < np; ++p) trace += A[packed (p, p)];
+        if (! (trace > 0.0) || ! std::isfinite (trace)) break;
+        bool accepted = false;
+        for (int attempt = 0; attempt < 6 && w.budget > reserve; ++attempt)
+        {
+            if (! solveDamped (np, A.data(), g.data(), lambda, 1.0e-9 * trace / np, L.data(), x.data())) { lambda *= 4.0; continue; }
+            // the block's new response (w.trial accumulates it, w.rb holds one band) and the cost with it
+            double c = w.penalty();
+            std::fill (w.trial.begin(), w.trial.begin() + m, 0.0);
+            for (int j = 0; j < ns; ++j)
+            {
+                const Band& band = w.band[(size_t) sub[j]];
+                trialP[(size_t) j] = w.stepped (band.kind, band.p, x.data() + 3 * j);
+                c += w.rho * (trialP[(size_t) j][1] * trialP[(size_t) j][1] - band.p[1] * band.p[1]);
+                w.eval (band.kind, trialP[(size_t) j], 0, m, w.rb.data());
+                for (int i = 0; i < m; ++i) w.trial[(size_t) i] += w.rb[(size_t) i];
+            }
+            for (int i = 0; i < m; ++i) { const double e = rest[i] - w.trial[(size_t) i]; c += e * e; }
+            if (c < cost)
+            {
+                for (int i = 0; i < m; ++i) w.r[(size_t) i] = rest[i] - w.trial[(size_t) i];
+                for (int j = 0; j < ns; ++j) w.band[(size_t) sub[j]].p = trialP[(size_t) j];
+                const double gained = cost - c;
+                cost = c;
+                lambda = std::max (1.0e-7, lambda / 3.0);
+                accepted = true;
+                if (gained < w.negligible (cost)) it = maxIter;
+                break;
+            }
+            lambda = std::min (1.0e6, lambda * 4.0);
+        }
+        if (! accepted) break;
+    }
+    return cost;
+}
+
+/** Joint refinement of every band. */
+inline double jointRefineAll (Work& w, int maxIter, long long reserve) noexcept
+{
+    std::array<int, kMaxFitBands> all {};
+    for (int b = 0; b < w.nb; ++b) all[(size_t) b] = b;
+    return jointRefine (w, all.data(), w.nb, maxIter, reserve);
+}
+
+/** Joint refinement of band bi and its nearest neighbours in log frequency (at most kBlock bands in all): the
+    block a new band is refined in (the bands it overlaps are the ones it is coupled with). */
+constexpr int kBlock = CFIT_BLOCK;
+inline double refineNeighbourhood (Work& w, int bi, int maxIter, long long reserve) noexcept
+{
+    std::array<int, kMaxFitBands> sub {};
+    std::array<double, kMaxFitBands> dist {};
+    int ns = 0;
+    for (int b = 0; b < w.nb; ++b)
+    {
+        // insertion by distance (bi itself is at distance 0 and comes first)
+        const double d = b == bi ? -1.0 : std::abs (w.band[(size_t) b].p[0] - w.band[(size_t) bi].p[0]);
+        int k = ns;
+        while (k > 0 && dist[(size_t) k - 1] > d) { sub[(size_t) k] = sub[(size_t) k - 1]; dist[(size_t) k] = dist[(size_t) k - 1]; --k; }
+        sub[(size_t) k] = b;
+        dist[(size_t) k] = d;
+        ++ns;
+    }
+    return jointRefine (w, sub.data(), std::min (ns, kBlock), maxIter, reserve);
 }
 
 /** Linear interpolation of the log frequency where the residual (times sign s) crosses `level` between i0 and i1. */
@@ -264,12 +435,25 @@ inline Band bellFromPeak (const Work& w, int p) noexcept
     if (haveL && haveR) centre = 0.5 * (xl + xr);
     else if (haveL) bw = 2.0 * (w.lf[(size_t) p] - xl);
     else if (haveR) bw = 2.0 * (xr - w.lf[(size_t) p]);
-    bw = std::max (1.0e-3, bw);
-    const double e = std::exp2 (bw);
+    const double e = std::exp2 (std::max (1.0e-3, bw));
     Band b;
     b.kind = kBell;
     b.p = w.clampP (kBell, { centre, v, std::log (std::sqrt (e) / (e - 1.0)) });
     return b;
+}
+
+/** True if the residual's lobe at the low (or high) end peaks at the edge (within CFIT_SHELF_RATIO): a step
+    there, which a shelf fits; a lobe that peaks inside is a bump, which a bell fits without the shelf's
+    far-reaching plateau (greedy shelves on bumps end in fits with large opposing gains). */
+inline bool shelfLike (const Work& w, bool high) noexcept
+{
+    const int m = w.m, e0 = high ? m - 1 : 0, dir = high ? -1 : 1;
+    const double v = w.r[(size_t) e0];
+    if (same (v, 0.0)) return false;
+    const double s = v > 0.0 ? 1.0 : -1.0;
+    double peak = s * v;
+    for (int i = e0; i >= 0 && i < m && s * w.r[(size_t) i] > 0.0; i += dir) peak = std::max (peak, s * w.r[(size_t) i]);
+    return s * v >= CFIT_SHELF_RATIO * peak;
 }
 
 /** Shelf at the low (or high) end: gain = the residual at the edge, frequency = its half-gain crossing. */
@@ -286,11 +470,22 @@ inline Band shelfFromEdge (const Work& w, bool high) noexcept
     return b;
 }
 
+/** Inserts band b at index bi (its response comes out of the residual). */
+inline void insertBand (Work& w, int bi, const Band& b) noexcept
+{
+    w.eval (b, w.trial.data());
+    for (int i = 0; i < w.m; ++i) w.r[(size_t) i] -= w.trial[(size_t) i];
+    for (int k = w.nb; k > bi; --k) w.band[(size_t) k] = w.band[(size_t) k - 1];
+    w.band[(size_t) bi] = b;
+    ++w.nb;
+    if (b.kind != kBell) w.haveShelf[b.kind] = true;
+}
 /** Greedy step: proposes bells at the three most energetic lobes of the residual and shelves at its ends, adds
     the candidate that lowers the cost most, and refines it alone. False when nothing helps. */
 inline bool addBand (Work& w) noexcept
 {
     const int m = w.m;
+    if (w.nb >= kMaxFitBands) return false;
     struct Lobe { int peak = -1; double energy = 0.0; };
     std::array<Lobe, 3> top {};
     for (int i = 0; i < m;)
@@ -322,27 +517,20 @@ inline bool addBand (Work& w) noexcept
     for (int h = 0; h < 2; ++h)
     {
         const int kind = h == 0 ? kLowShelf : kHighShelf;
-        if (! w.haveShelf[kind] && w.lim.lo[(size_t) kind][2] <= w.lim.hi[(size_t) kind][2] && ! same (w.r[h == 0 ? 0 : (size_t) m - 1], 0.0))
-            cand[(size_t) nc++] = shelfFromEdge (w, h != 0);
+        if (! w.haveShelf[kind] && shelfLike (w, h != 0)) cand[(size_t) nc++] = shelfFromEdge (w, h != 0);
     }
-    if (nc == 0) return false;
 
-    const double cost0 = w.cost();
-    double best = cost0;
+    double best = w.cost();
     int bestK = -1;
     for (int k = 0; k < nc && w.budget > 0; ++k)
     {
-        w.eval (cand[(size_t) k].kind, cand[(size_t) k].p, w.trial.data());
-        double c = 0.0;
+        w.eval (cand[(size_t) k], w.trial.data());
+        double c = w.penalty() + w.rho * cand[(size_t) k].p[1] * cand[(size_t) k].p[1];
         for (int i = 0; i < m; ++i) { const double e = w.r[(size_t) i] - w.trial[(size_t) i]; c += e * e; }
         if (c < best) { best = c; bestK = k; }
     }
-    if (bestK < 0 || w.nb >= kMaxFitBands) return false;
-    const Band nb = cand[(size_t) bestK];
-    w.eval (nb.kind, nb.p, w.trial.data());
-    for (int i = 0; i < m; ++i) w.r[(size_t) i] -= w.trial[(size_t) i];
-    w.band[(size_t) w.nb++] = nb;
-    w.haveShelf[nb.kind] = w.haveShelf[nb.kind] || nb.kind != kBell;
+    if (bestK < 0) return false;
+    insertBand (w, w.nb, cand[(size_t) bestK]);
     refineBand (w, w.nb - 1, 8);
     return true;
 }
@@ -350,23 +538,51 @@ inline bool addBand (Work& w) noexcept
 /** Removes band bi (its response goes back into the residual). */
 inline void removeBand (Work& w, int bi) noexcept
 {
-    w.eval (w.band[(size_t) bi].kind, w.band[(size_t) bi].p, w.trial.data());
+    w.eval (w.band[(size_t) bi], w.trial.data());
     for (int i = 0; i < w.m; ++i) w.r[(size_t) i] += w.trial[(size_t) i];
     if (w.band[(size_t) bi].kind != kBell) w.haveShelf[w.band[(size_t) bi].kind] = false;
     for (int k = bi; k < w.nb - 1; ++k) w.band[(size_t) k] = w.band[(size_t) k + 1];
     --w.nb;
 }
 
-/** Sweeps until a sweep gains less than 0.01 % of the cost (or maxSweeps, or the budget is spent). */
-inline void polish (Work& w, int maxSweeps) noexcept
+/** Simplification: a fit can end with redundant bands (two or three bells stacked where one would do, which
+    the refinement reached from different greedy starts). Each band that has a neighbour within half an octave,
+    or whose gain is under 0.5 dB, is tried for removal, smallest gain first: the rest are re-polished jointly
+    and the removal stays if the RMS residual grows by less than 0.005 dB. */
+inline void simplify (Work& w) noexcept
 {
-    double c = w.cost();
-    for (int s = 0; s < maxSweeps && w.budget > 0; ++s)
+    std::array<bool, kMaxFitBands> tried {};
+    for (;;)
     {
-        const double cn = sweep (w, 3);
-        const bool done = c - cn <= 1.0e-4 * c + 1.0e-12 * w.m;
-        c = cn;
-        if (done) break;
+        int pick = -1;
+        for (int b = 0; b < w.nb; ++b)
+        {
+            if (tried[(size_t) b]) continue;
+            bool crowded = std::abs (w.band[(size_t) b].p[1]) < 0.5;
+            for (int c = 0; c < w.nb && ! crowded; ++c)
+                crowded = c != b && std::abs (w.band[(size_t) c].p[0] - w.band[(size_t) b].p[0]) < 0.5;
+            if (crowded && (pick < 0 || std::abs (w.band[(size_t) b].p[1]) < std::abs (w.band[(size_t) pick].p[1]))) pick = b;
+        }
+        if (pick < 0 || w.budget <= 0) return;
+        const auto savedBands = w.band;
+        const auto savedR = w.r;
+        const int savedN = w.nb;
+        bool savedShelf[3] { w.haveShelf[0], w.haveShelf[1], w.haveShelf[2] };
+        const double before = w.rms();
+        removeBand (w, pick);
+        jointRefineAll (w, 8, 0);
+        if (w.rms() <= before + 0.005)
+        {
+            // accepted: the flags follow the bands down one slot
+            for (int b = pick; b < w.nb; ++b) tried[(size_t) b] = tried[(size_t) b + 1];
+            tried[(size_t) w.nb] = false;
+            continue;
+        }
+        w.band = savedBands;
+        w.r = savedR;
+        w.nb = savedN;
+        for (int k = 0; k < 3; ++k) w.haveShelf[k] = savedShelf[k];
+        tried[(size_t) pick] = true;
     }
 }
 } // namespace cfit
@@ -388,7 +604,7 @@ inline int fitCurve (const double* freqs, const double* targetDb, int numPoints,
     const double nyquist = 0.5 * (std::isfinite (sampleRate) ? std::min (1536000.0, std::max (8000.0, sampleRate)) : 48000.0);
     if (maxBands == 0 || ! (gMax > 0.0)) return 0;
 
-    cfit::Work w;   // (~40 KB)
+    cfit::Work w;   // (~37 KB)
     // working points: every stride-th input (at most kMaxFitPoints), valid ones only, sorted by frequency
     const int stride = (numPoints + kMaxFitPoints - 1) / kMaxFitPoints;
     for (int i = 0; i < numPoints && w.m < kMaxFitPoints; i += stride)
@@ -424,38 +640,44 @@ inline int fitCurve (const double* freqs, const double* targetDb, int numPoints,
     }
     if (! options.allowShelves) w.haveShelf[cfit::kLowShelf] = w.haveShelf[cfit::kHighShelf] = true;   // (never proposed)
 
-    // work budget in band evaluations: ~40 per band on 256 points is typical; the cap is generous
-    w.budget = (long long) (450 * maxBands) * 256 / std::max (256, w.m) + 64;
+    // work budget, in band evaluations at one point: ~3000 band evaluations for 12 bands, whatever the grid
+    w.budget = (long long) (250 * maxBands + 500) * w.m;
+    w.rho = CFIT_RHO * w.m;
 
     double rms = w.rms();
-    while (w.nb < maxBands && rms >= tol && w.budget > 0)
+#ifdef CFIT_TRACE
+    const long long b0 = w.budget;
+#endif
+    const long long total = w.budget;
+    while (w.nb < maxBands && rms >= tol && w.budget > total / 2)
     {
         if (! cfit::addBand (w)) break;
+#if CFIT_VARIANT == 1
+        cfit::refineNeighbourhood (w, w.nb - 1, 3, total / 2);
+#else
         cfit::sweep (w, 2);
+#endif
         const double after = w.rms();
         // a band that gains (almost) nothing is not worth showing: drop it and stop
         if (rms - after < 0.002 + 0.002 * rms) { cfit::removeBand (w, w.nb - 1); rms = w.rms(); break; }
         rms = after;
     }
-    cfit::polish (w, 24);
+#ifdef CFIT_TRACE
+    std::printf ("  greedy: %d bands rms %.3f evals %.0f\n", w.nb, w.rms(), (double) (b0 - w.budget) / w.m);
+#endif
+    cfit::jointRefineAll (w, 40, total / 5);
+#ifdef CFIT_TRACE
+    std::printf ("  polish: rms %.3f evals %.0f\n", w.rms(), (double) (b0 - w.budget) / w.m);
+#endif
 
-    // drop bands that do not matter (the polish may have made one redundant), then re-polish
-    bool removed = false;
-    for (int b = w.nb - 1; b >= 0 && w.budget > 0; --b)
-    {
-        const double before = w.rms();
-        cfit::Band keep = w.band[(size_t) b];
-        cfit::removeBand (w, b);
-        if (w.rms() - before < 0.005) { removed = true; continue; }
-        // put it back (same slot)
-        w.eval (keep.kind, keep.p, w.trial.data());
-        for (int i = 0; i < w.m; ++i) w.r[(size_t) i] -= w.trial[(size_t) i];
-        for (int k = w.nb; k > b; --k) w.band[(size_t) k] = w.band[(size_t) k - 1];
-        w.band[(size_t) b] = keep;
-        ++w.nb;
-        if (keep.kind != cfit::kBell) w.haveShelf[keep.kind] = true;
-    }
-    if (removed) cfit::polish (w, 8);
+    cfit::simplify (w);
+#ifdef CFIT_TRACE
+    std::printf ("  simplify: %d bands rms %.3f evals %.0f budget left %.0f\n", w.nb, w.rms(), (double) (b0 - w.budget) / w.m, (double) w.budget / w.m);
+#endif
+#if CFIT_FINAL_UNPEN
+    w.rho = 0.0;
+    cfit::jointRefineAll (w, 10, 0);
+#endif
 
     // sorted by frequency (bands numbered left to right)
     std::array<int, kMaxFitBands> order {};
