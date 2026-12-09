@@ -27,10 +27,13 @@
 //     high Q) is split into two sections that each carry one resonance, so both are impulse-invariant;
 //   - high-pass sections keep their zeros exactly at DC, notch sections exactly on the unit circle.
 //
+//   - the matched cascade is then refined where it misses the analog magnitude (see "Refinement" below).
+//
 // Section count depends only on the shape and slope, never on gain, frequency or Q, so a band whose gain moves
-// through 0 dB keeps the same filter-state layout (a 0 dB bell is one identity section).
+// through 0 dB keeps the same filter-state layout (a 0 dB bell is identity sections).
 
 #include "Common.h"
+#include "Fft.h"
 
 #include <array>
 #include <cmath>
@@ -268,11 +271,12 @@ inline void addCut (bool lowCut, int order, double q, double f0, ACascade& a) no
 inline ASection bandPassSection (double q, double f0) noexcept { return section2 (0.0, 1.0 / q, 0.0, 1.0, 1.0 / q, 1.0, f0, f0); }
 
 /** Flat tilt: first-order high shelves one octave apart from 10 Hz to 40 kHz (13 of them), each stepping
-    G / 5 dB, sum to a straight line of G / 5 dB per octave; the constant gain puts 0 dB at f0. The chain is
-    finite, so the shelves missing beyond each end would still tilt the band edges: their tails fall as
-    1 / f^2 (and f^2 above), like the end shelves' own, and the sum of the missing tails is 1/4 + 1/16 + ... =
-    1/3 of the end shelf's, so moving the end shelves outward ... inward by sqrt (4/3) in frequency absorbs it
-    (keeps the line within 0.3 dB over 20 Hz .. 20 kHz at every gain). */
+    G / 5 dB, sum to a straight line of G / 5 dB per octave plus a small ripple, periodic in log f; the constant
+    gain puts the line (not the ripple) through 0 dB at f0. The chain is finite, so the shelves missing beyond
+    each end would still tilt the band edges: their tails fall as 1 / f^2 (and f^2 above), like the end
+    shelves' own, and the sum of the missing tails is 1/4 + 1/16 + ... = 1/3 of the end shelf's, so moving each
+    end shelf inward by sqrt (4/3) in frequency (its tail grows by 4/3) absorbs it. The response then stays
+    within 0.22 dB of the line over 20 Hz .. 20 kHz at every gain. */
 constexpr int kFlatTiltShelves = 13;
 
 inline double flatTiltCentre (int k) noexcept
@@ -290,8 +294,19 @@ inline void addFlatTilt (double gainDb, double f0, ACascade& a) noexcept
         const double fc = flatTiltCentre (k);
         a.add (section1 (rho, rho * rho, rho, 1.0, fc, fc));
     }
-    const double at = std::abs (a.at (f0));
-    a.gain = at > 0.0 && std::isfinite (at) ? 1.0 / at : 1.0;
+    // The cascade is the line plus a ripple periodic in log f (one period per octave). The line, not the ripple,
+    // goes through 0 dB at f0: its offset is the ripple's mean, taken over one octave in the middle of the chain
+    // (8 points, exact for the ripple's harmonics below the 8th).
+    const double slopeDb = gainDb / 5.0;
+    double offset = 0.0;
+    for (int k = 0; k < 8; ++k)
+    {
+        const double f = 640.0 * std::exp2 (k / 8.0);
+        offset += 20.0 * std::log10 (std::abs (a.at (f))) - slopeDb * std::log2 (f / 640.0);
+    }
+    offset /= 8.0;
+    const double lineAtF0 = offset + slopeDb * std::log2 (f0 / 640.0);
+    a.gain = std::isfinite (lineAtF0) ? std::pow (10.0, -lineAtF0 / 20.0) : 1.0;
 }
 
 /** The analog prototype of a (sanitised) band at frequency f0, sectioned for realisation at fs (fs = 0: for
@@ -593,21 +608,36 @@ inline Biquad matchSecondOrder (const ASection& a, double fs, bool& inverted) no
 // between the matched points, because |H_a|^2 is rational in w^2 while |H_d|^2 is rational in sin^2 (w/2).
 // Even the best single biquad cannot follow such a section to 0.1 dB (measured by brute-force optimisation:
 // 0.07 .. 0.17 dB for a Q 0.1 bell at 1 kHz or a Q 1.7 bell at 13 kHz, fs 44.1 kHz). So every band of the
-// zero-latency filter ends with one correction biquad, and where the matched cascade misses the analog
-// magnitude by more than 5 % of the tolerance, the correction and the (up to three) worst sections are fitted
-// jointly to the analog magnitude at probe frequencies (Levenberg-Marquardt on the log-magnitude error, from
-// the matched design). DC and Nyquist stay exactly matched throughout. Below ~fs/16 the matched design is
-// already exact to a few thousandths of a dB and nothing is fitted (the correction is the identity).
+// zero-latency filter (below 16 sections) ends with one correction biquad, and where the matched cascade
+// misses the analog magnitude by more than kGoodEnough of the tolerance, the correction and the worst sections
+// are refitted jointly to the analog magnitude:
+//   - groups: up to kJointSlots groups of identical slots (a high-order notch is many copies of one section)
+//     are refitted, each as one model raised to the group's size; a large group is split in thirds so the
+//     copies can spread (a symmetry-breaking perturbation starts them apart);
+//   - objective: the worst (minimax, not least-squares) log-magnitude error at probe frequencies weighted by
+//     the spec's tolerance, by Lawson's iteratively reweighted least squares (C. L. Lawson, 1961) around a
+//     Levenberg-Marquardt inner solver, started from the matched design;
+//   - DC and Nyquist are probes like any other (DC to the spec's tolerance, Nyquist to ~1 dB): the fitted
+//     gains there are free, which is what lets a section near Nyquist be fitted at all;
+//   - every candidate is verified on a denser set of check points (1/3 octave down to ~8 Hz, fs/256 steps
+//     above fs/8, the fitted roots' own frequencies); missed maxima become probes and the fit is repeated
+//     (an exchange step, at most kFitRounds rounds), and a fit is kept only if it beats the matched cascade
+//     on the check points;
+//   - every root of a fitted section keeps at least half the distance from the unit circle of the band's
+//     sharpest analog root (a resonance parked between probes would be invisible to them).
+// The design is deterministic (fixed iteration counts, no randomness) and allocation-free. Below ~fs/16 the
+// matched design is already exact to a few thousandths of a dB and nothing is fitted (the correction is the
+// identity).
 //
 // Parameterisation (cancellation-free, stability built in). With c = cos^2 (w/2), s = sin^2 (w/2):
 //     |A|^2 = (c x1 - s x2)^2 + 4 c s u^2,  x1 = A(1), x2 = A(-1), u = 1 - a2 = 2 - (x1 + x2) / 2
 //     |B|^2 = (c y1 - s y2)^2 + 4 c s v^2,  y1 = B(1), y2 = B(-1), v = b0 - b2
 // (the identity behind the closed form of the matched numerator). The biquad is stable iff x1 > 0, x2 > 0,
-// u > 0, and the numerator is minimum phase iff y1, y2, v >= 0. Exact DC / Nyquist: y1 = h0 x1, y2 = hN x2.
-// Free parameters: ln x1, ln x2 and (for a general numerator) ln v, so positivity cannot be lost. Structural
-// zeros are kept: a high pass keeps its double zero at DC (y1 = 0, v = 0), a band pass its zero at DC
-// (y1 = 0), a notch its zeros on the unit circle. A section designed in the inverse orientation is fitted as
-// its inverse, so its sharper roots keep two free parameters.
+// u > 0, and the numerator is minimum phase iff y1, y2, v >= 0. With y1 = h0 x1, y2 = hN x2 the free
+// parameters are ln x1, ln x2, ln v, ln h0, ln hN, so positivity cannot be lost. Structural zeros are kept: a
+// high pass keeps its double zero at DC (y1 = 0, v = 0), a band pass its zero at DC (y1 = 0), a notch its
+// zeros on the unit circle. A section designed in the inverse orientation is fitted as its inverse, so its
+// sharper roots keep two free parameters. Only one model of a fit carries a free overall gain.
 
 constexpr int kMaxProbes = 128;
 
@@ -638,6 +668,7 @@ struct Probes
     std::array<double, kMaxProbes> f {}, c {}, s {}, lnT {}, w {};
 
     static double weight (double hz, double fs) noexcept { return hz <= 0.405 * fs ? 1.0 : (hz <= 0.485 * fs ? 0.04 : 0.01); }
+
     static bool inRange (double hz, double fs) noexcept { return hz > 0.0 && hz < 0.4985 * fs; }
 
     void addPoint (double hz, double cc, double ss, double weightValue) noexcept
@@ -700,11 +731,12 @@ struct RefineModel
     bool inverted = false;   // the parameters describe 1 / H (a section designed in the inverse orientation)
     double uMin = 0.0;       // the sharpest roots allowed (see sharpness())
     int power = 1;           // the model stands for this many identical sections
+    bool fixedScale = false; // another model of the fit carries the overall gain (one gain is redundant)
 
     // free log-parameters, in this order: x1, x2, then v, h0, hN where the numerator structure has them
     bool hasV() const noexcept  { return kind == NumKind::general || kind == NumKind::dcZero; }
-    bool hasH0() const noexcept { return kind == NumKind::general || kind == NumKind::unitCircle; }
-    bool hasHN() const noexcept { return kind != NumKind::unitCircle; }
+    bool hasH0() const noexcept { return kind == NumKind::general || (kind == NumKind::unitCircle && ! fixedScale); }
+    bool hasHN() const noexcept { return kind != NumKind::unitCircle && ! fixedScale; }
     int numParams() const noexcept { return 2 + (hasV() ? 1 : 0) + (hasH0() ? 1 : 0) + (hasHN() ? 1 : 0); }
 
     double u() const noexcept { return 2.0 - 0.5 * (x1 + x2); }
@@ -825,11 +857,6 @@ struct RefineModel
         if (hasHN()) hN *= factor (d[i++]);
     }
 };
-        x1 *= factor (d[0]);
-        x2 *= factor (d[1]);
-        if (numParams() == 3) v *= factor (d[2]);
-    }
-};
 
 constexpr int kJointSlots = 3, kMaxFitModels = kJointSlots + 1, kMaxParams = 5 * kMaxFitModels;
 
@@ -838,13 +865,9 @@ inline double normalisedError (double worstLn) noexcept { return worstLn * (10.0
 inline double lnFromNormalised (double e) noexcept { return e * 0.1 * 2.302585092994046 / 10.0; }
 
 /** A band whose worst probe error is below this fraction of the tolerance is left as designed. */
-#ifndef VGE
-#define VGE 0.05
-#define VFT 0.1
-#endif
-constexpr double kGoodEnough = VGE;
+constexpr double kGoodEnough = 0.2;
 /** A fit stops once its worst probe error is below this fraction of the tolerance. */
-constexpr double kFitTarget = VFT;
+constexpr double kFitTarget = 0.25;
 
 /** Weighted squared log error of the product of the models against the probe targets, with the probe weights
     multiplied by `lawson` (nullptr: by 1); optionally residuals r, Jacobian J (by every model's log-parameters,
@@ -878,27 +901,35 @@ inline double evaluateModels (const Probes& p, const double* lawson, const Refin
     return cost;
 }
 
-/** Solves the k x k system M x = b (k <= kMaxParams) by Gaussian elimination with partial pivoting. */
+/** Solves the symmetric positive definite k x k system M x = b (k <= kMaxParams) by Cholesky decomposition;
+    false if M is not numerically positive definite. */
 inline bool solveSmall (int k, double (*M)[kMaxParams], double* b) noexcept
 {
-    for (int col = 0; col < k; ++col)
+    for (int j = 0; j < k; ++j)
     {
-        int piv = col;
-        for (int r = col + 1; r < k; ++r) if (std::abs (M[r][col]) > std::abs (M[piv][col])) piv = r;
-        if (! (std::abs (M[piv][col]) > 1.0e-300)) return false;
-        if (piv != col) { for (int j = 0; j < k; ++j) std::swap (M[col][j], M[piv][j]); std::swap (b[col], b[piv]); }
-        for (int r = col + 1; r < k; ++r)
+        double d = M[j][j];
+        for (int i = 0; i < j; ++i) d -= M[j][i] * M[j][i];
+        if (! (d > 1.0e-300)) return false;
+        const double l = std::sqrt (d);
+        M[j][j] = l;
+        for (int r = j + 1; r < k; ++r)
         {
-            const double f = M[r][col] / M[col][col];
-            for (int j = col; j < k; ++j) M[r][j] -= f * M[col][j];
-            b[r] -= f * b[col];
+            double acc = M[r][j];
+            for (int i = 0; i < j; ++i) acc -= M[r][i] * M[j][i];
+            M[r][j] = acc / l;
         }
     }
-    for (int col = k - 1; col >= 0; --col)
+    for (int r = 0; r < k; ++r)   // L y = b
     {
-        double acc = b[col];
-        for (int j = col + 1; j < k; ++j) acc -= M[col][j] * b[j];
-        b[col] = acc / M[col][col];
+        double acc = b[r];
+        for (int i = 0; i < r; ++i) acc -= M[r][i] * b[i];
+        b[r] = acc / M[r][r];
+    }
+    for (int r = k - 1; r >= 0; --r)   // L^T x = y
+    {
+        double acc = b[r];
+        for (int i = r + 1; i < k; ++i) acc -= M[i][r] * b[i];
+        b[r] = acc / M[r][r];
     }
     for (int i = 0; i < k; ++i) if (! std::isfinite (b[i])) return false;
     return true;
@@ -909,11 +940,7 @@ inline bool solveSmall (int k, double (*M)[kMaxParams], double* b) noexcept
     current error, which drives the least-squares solution towards the minimax one), each pass solved by
     Levenberg-Marquardt over the log-parameters. Stops early once the worst error is below 10 % of the
     tolerance. The models are replaced by the iterate with the lowest worst error, if it beats the start. */
-#ifndef VLP
-#define VLP 8
-#define VIP 10
-#endif
-constexpr int kLawsonPasses = VLP, kIterationsPerPass = VIP;
+constexpr int kLawsonPasses = 8, kIterationsPerPass = 10;
 
 inline void fitModels (const Probes& p, RefineModel* m, int count) noexcept
 {
@@ -1097,7 +1124,7 @@ inline void refineBand (const ACascade& a, double fs, const SlotMap& map, bool c
     Probes p;
     double fBand = 1.0e300;
     for (int i = 0; i < a.n; ++i) fBand = std::min (fBand, std::min (a.s[(size_t) i].fm, a.s[(size_t) i].f));
-    const double fLow = fBand / 256.0;
+    const double fLow = std::min (fBand / 256.0, 8.0);   // the fit must stay right down to the audible floor
     p.edges (fs);
     p.grid (fBand, fLow, fs);
     double lastFr = -1.0, lastQ = -1.0;
@@ -1113,23 +1140,33 @@ inline void refineBand (const ACascade& a, double fs, const SlotMap& map, bool c
     std::array<double, kMaxProbes> lnD {};
     double worst = 0.0;
     int kept = 0;
-    for (int i = 0; i < p.n; ++i)
+    auto keepAudible = [&] (int from)   // drops the probes in [from, p.n) where the band is below -60 dB
     {
-        const double ta = analog2 (p.f[(size_t) i]);
-        double td = 1.0;
-        for (int k = 0; k < n; ++k) td *= forms[(size_t) k].mag2 (p.c[(size_t) i], p.s[(size_t) i]);
-        if (! (ta > CheckPoints::kFloor) || ! (td > 0.0) || ! std::isfinite (ta * td)) continue;
-        p.f[(size_t) kept] = p.f[(size_t) i]; p.c[(size_t) kept] = p.c[(size_t) i]; p.s[(size_t) kept] = p.s[(size_t) i];
-        p.w[(size_t) kept] = p.w[(size_t) i];
-        p.lnT[(size_t) kept] = std::log (ta);
-        lnD[(size_t) kept] = std::log (td);
-        worst = std::max (worst, std::sqrt (p.w[(size_t) kept]) * std::abs (p.lnT[(size_t) kept] - lnD[(size_t) kept]));
-        ++kept;
+        for (int i = from; i < p.n; ++i)
+        {
+            const double ta = analog2 (p.f[(size_t) i]);
+            double td = 1.0;
+            for (int k = 0; k < n; ++k) td *= forms[(size_t) k].mag2 (p.c[(size_t) i], p.s[(size_t) i]);
+            if (! (ta > CheckPoints::kFloor) || ! (td > 0.0) || ! std::isfinite (ta * td)) continue;
+            const size_t o = (size_t) kept++;
+            p.f[o] = p.f[(size_t) i]; p.c[o] = p.c[(size_t) i]; p.s[o] = p.s[(size_t) i]; p.w[o] = p.w[(size_t) i];
+            p.lnT[o] = std::log (ta);
+            lnD[o] = std::log (td);
+            worst = std::max (worst, std::sqrt (p.w[o]) * std::abs (p.lnT[o] - lnD[o]));
+        }
+        p.n = kept;
+    };
+    keepAudible (0);
+    // a narrow audible region (a steep band pass) gets 24 more probes spread over it
+    double lo = 1.0e300, hi = 0.0;
+    for (int i = 0; i < p.n; ++i) if (p.f[(size_t) i] > 0.0 && p.f[(size_t) i] < 0.5 * fs) { lo = std::min (lo, p.f[(size_t) i]); hi = std::max (hi, p.f[(size_t) i]); }
+    if (p.n < 24 && hi > lo)
+    {
+        const int first = p.n;
+        const double ratio = std::pow (1.3 * hi / (lo / 1.3), 1.0 / 23.0);
+        for (int k = 0; k < 24; ++k) p.add (lo / 1.3 * std::pow (ratio, k), fs);
+        keepAudible (first);
     }
-    p.n = kept;
-#ifdef VDEBUG
-    std::printf ("matched probe worst %g (probes %d)\n", normalisedError (worst), p.n);
-#endif
     if (p.n < 8 || ! std::isfinite (worst) || normalisedError (worst) < kGoodEnough) return;
 
     // groups of identical slots, and how far each misses its analog sections (a group's error adds up)
@@ -1167,25 +1204,27 @@ inline void refineBand (const ACascade& a, double fs, const SlotMap& map, bool c
         groupOf[(size_t) k] = g;
         ++groupSize[(size_t) g];
     }
-    // a large group is split while fewer than kJointSlots groups exist: two half-cascades with their own
-    // sections follow the analog cascade much more closely than one section raised to the full power
-    while (numGroups < kJointSlots)
+    // a large group is split (a third of it moves to a new group) while fewer than maxGroups groups exist:
+    // sub-cascades with their own sections follow the analog cascade much more closely than one section raised
+    // to the full power. A band without a correction slot (16 sections) refits one more group instead.
+    const int maxGroups = correctionSlot ? kJointSlots : kMaxFitModels;
+    while (numGroups < maxGroups)
     {
         int big = -1;
         for (int g = 0; g < numGroups; ++g) if (groupSize[(size_t) g] >= 2 && (big < 0 || groupSize[(size_t) g] > groupSize[(size_t) big])) big = g;
         if (big < 0) break;
         const int newGroup = numGroups++;
-        int move = groupSize[(size_t) big] / 2;
+        int move = std::max (1, groupSize[(size_t) big] / 3);
         groupSize[(size_t) big] -= move;
         groupSize[(size_t) newGroup] = move;
         groupErr[(size_t) newGroup] = groupErr[(size_t) big];
         for (int k = n - 1; k >= 0 && move > 0; --k)
             if (groupOf[(size_t) k] == big) { groupOf[(size_t) k] = newGroup; groupLead[(size_t) newGroup] = k; --move; }
     }
-    int chosen[kJointSlots] {};
+    int chosen[kMaxFitModels] {};
     std::array<bool, kMaxSections> taken {}, refit {};
     int np = 0;
-    for (; np < std::min (kJointSlots, numGroups); ++np)
+    for (; np < std::min (maxGroups, numGroups); ++np)
     {
         int bestGroup = -1;
         for (int g = 0; g < numGroups; ++g)
@@ -1275,6 +1314,19 @@ inline void refineBand (const ACascade& a, double fs, const SlotMap& map, bool c
         const size_t k = (size_t) groupLead[(size_t) chosen[j]];
         start[j] = RefineModel::of (out.s[k], map.kind[k], map.czOverSz[k], map.inverted[k]);
         start[j].power = power[j];
+        start[j].fixedScale = correctionSlot || j > 0;
+        // groups split from one group start alike: a small deterministic offset breaks the symmetry (identical
+        // Jacobian columns would keep them identical)
+        for (int i = 0; i < j; ++i)
+        {
+            const Biquad& other = out.s[(size_t) groupLead[(size_t) chosen[i]]];
+            if (other.a1 == out.s[k].a1 && other.a2 == out.s[k].a2)
+            {
+                start[j].x1 *= 1.0 + 0.02 * j;
+                start[j].x2 *= 1.0 - 0.02 * j;
+                break;
+            }
+        }
         start[j].uMin = 0.5 * std::min (bandSharpness, start[j].sharpness());
     }
     if (correctionSlot)
@@ -1299,11 +1351,6 @@ inline void refineBand (const ACascade& a, double fs, const SlotMap& map, bool c
         for (int j = 0; j < numModels; ++j) { cand[j] = m[j].biquad(); ok = ok && usable (cand[j]); }
         if (! ok) break;
         const double candErr = checkError (cand);
-#ifdef VDEBUG
-        { double pw = 0; evaluateModels (p, nullptr, m, numModels, nullptr, nullptr, &pw);
-          std::printf ("round %d groups %d models %d probes %d checks %d bestErr %g candErr %g probeErr %g\n", round, numGroups, numModels, p.n, g.n, normalisedError (bestErr), normalisedError (candErr), normalisedError (pw));
-          for (int j = 0; j < numModels; ++j) std::printf ("   cand %d (power %d): %g %g %g %g %g\n", j, power[j], cand[j].b0, cand[j].b1, cand[j].b2, cand[j].a1, cand[j].a2); }
-#endif
         if (candErr < bestErr)
         {
             bestErr = candErr;
@@ -1327,8 +1374,9 @@ inline void refineBand (const ACascade& a, double fs, const SlotMap& map, bool c
             if (pick < 0) break;
             const double hz = g.f[(size_t) pick];
             for (int i = 0; i < g.n; ++i) if (std::abs (g.f[(size_t) i] - hz) < 0.01 * hz) err[(size_t) i] = 0.0;
-            p.add (hz, g.c[(size_t) pick], g.s[(size_t) pick], fs);
-            p.lnT[(size_t) p.n - 1] = g.lnA[(size_t) pick] - g.lnRest[(size_t) pick];
+            const int before = p.n;
+            p.addPoint (hz, g.c[(size_t) pick], g.s[(size_t) pick], g.w[(size_t) pick]);
+            if (p.n > before) p.lnT[(size_t) p.n - 1] = g.lnA[(size_t) pick] - g.lnRest[(size_t) pick];
         }
         if (added == 0) break;
     }
@@ -1455,14 +1503,20 @@ inline void designDigital (const BandSpec& spec, double sampleRate, SectionList&
     fdetail::realise (a, fs, true, out);
 }
 
+namespace fdetail
+{
+/** An evaluation frequency: |f|, NaN -> 0, and at most 1 THz (every prototype is at its asymptote there, to
+    double precision, and (f / f0)^2 cannot overflow). */
+inline double evaluationFreq (double hz) noexcept { return std::isfinite (hz) ? std::min (std::abs (hz), 1.0e12) : (std::isnan (hz) ? 0.0 : 1.0e12); }
+}
+
 /** The analog prototype H(j 2 pi f). */
 inline std::complex<double> analogResponse (const BandSpec& spec, double freqHz) noexcept
 {
     const BandSpec b = fdetail::sanitise (spec);
     fdetail::ACascade a;
     fdetail::buildAnalog (b, b.freq, 0.0, a);
-    const double f = std::isfinite (freqHz) ? std::abs (freqHz) : 0.0;
-    return a.at (f);
+    return a.at (fdetail::evaluationFreq (freqHz));
 }
 
 /** Magnitude a linear-phase realisation should have: |analog|, or for Brickwall an ideal brickwall (1 in the
@@ -1471,7 +1525,7 @@ inline std::complex<double> analogResponse (const BandSpec& spec, double freqHz)
 inline double linearPhaseMagnitude (const BandSpec& spec, double freqHz) noexcept
 {
     const BandSpec b = fdetail::sanitise (spec);
-    const double f = std::isfinite (freqHz) ? std::abs (freqHz) : 0.0;
+    const double f = fdetail::evaluationFreq (freqHz);
     if (b.slope != Slope::brickwall || ! usesSlope (b.shape)) return std::abs (analogResponse (b, f));
     const double up = fdetail::brickStep (f, b.freq);   // 0 below f0 -> 1 above
     switch (b.shape)
