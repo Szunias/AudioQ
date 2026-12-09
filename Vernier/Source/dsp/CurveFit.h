@@ -19,20 +19,25 @@
 //      peaking-filter relation, exact for FilterDesign's bell) and whose gain is the peak; an end of the grid
 //      where the residual peaks at the edge (a step, not a bump) proposes a shelf there (gain = the edge value,
 //      frequency = its half-gain crossing). The candidate that lowers the cost most is added and refined alone
-//      (a few Levenberg-Marquardt steps on its three parameters: coordinate refinement of one block).
+//      (a few Levenberg-Marquardt steps on its three parameters: coordinate refinement of one block). When none
+//      helps at those gains (a Q range too narrow for the lobes' widths: a bell at the peak gain overshoots), the
+//      candidates are tried at the least-squares gain for their shape.
 //   2. Coordinate refinement of the bands around it: a joint Levenberg-Marquardt step (Marquardt 1963) on the
 //      block made of the new band and its nearest neighbours (kBlock bands), the others held fixed - bands that
 //      overlap are coupled, and one-band-at-a-time steps zig-zag between them.
 //   3. Repeat 1-2 until the RMS residual is below toleranceDb, maxBands are used, or a new band no longer pays
-//      for itself (it gains under 0.002 dB + 0.2 % RMS: dropped). Then a joint polish of every band, and a
-//      simplification pass: a band stacked within half an octave of another (or under 0.5 dB) is removed if,
-//      after its neighbours are refined again, the RMS residual grows by less than 0.005 dB.
+//      for itself (it gains under 0.002 dB + 0.2 % RMS: dropped, and step 1 is retried once with every candidate
+//      at its least-squares gain too). Then a joint polish of every band, and a simplification pass: a band
+//      stacked within half an octave of another (or under 0.5 dB) is removed if, after its neighbours are refined
+//      again, the RMS residual grows by less than 0.005 dB.
+//   4. Refill: if that left bands unused and the residual above toleranceDb (a band removed, or a greedy stop that
+//      the joint polish has moved past), one more round of 1-3 on a quarter more budget.
 // Jacobians are forward differences of the band responses (stepping inward at a bound); steps are projected into
 // the box of limits. Bands come back sorted by frequency.
 // Deterministic (no randomness, a fixed order of operations), allocation-free (~100 KB of stack at most: the
 // working grid and the joint normal equations, accumulated over chunks of points) and bounded: the work stops at
-// a budget of band evaluations proportional to maxBands (~20 ms for 12 bands on 256 points on a desktop core,
-// ~40 ms for 24). A UI-thread tool, not for the audio thread.
+// a budget of band evaluations proportional to maxBands (at most ~25 ms for 12 bands on 256 points on a desktop
+// core, ~50 ms for 24). A UI-thread tool, not for the audio thread.
 
 #include "Common.h"
 #include "FilterDesign.h"
@@ -70,8 +75,9 @@ constexpr double kGainPenalty = 1.0e-4;
 constexpr int kBlock = 6;
 /** A shelf is proposed at an end only where the residual's lobe there is at least this fraction of its peak at the
     edge itself. */
-constexpr double kShelfLikeRatio = 0.85;
-/** Work budget, in band evaluations (one band at every point): kBudgetBase + kBudgetPerBand * maxBands. */
+constexpr double kShelfLikeRatio = 0.6;
+/** Work budget, in band evaluations (one band at every point): kBudgetBase + kBudgetPerBand * maxBands, and a
+    quarter of that more for the refill round. */
 constexpr long long kBudgetBase = 500, kBudgetPerBand = 250;
 /** Forward-difference steps of p (octave, dB, ln Q): small against any feature a band can have at Q <= 40. */
 constexpr std::array<double, 3> kFdStep { 1.0e-4, 1.0e-3, 1.0e-4 };
@@ -90,10 +96,11 @@ struct Band
     double lambda = 1.0e-3;   // Levenberg-Marquardt damping of its own block, kept between visits
 };
 
-/** Box limits of p, per kind. */
+/** Box limits of p, per kind (and of frequency and Q in Hz / plain, so the output meets them exactly). */
 struct Limits
 {
     std::array<std::array<double, 3>, 3> lo {}, hi {};
+    std::array<double, 3> fLo {}, fHi {}, qLo {}, qHi {};
 };
 
 inline BandSpec toSpec (int kind, const std::array<double, 3>& p) noexcept
@@ -498,9 +505,12 @@ inline void removeBand (Work& w, int bi) noexcept
 }
 
 /** Greedy step: proposes bells at the three most energetic lobes of the residual and shelves at shelf-like ends,
-    adds the candidate that lowers the cost most (one evaluation each) and refines it alone. False when none
-    helps. */
-inline bool addBand (Work& w) noexcept
+    adds the candidate that lowers the cost most and refines it alone. False when none helps. Each candidate is
+    tried at its estimated gain (the lobe's peak, the edge's value) and, with lsGains or when none of those
+    helps, also at the least-squares gain for its shape (a band's dB response is close to proportional to its
+    gain). The two differ where the Q range cannot follow a lobe's width: a bell at the peak gain overshoots,
+    while a lower one still fits part of the residual. */
+inline bool addBand (Work& w, bool lsGains) noexcept
 {
     const int m = w.m;
     if (w.nb >= kMaxFitBands) return false;
@@ -528,22 +538,50 @@ inline bool addBand (Work& w) noexcept
         i = j;
     }
 
+    // a shelf where an end is shelf-like; a bell for each lobe, except one that peaks on an end a shelf is
+    // proposed for (a bell centred on the edge of the grid is a shelf in disguise, and less readable)
     std::array<Band, 5> cand {};
     int nc = 0;
-    for (const auto& l : top)
-        if (l.peak >= 0) cand[(size_t) nc++] = bellFromPeak (w, l.peak);
+    bool shelfAt[2] {};
     for (int h = 0; h < 2; ++h)
-        if (! w.haveShelf[h == 0 ? kLowShelf : kHighShelf] && shelfLike (w, h != 0)) cand[(size_t) nc++] = shelfFromEdge (w, h != 0);
+        if (! w.haveShelf[h == 0 ? kLowShelf : kHighShelf] && shelfLike (w, h != 0))
+        {
+            cand[(size_t) nc++] = shelfFromEdge (w, h != 0);
+            shelfAt[h] = true;
+        }
+    for (const auto& l : top)
+        if (l.peak >= 0 && ! (shelfAt[0] && l.peak == 0) && ! (shelfAt[1] && l.peak == m - 1))
+            cand[(size_t) nc++] = bellFromPeak (w, l.peak);
 
+    const double other = w.penalty();
+    const auto costOf = [&w, m, other] (double gain) {
+        double c = other + w.rho * gain * gain;
+        for (int i = 0; i < m; ++i) { const double e = w.r[(size_t) i] - w.trial[(size_t) i]; c += e * e; }
+        return c;
+    };
     double best = w.cost();
     int bestK = -1;
+    std::array<double, std::tuple_size<decltype (cand)>::value> ls {};   // per candidate: the least-squares gain for its shape
     for (int k = 0; k < nc && w.budget > 0; ++k)
     {
-        w.eval (cand[(size_t) k], w.trial.data());
-        double c = w.penalty() + w.rho * cand[(size_t) k].p[1] * cand[(size_t) k].p[1];
-        for (int i = 0; i < m; ++i) { const double e = w.r[(size_t) i] - w.trial[(size_t) i]; c += e * e; }
-        if (c < best) { best = c; bestK = k; }
+        const Band& c = cand[(size_t) k];
+        w.eval (c, w.trial.data());
+        const double ck = costOf (c.p[1]);
+        if (ck < best) { best = ck; bestK = k; }
+        double rs = 0.0, ss = 0.0;
+        for (int i = 0; i < m; ++i) { rs += w.r[(size_t) i] * w.trial[(size_t) i]; ss += w.trial[(size_t) i] * w.trial[(size_t) i]; }
+        ls[(size_t) k] = ss > 0.0 ? c.p[1] * rs / (ss + w.rho * c.p[1] * c.p[1]) : 0.0;
     }
+    if (lsGains || bestK < 0)
+        for (int k = 0; k < nc && w.budget > 0; ++k)
+        {
+            if (! (std::abs (ls[(size_t) k]) > 1.0e-3)) continue;
+            Band b = cand[(size_t) k];
+            b.p = w.clampP (b.kind, { b.p[0], ls[(size_t) k], b.p[2] });
+            w.eval (b, w.trial.data());
+            const double ck = costOf (b.p[1]);
+            if (ck < best) { best = ck; bestK = k; cand[(size_t) k] = b; }
+        }
     if (bestK < 0) return false;
     insertBand (w, w.nb, cand[(size_t) bestK]);
     refineBand (w, w.nb - 1, 8);
@@ -632,38 +670,59 @@ inline int fitCurve (const double* freqs, const double* targetDb, int numPoints,
     for (int i = 0; i < w.m; ++i) { w.lf[(size_t) i] = std::log2 (w.f[(size_t) i]); w.r[(size_t) i] = w.t[(size_t) i]; }
 
     // limits: bells inside the grid, shelves up to an octave beyond it, everything inside the parameter ranges
-    const double lfMin = std::log2 (kMinFreqHz), lfMax = std::log2 (kMaxFreqHz);
-    const double gridLo = w.lf[0], gridHi = w.lf[(size_t) w.m - 1];
-    const double bandLo[3] = { gridLo, gridLo - 1.0, gridLo - 1.0 }, bandHi[3] = { gridHi, gridHi + 1.0, gridHi + 1.0 };
     for (size_t k = 0; k < 3; ++k)
     {
-        auto& lo = w.lim.lo[k];
-        auto& hi = w.lim.hi[k];
-        lo[0] = std::min (lfMax, std::max (lfMin, bandLo[k]));
-        hi[0] = std::max (lo[0], std::min (lfMax, bandHi[k]));
-        lo[1] = -gMax;
-        hi[1] = gMax;
-        lo[2] = std::log (qLo);
-        hi[2] = std::log (k == cfit::kBell ? qHi : std::max (qLo, std::min (qHi, kFitShelfMaxQ)));
+        auto& L = w.lim;
+        const double reach = k == cfit::kBell ? 1.0 : 2.0;
+        L.fLo[k] = std::min (kMaxFreqHz, std::max (kMinFreqHz, w.f[0] / reach));
+        L.fHi[k] = std::max (L.fLo[k], std::min (kMaxFreqHz, w.f[(size_t) w.m - 1] * reach));
+        L.qLo[k] = qLo;
+        L.qHi[k] = k == cfit::kBell ? qHi : std::max (qLo, std::min (qHi, kFitShelfMaxQ));
+        L.lo[k] = { std::log2 (L.fLo[k]), -gMax, std::log (L.qLo[k]) };
+        L.hi[k] = { std::log2 (L.fHi[k]), gMax, std::log (L.qHi[k]) };
     }
     if (! options.allowShelves) w.haveShelf[cfit::kLowShelf] = w.haveShelf[cfit::kHighShelf] = true;   // (never proposed)
     w.rho = cfit::kGainPenalty * w.m;
 
-    // the budget: half for adding bands, the rest for the joint polish (down to a fifth) and the simplification
+    // the budget: half for adding bands, the rest for the joint polish (down to a fifth) and the simplification;
+    // a quarter more for a refill round
     const long long total = (cfit::kBudgetBase + cfit::kBudgetPerBand * maxBands) * w.m;
     w.budget = total;
-    double rms = w.rms();
-    while (w.nb < maxBands && rms >= tol && w.budget > total / 2)
-    {
-        if (! cfit::addBand (w)) break;
-        cfit::refineAround (w, w.band[(size_t) w.nb - 1].p[0], 3, total / 2);
-        const double after = w.rms();
-        // a band that gains (almost) nothing is not worth showing: drop it and stop
-        if (rms - after < 0.002 + 0.002 * rms) { cfit::removeBand (w, w.nb - 1); break; }
-        rms = after;
-    }
+    // greedy: adds the best candidate and refines its neighbourhood while the budget is above `reserve`. A band
+    // that gains (almost) nothing is not worth showing: it is dropped, the step is tried once more with every
+    // candidate at its least-squares gain too, then the round stops.
+    const auto grow = [&w, maxBands, tol] (long long reserve) noexcept {
+        double rms = w.rms();
+        bool retry = false;
+        while (w.nb < maxBands && rms >= tol && w.budget > reserve)
+        {
+            if (! cfit::addBand (w, retry)) break;
+            cfit::refineAround (w, w.band[(size_t) w.nb - 1].p[0], 3, reserve);
+            const double after = w.rms();
+            if (rms - after < 0.002 + 0.002 * rms)
+            {
+                cfit::removeBand (w, w.nb - 1);
+                if (retry) break;
+                retry = true;
+                rms = w.rms();
+                continue;
+            }
+            retry = false;
+            rms = after;
+        }
+    };
+    grow (total / 2);
     cfit::refineAll (w, 40, total / 5);
     cfit::simplify (w);
+    // refill: the polish and the simplification can leave room for more (a band removed; a greedy stop the joint
+    // polish has since moved past, which happens with Q ranges narrower than the target's features)
+    if (w.nb < maxBands && w.rms() >= tol)
+    {
+        const int before = w.nb;
+        w.budget = std::max (0LL, w.budget) + total / 4;
+        grow (total / 8);
+        if (w.nb > before) cfit::refineAll (w, 20, 0);
+    }
 
     // sorted by frequency (bands numbered left to right)
     std::array<int, kMaxFitBands> order {};
@@ -672,7 +731,10 @@ inline int fitCurve (const double* freqs, const double* targetDb, int numPoints,
     for (int b = 0; b < w.nb; ++b)
     {
         const cfit::Band& band = w.band[(size_t) order[(size_t) b]];
+        const auto k = (size_t) band.kind;
         out[b] = cfit::toSpec (band.kind, band.p);
+        out[b].freq = std::min (w.lim.fHi[k], std::max (w.lim.fLo[k], out[b].freq));   // (exp2 (log2 x) may miss x by an ulp)
+        out[b].q = std::min (w.lim.qHi[k], std::max (w.lim.qLo[k], out[b].q));
     }
     return w.nb;
 }
@@ -751,13 +813,27 @@ inline void matchTarget (const double* freqs, const float* currentDb, const floa
             }
         return n > 0 ? s / n : 0.0;
     };
-    double cLo = -span - limit - 1.0, cHi = span + limit + 1.0;
-    for (int it = 0; it < 200 && cHi - cLo > 1.0e-12; ++it)
+    // the plain mean is the answer when nothing clips with it (exact, and 0 for a target that is already aligned)
+    double c = 0.0;
     {
-        const double c = 0.5 * (cLo + cHi);
-        (meanAfter (c) > 0.0 ? cLo : cHi) = c;
+        double s = 0.0;
+        int n = 0;
+        for (int i = 0; i < numPoints; ++i)
+            if (outTargetDb[i] < kMissing && (! any || inRange (i))) { s += outTargetDb[i]; ++n; }
+        c = n > 0 ? s / n : 0.0;
     }
-    const double c = 0.5 * (cLo + cHi);
+    bool clips = false;
+    for (int i = 0; i < numPoints && ! clips; ++i) clips = outTargetDb[i] < kMissing && std::abs (outTargetDb[i] - c) > limit;
+    if (clips)
+    {
+        double cLo = -span - limit - 1.0, cHi = span + limit + 1.0;
+        for (int it = 0; it < 200 && cHi - cLo > 1.0e-12; ++it)
+        {
+            const double cm = 0.5 * (cLo + cHi);
+            (meanAfter (cm) > 0.0 ? cLo : cHi) = cm;
+        }
+        c = 0.5 * (cLo + cHi);
+    }
     for (int i = 0; i < numPoints; ++i)
         outTargetDb[i] = outTargetDb[i] < kMissing ? std::min (limit, std::max (-limit, outTargetDb[i] - c)) : 0.0;
 }

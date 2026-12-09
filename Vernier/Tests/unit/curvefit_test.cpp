@@ -121,6 +121,45 @@ double sumAbsGain (const BandSpec* b, int n)
     return s;
 }
 
+/** The RMS residual of fit r plus the best single extra bell with Q in qLo .. qHi (centred on every other grid
+    point, 7 Q values): its gain set by least squares on the residual (a bell's dB response is close to
+    proportional to its gain) and tried at 0.85x and 1.15x of that, within +-maxGain. A fitter that stops adding
+    bands before maxBands should leave nothing that one more band fits. */
+double rmsWithBestExtraBell (const std::vector<double>& f, const std::vector<double>& t, const Fit& r, double qLo, double qHi,
+                             double maxGain)
+{
+    const size_t n = f.size();
+    const auto c = curve (r.b.data(), r.n, f);
+    std::vector<double> res (n);
+    double best = 0.0;
+    for (size_t i = 0; i < n; ++i) { res[i] = t[i] - c[i]; best += res[i] * res[i]; }
+    for (size_t fi = 0; fi < n; fi += 2)
+        for (int qi = 0; qi < 7; ++qi)
+        {
+            BandSpec b = band (Shape::bell, f[fi], 6.0, qLo * std::pow (qHi / qLo, qi / 6.0));
+            auto s = curve (&b, 1, f);
+            double rs = 0.0, ss = 0.0;
+            for (size_t i = 0; i < n; ++i) { rs += res[i] * s[i]; ss += s[i] * s[i]; }
+            const double gLs = 6.0 * rs / ss;
+            for (double k : { 0.85, 1.0, 1.15 })
+            {
+                b.gainDb = std::min (maxGain, std::max (-maxGain, k * gLs));
+                s = curve (&b, 1, f);
+                double e = 0.0;
+                for (size_t i = 0; i < n; ++i) e += (res[i] - s[i]) * (res[i] - s[i]);
+                best = std::min (best, e);
+            }
+        }
+    return std::sqrt (best / (double) n);
+}
+
+/** Field by field (BandSpec has padding, so no memcmp of whole structs), doubles bit for bit. */
+bool sameBand (const BandSpec& a, const BandSpec& b)
+{
+    return a.shape == b.shape && a.slope == b.slope && std::memcmp (&a.freq, &b.freq, sizeof (double)) == 0
+        && std::memcmp (&a.gainDb, &b.gainDb, sizeof (double)) == 0 && std::memcmp (&a.q, &b.q, sizeof (double)) == 0;
+}
+
 bool sortedByFreq (const Fit& r)
 {
     for (int k = 1; k < r.n; ++k) if (r.b[(size_t) k].freq < r.b[(size_t) k - 1].freq) return false;
@@ -130,10 +169,20 @@ bool sortedByFreq (const Fit& r)
 double logUniform (Rng& rng, double lo, double hi) { testkit::UniformReal<double> u (0.0, 1.0); return lo * std::pow (hi / lo, u (rng)); }
 double uniform (Rng& rng, double lo, double hi) { testkit::UniformReal<double> u (lo, hi); return u (rng); }
 
+/** A random band: Q (log or linear), gain and frequency (log) drawn in that order, one statement each (function
+    arguments are unsequenced, so drawing them inside one call would make the test data depend on the compiler). */
+BandSpec randomBand (Rng& rng, Shape s, double fLo, double fHi, double gMax, double qLo, double qHi, bool logQ)
+{
+    const double q = logQ ? logUniform (rng, qLo, qHi) : uniform (rng, qLo, qHi);
+    const double g = uniform (rng, -gMax, gMax);
+    const double fr = logUniform (rng, fLo, fHi);
+    return band (s, fr, g, q);
+}
+
 Bands randomBells (Rng& rng, int n, double fLo, double fHi, double gMax, double qLo, double qHi)
 {
     Bands b ((size_t) n);
-    for (auto& x : b) x = band (Shape::bell, logUniform (rng, fLo, fHi), uniform (rng, -gMax, gMax), logUniform (rng, qLo, qHi));
+    for (auto& x : b) x = randomBand (rng, Shape::bell, fLo, fHi, gMax, qLo, qHi, true);
     return b;
 }
 
@@ -220,8 +269,8 @@ void testFourBands()
             Bands k = randomBells (rng, 4, 40.0, 16000.0, 12.0, 0.5, 4.0);
             if (withShelves != 0)
             {
-                k[0] = band (Shape::lowShelf, logUniform (rng, 40.0, 400.0), uniform (rng, -10.0, 10.0), uniform (rng, 0.5, 0.9));
-                k[3] = band (Shape::highShelf, logUniform (rng, 2000.0, 16000.0), uniform (rng, -10.0, 10.0), uniform (rng, 0.5, 0.9));
+                k[0] = randomBand (rng, Shape::lowShelf, 40.0, 400.0, 10.0, 0.5, 0.9, false);
+                k[3] = randomBand (rng, Shape::highShelf, 2000.0, 16000.0, 10.0, 0.5, 0.9, false);
                 k[1].freq = logUniform (rng, 100.0, 8000.0);
                 k[2].freq = logUniform (rng, 100.0, 8000.0);
             }
@@ -384,8 +433,9 @@ void testLimits()
         testkit::check (r2.n > 0 && g2 <= 30.0, "gain limit: maxGainDb 50 is clamped to the 30 dB parameter range", "max |gain| %.4f dB", g2);
     }
     {
-        // Q range: bells within [minQ, maxQ], shelves within [minQ, max (minQ, min (maxQ, 1))]; swapped limits
-        const double ranges[][2] = { { 0.3, 12.0 }, { 1.5, 3.0 }, { 0.1, 0.5 }, { 3.0, 1.5 } };
+        // Q range: bells within [minQ, maxQ], shelves within [minQ, max (minQ, min (maxQ, 1))]; swapped limits; and
+        // a range too narrow for the target (16 bells, Q 0.4 .. 10) still fits what it can
+        const double ranges[][2] = { { 0.3, 12.0 }, { 1.5, 3.0 }, { 0.1, 0.5 }, { 0.1, 1.0 }, { 3.0, 1.5 } };
         for (const auto& rg : ranges)
         {
             FitOptions o;
@@ -402,10 +452,31 @@ void testLimits()
                 if (b.shape == Shape::bell) { bq0 = std::min (bq0, b.q); bq1 = std::max (bq1, b.q); ok = ok && b.q >= lo * (1 - 1e-12) && b.q <= hi * (1 + 1e-12); }
                 else { sq0 = std::min (sq0, b.q); sq1 = std::max (sq1, b.q); ok = ok && b.q >= lo * (1 - 1e-12) && b.q <= std::max (lo, std::min (hi, kFitShelfMaxQ)) * (1 + 1e-12); }
             }
-            char what[96];
+            // stopping before maxBands (a Q range too narrow for the target's features) must leave nothing that
+            // one more band within the range fits: at most 5 % lower RMS from the best extra bell
+            const double extra = r.n < o.maxBands ? rmsWithBestExtraBell (f, tRich, r, lo, hi, o.maxGainDb) : r.err.rms;
+            ok = ok && extra > 0.95 * r.err.rms;
+            char what[96], stop[64];
             std::snprintf (what, sizeof (what), "Q range: minQ %.1f maxQ %.1f", rg[0], rg[1]);
-            testkit::check (ok, what, "bells Q %.3f .. %.3f, shelves Q %.3f .. %.3f (%d bands, rms %.3f dB)", bq1 > 0 ? bq0 : 0.0, bq1, sq1 > 0 ? sq0 : 0.0, sq1, r.n, r.err.rms);
+            if (r.n < o.maxBands) std::snprintf (stop, sizeof (stop), "; one more bell: -%.1f %%", 100.0 * (1.0 - extra / r.err.rms));
+            else std::snprintf (stop, sizeof (stop), "; maxBands reached");
+            testkit::check (ok, what, "bells Q %.3f .. %.3f, shelves Q %.3f .. %.3f (%d bands, rms %.3f dB%s)", bq1 > 0 ? bq0 : 0.0, bq1,
+                            sq1 > 0 ? sq0 : 0.0, sq1, r.n, r.err.rms, stop);
         }
+    }
+    {
+        // shelf Q is capped at kFitShelfMaxQ: a resonant shelf (Q 2, overshoot) is fitted by a Q <= 1 shelf and a bell
+        const BandSpec k[] = { band (Shape::highShelf, 3000.0, 8.0, 2.0) };
+        const auto t = curve (k, 1, f);
+        FitOptions o;
+        o.toleranceDb = 0.05;
+        const Fit r = fit (f, t, o);
+        double sq = 0.0;
+        int shelves = 0;
+        for (int b = 0; b < r.n; ++b)
+            if (r.b[(size_t) b].shape != Shape::bell) { sq = std::max (sq, r.b[(size_t) b].q); ++shelves; }
+        testkit::check (shelves == 1 && sq <= kFitShelfMaxQ && r.err.rms < 0.3, "shelf Q capped at 1 (a Q 2 high shelf target)",
+                        "%d shelf, Q %.3f; %d bands, rms %.3f dB", shelves, sq, r.n, r.err.rms);
     }
     {
         // shelves at the ends only, at most one of each, 12 dB/oct; and none when they are not allowed
@@ -432,24 +503,43 @@ void testLimits()
         testkit::check (shelves == 0 && r2.n > 0, "allowShelves false: bells only", "%d shelves, %d bells, rms %.3f dB", shelves, r2.n, r2.err.rms);
     }
     {
-        // frequency range: bells inside the grid, shelves within an octave of it (and 10 Hz .. 30 kHz)
+        // frequency range: bells inside the grid, shelves within an octave of it (and 10 Hz .. 30 kHz). The
+        // targets' shelves lie beyond that reach (15 .. 45 Hz and 11 .. 28 kHz on a 100 Hz .. 5 kHz grid).
         const auto g = logGrid (128, 100.0, 5000.0);
-        const BandSpec k[] = { band (Shape::lowShelf, 90.0, 9.0, 0.6), band (Shape::bell, 200.0, -8.0, 0.5), band (Shape::bell, 4800.0, 7.0, 0.5),
-                               band (Shape::highShelf, 6000.0, -9.0, 0.6) };
-        const auto t = curve (k, 4, g);
-        FitOptions o;
-        o.toleranceDb = 0.02;
-        const Fit r = fit (g, t, o);
-        double bLo = 1e9, bHi = 0.0, sLo = 1e9, sHi = 0.0;
-        bool ok = r.n > 0;
-        for (int b = 0; b < r.n; ++b)
+        Rng rr (41);
+        double bLo = 1e9, bHi = 0.0, sLo = 1e9, sHi = 0.0, worstRms = 0.0;
+        int onBound = 0, shelves = 0;
+        bool ok = true;
+        for (int trial = 0; trial < 24; ++trial)
         {
-            const BandSpec& x = r.b[(size_t) b];
-            if (x.shape == Shape::bell) { bLo = std::min (bLo, x.freq); bHi = std::max (bHi, x.freq); ok = ok && x.freq >= g.front() * (1 - 1e-9) && x.freq <= g.back() * (1 + 1e-9); }
-            else { sLo = std::min (sLo, x.freq); sHi = std::max (sHi, x.freq); ok = ok && x.freq >= 0.5 * g.front() * (1 - 1e-9) && x.freq <= 2.0 * g.back() * (1 + 1e-9); }
+            const BandSpec k[] = { randomBand (rr, Shape::lowShelf, 15.0, 45.0, 12.0, 0.5, 0.7, false),
+                                   randomBand (rr, Shape::bell, 110.0, 4500.0, 6.0, 1.0, 3.0, false),
+                                   randomBand (rr, Shape::highShelf, 11000.0, 28000.0, 12.0, 0.5, 0.7, false) };
+            const auto t = curve (k, 3, g);
+            FitOptions o;
+            o.toleranceDb = 0.02;
+            const Fit r = fit (g, t, o);
+            worstRms = std::max (worstRms, r.err.rms);
+            for (int b = 0; b < r.n; ++b)
+            {
+                const BandSpec& x = r.b[(size_t) b];
+                if (x.shape == Shape::bell)
+                {
+                    bLo = std::min (bLo, x.freq); bHi = std::max (bHi, x.freq);
+                    ok = ok && x.freq >= g.front() && x.freq <= g.back();
+                }
+                else
+                {
+                    ++shelves;
+                    sLo = std::min (sLo, x.freq); sHi = std::max (sHi, x.freq);
+                    ok = ok && x.freq >= 0.5 * g.front() && x.freq <= 2.0 * g.back();
+                    onBound += (same (x.freq, 0.5 * g.front()) || same (x.freq, 2.0 * g.back())) ? 1 : 0;
+                }
+            }
         }
-        testkit::check (ok, "frequencies: bells inside the grid, shelves within an octave of it",
-                        "grid %.0f .. %.0f Hz: bells %.1f .. %.1f Hz, shelves %.1f .. %.1f Hz; rms %.3f dB", g.front(), g.back(), bLo, bHi, sHi > 0 ? sLo : 0.0, sHi, r.err.rms);
+        testkit::check (ok && shelves > 0, "frequencies: bells inside the grid, shelves within an octave of it",
+                        "grid %.1f .. %.0f Hz: bells %.1f .. %.0f Hz, shelves %.2f .. %.0f Hz (%d of %d on the bound); worst rms %.3f dB",
+                        g.front(), g.back(), bLo, bHi, sLo, sHi, onBound, shelves, worstRms);
         const auto lowGrid = logGrid (64, 4.0, 60.0);
         std::vector<double> lt (lowGrid.size());
         for (size_t i = 0; i < lt.size(); ++i) lt[i] = 6.0 * std::exp (-std::pow (std::log2 (lowGrid[i] / 8.0), 2.0));
@@ -532,7 +622,7 @@ void testOrderAndDensity()
     const int ns = fitCurve (fs.data(), ts.data(), (int) fs.size(), 48000.0, FitOptions {}, bs.data());
     bool same3 = nr == a.n && ns == a.n;
     for (int b = 0; b < a.n && same3; ++b)
-        same3 = std::memcmp (&br[(size_t) b], &a.b[(size_t) b], sizeof (BandSpec)) == 0 && std::memcmp (&bs[(size_t) b], &a.b[(size_t) b], sizeof (BandSpec)) == 0;
+        same3 = sameBand (br[(size_t) b], a.b[(size_t) b]) && sameBand (bs[(size_t) b], a.b[(size_t) b]);
     testkit::check (same3, "reversed / shuffled input gives the identical fit", "%d / %d / %d bands", a.n, nr, ns);
 
     // a dense grid (4096 points, decimated to 512 working points): the error on the full grid
@@ -829,7 +919,9 @@ void testSafety()
         std::array<BandSpec, 32> a {}, b {};
         const int na = fitCurve (f.data(), tt.data(), n, 48000.0, FitOptions {}, a.data());
         const int nb = fitCurve (f.data(), tt.data(), n, 48000.0, FitOptions {}, b.data());
-        testkit::check (na == nb && std::memcmp (a.data(), b.data(), sizeof (BandSpec) * (size_t) na) == 0, "deterministic (bit-identical on a repeat)", "%d bands", na);
+        bool same2 = na == nb;
+        for (int i = 0; i < na && same2; ++i) same2 = sameBand (a[(size_t) i], b[(size_t) i]);
+        testkit::check (same2, "deterministic (bit-identical on a repeat)", "%d bands", na);
     }
     {
         // no allocation
