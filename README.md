@@ -4,6 +4,8 @@
 
 ![AudioQ Logo](https://igorszuniewicz.com/assets/images/projects-audioq/AudioQLogo.jpeg)
 
+> **precis0n (VERNIER)**, the dynamic EQ that used to live in `Vernier/`, now has its own repository: [Szunias/precis0n](https://github.com/Szunias/precis0n).
+
 ## Features
 
 - **Audio File Loading**: Drag & drop WAV/AIFF/MP3 files directly into the plugin
